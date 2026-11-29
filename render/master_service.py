@@ -21167,9 +21167,13 @@ def _mt5_statement_metadata(
         raise ValueError("Pepperstone report metadata was found, but no native MT5 Positions or Deals table was recognized.")
     server = _mt5_metadata_value(rows, {"server", "trade server"})
     company = _mt5_metadata_value(rows, {"company", "broker"})
-    if "pepperstone" not in f"{server} {company}".casefold():
-        raise ValueError("The MT5 report does not identify a Pepperstone server.")
     account_value = _mt5_metadata_value(rows, {"account", "login", "account number"})
+    embedded_server = re.search(r"\(\s*[A-Z]{3}\s*,\s*(Pepperstone[^,)]*)", account_value, re.I)
+    reported_server = embedded_server.group(1).strip() if embedded_server else ""
+    if "pepperstone" not in f"{server} {reported_server} {company}".casefold():
+        raise ValueError("The MT5 report does not identify a Pepperstone server.")
+    if server and reported_server and server.casefold() != reported_server.casefold():
+        raise ValueError("The MT5 Account and Server fields identify different servers.")
     login_match = re.search(r"\b\d{3,}\b", account_value)
     login = login_match.group(0) if login_match else ""
     if not login:
@@ -21182,8 +21186,11 @@ def _mt5_statement_metadata(
         mode = "live"
     else:
         raise ValueError("Pepperstone MT5 account type is ambiguous; the report must identify a Demo or Live server.")
-    explicit_currency = _normalize_pepperstone_statement_currency(statement_currency)
+    _normalize_pepperstone_statement_currency(statement_currency)
     report_currency = _mt5_metadata_value(rows, {"currency", "deposit currency"}).upper()
+    embedded = re.search(r"\(\s*([A-Za-z]{3})\s*,", account_value)
+    if embedded and embedded.group(1).upper() != "AUD":
+        raise ValueError("The MT5 Account currency conflicts with the required AUD account currency.")
     if report_currency and not re.fullmatch(r"[A-Z]{3,5}", report_currency):
         raise ValueError("The Pepperstone MT5 report deposit currency is invalid.")
     if report_currency and report_currency != "AUD":
@@ -21194,12 +21201,16 @@ def _mt5_statement_metadata(
     # omit the Currency row, so absence is not an ambiguous import condition.
     currency = "AUD"
     return {
-        "server": server,
+        "server": server or reported_server,
+        # Older reports hashed the explicit Server field only. Keep their IDs
+        # and reconcile the alternate form against saved account evidence.
+        "alternate_fingerprint": _mt5_account_fingerprint("" if server else reported_server, login),
         "login": login,
         "account_name": account_name,
         "account_label": "PEPPERSTONE DEMO" if mode == "demo" else "PEPPERSTONE LIVE",
         "currency": currency,
         "period": _mt5_metadata_value(rows, {"period", "report period"}),
+        "date": _mt5_metadata_value(rows, {"date", "report date"}),
         "fingerprint": _mt5_account_fingerprint(server, login),
     }
 
@@ -21830,6 +21841,26 @@ def _mt5_final_balance(rows: List[List[object]]) -> Optional[float]:
     return balance
 
 
+def _mt5_demo_opening_deal(rows):
+    """Recognize a native first funding transaction from a zero balance."""
+    for headers, body in _mt5_table_ranges(rows, "deals"):
+        for row in body:
+            def field(name):
+                return _mt5_row_value(row, _mt5_header_index(headers, {name}))
+
+            ticket = _mt5_ticket(field("deal"))
+            if not ticket:
+                continue
+            amount = _to_float(_cell_to_float(field("profit")))
+            if (_mt5_header(field("type")) != "balance"
+                    or _mt5_header(field("comment")) != "demo deposit"
+                    or amount is None or not math.isfinite(amount) or amount <= 0
+                    or _cell_to_float(field("balance")) != amount):
+                return None
+            return {"ticket": ticket, "amount": amount, "date": _mt5_broker_local_iso(field("time"))}
+    return None
+
+
 def _mt5_period_as_of(period: str) -> Optional[str]:
     matches = re.findall(r"\d{4}[./-]\d{2}[./-]\d{2}(?:[ T]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:\s*(?:Z|[+-]\d{2}:?\d{2}))?)?", str(period or ""))
     if not matches:
@@ -21893,12 +21924,15 @@ def _parse_pepperstone_mt5_rows(
             "label": metadata["account_label"],
             "balance": balance_value,
             "currency": metadata["currency"],
-            "as_of": _mt5_period_as_of(metadata.get("period") or ""),
+            "as_of": _mt5_period_as_of(metadata["period"] or metadata["date"]),
             "account_identity": metadata["fingerprint"],
             "raw_refs": {
                 "account_fingerprint": metadata["fingerprint"],
                 "broker_server": metadata["server"],
                 "report_period": metadata.get("period") or None,
+                "report_date": metadata["date"] or None,
+                "alternate_fingerprint": metadata["alternate_fingerprint"],
+                "opening_deal": _mt5_demo_opening_deal(rows) if metadata["account_label"] == "PEPPERSTONE DEMO" else None,
                 "source_format": source_kind,
                 "timestamp_rule": "Pepperstone US DST to Australia/Brisbane; date-only period unchanged",
             },
@@ -45108,11 +45142,139 @@ def _is_pepperstone_mt5_trade(row: object) -> bool:
         == "pepperstone_mt5_statement"
     )
 
+def _bind_demo_statement_identity(statement, rows, history):
+    """Use one saved identity when MT5 moves Server into or out of Account."""
+    refs = statement["raw_refs"]
+    original = statement["account_identity"]
+    alternate = refs.get("alternate_fingerprint")
+    if not alternate or original == alternate:
+        return
+    evidence = [r for r in history if _pepperstone_account_identity(r) == alternate]
+    if not evidence:
+        return
+    server = str(refs.get("broker_server") or "").casefold()
+    servers = {str((r.get("raw_refs") or {}).get("broker_server") or "").casefold() for r in evidence}
+    if (not server or servers - {"", server} or server not in servers
+            or any(_pepperstone_account_identity(r) == original for r in history)):
+        raise ValueError("Cannot resolve the two saved Demo account identities to one MT5 server.")
+    statement["account_identity"] = refs["account_fingerprint"] = alternate
+    for row in rows:
+        prefix = f"pepperstone_mt5:{original}:"
+        if not row["id"].startswith(prefix):
+            raise ValueError("Statement trade does not belong to the reported Demo login.")
+        row["id"] = f"pepperstone_mt5:{alternate}:" + row["id"][len(prefix):]
+        row["raw_refs"]["account_fingerprint"] = alternate
+
+
+def _pepperstone_demo_import_plan(statement, saved, durable, confirmation):
+    """Plan a rollover inside the import reservation, before any persistence."""
+    incoming = _pepperstone_account_identity(statement)
+    dated = statement.get("as_of")
+    def instant(value):
+        # Saved worksheet cells use Brisbane wall time without an offset.
+        return _parse_persisted_oanda_export_balance_timestamp(value)
+
+    current_rows = [b for b in saved.get("balances", []) if
+                    _norm_account_key(b.get("account") or b.get("label")) == "PEPPERSTONE DEMO"]
+    if not current_rows:
+        if any(_pepperstone_account_identity(r) not in ("", incoming)
+               for r in [*durable, *saved.get("items", [])]
+               if _norm_account_key(r.get("account_label") or r.get("account")) == "PEPPERSTONE DEMO"):
+            raise ValueError("Missing current Demo balance row for the predecessor.")
+        return statement, [], None
+    if len(current_rows) != 1:
+        raise ValueError("Cannot identify one current Pepperstone Demo balance.")
+    current = current_rows[0]
+    prior = _pepperstone_account_identity(current)
+    as_of = instant(current.get("timeline_as_of") or current.get("as_of"))
+    incoming_at = instant(dated)
+    history = [r for r in [*durable, *saved.get("items", [])] if
+               _norm_account_key(r.get("account_label") or r.get("account")) == "PEPPERSTONE DEMO"]
+    retired = [r for r in history if str(r.get("id", "")).startswith(
+        f"pepperstone_mt5:{incoming}:rollover:")]
+    if not prior:
+        if history or current.get("balance") not in (None, ""):
+            raise ValueError("Missing verified predecessor identity for the Pepperstone Demo balance.")
+        return statement, [], None
+    if not incoming_at or not as_of:
+        raise ValueError("Missing dated Pepperstone Demo balance checkpoint.")
+    if retired or (prior == incoming and incoming_at < as_of):
+        if retired and (prior == incoming or any(
+                not instant(r.get("close_time")) or incoming_at > instant(r["close_time"]) for r in retired)):
+            raise ValueError("Statement date conflicts with the recorded Demo retirement.")
+        if not _is_pepperstone_mt5_statement_balance(current):
+            raise ValueError("Missing current statement provenance for historical Demo import.")
+        return dict(current, as_of=as_of.isoformat()), [], None
+    if prior == incoming:
+        return statement, [], None
+
+    opening = (statement.get("raw_refs") or {}).get("opening_deal")
+    if not opening:
+        raise ValueError("Different Demo login: missing native opening deposit to establish a replacement.")
+    opened = instant(opening["date"])
+    if not opened or not as_of < opened <= incoming_at:
+        raise ValueError("Demo accounts overlap or the predecessor closing date is unverified.")
+    amount = _to_float(current.get("balance"))
+    if current.get("currency") != "AUD" or amount is None or not math.isfinite(amount) or amount < 0:
+        raise ValueError("Missing verified AUD predecessor balance.")
+    # A generic workbook balance cannot justify a withdrawal. Match an
+    # independent native closing deal by login, amount, currency and instant.
+    checkpoints = {
+        (r.get("currency"), _to_float(r.get("balance_after_trade")))
+        for r in durable if _pepperstone_account_identity(r) == prior
+        and r.get("balance_after_trade_source") == "pepperstone_mt5_deal_balance"
+        and instant(r.get("close_time")) == as_of
+    }
+    if checkpoints and checkpoints != {("AUD", amount)}:
+        raise ValueError("Conflicting native deals or saved balance for the predecessor.")
+    statement_checkpoints = set()
+    for row in durable:
+        if _pepperstone_account_identity(row) != prior:
+            continue
+        proof = (row.get("raw_refs") or {}).get("statement_closing_balance")
+        if (isinstance(proof, dict) and proof.get("account_identity") == prior
+                and instant(proof.get("as_of")) == as_of):
+            statement_checkpoints.add((proof.get("currency"), _to_float(proof.get("balance"))))
+    if statement_checkpoints and statement_checkpoints != {("AUD", amount)}:
+        raise ValueError("Saved predecessor balance differs from its native statement.")
+    if not checkpoints and not statement_checkpoints:
+        raise ValueError("Missing native statement or closing deal verifying the predecessor balance.")
+    for r in history:
+        at = instant(r.get("close_time") or r.get("open_time"))
+        if at and at > as_of and _pepperstone_account_identity(r) != incoming:
+            raise ValueError("Later Demo activity makes the predecessor balance ambiguous.")
+
+    binding = hashlib.sha256(json.dumps([prior, incoming, amount, as_of.isoformat(),
+        opening, dated, statement["balance"]], sort_keys=True).encode()).hexdigest()
+    if confirmation != binding:
+        return current, [], {"ok": False, "status_code": 409, "code": "CONFIRM_DEMO_REPLACEMENT",
+            "confirmation": binding, "message": f"Replace the expired Pepperstone Demo login (identity ending {prior[-6:]}) "
+            f"with the statement login (identity ending {incoming[-6:]})? "
+            f"Withdraw its verified AUD {amount:,.2f} and record the native AUD {opening['amount']:,.2f} deposit."}
+
+    def cashflow(identity, suffix, signed, ending, reason, side):
+        event = {"id": f"pepperstone_mt5:{identity}:{suffix}", "date": opening["date"],
+                 "account": "PEPPERSTONE DEMO", "amount": signed, "new_balance": ending,
+                 "reason": reason, "side": side, "currency": "AUD"}
+        row = _cashflow_rows_for_journal({"PEPPERSTONE DEMO": [event]})[0]
+        row.update(account_identity=identity, cashflow_type=side, side=side.upper())
+        return row
+
+    withdrawal = cashflow(prior, f"rollover:{incoming}", -amount, 0.0, "Expired Demo closing withdrawal", "withdrawal")
+    deposit = cashflow(incoming, f"deal:{opening['ticket']}", opening["amount"], opening["amount"],
+                       "Native Demo opening deposit", "deposit")
+    for r in history:
+        if _row_type(r) == "cashflow" and instant(r.get("close_time") or r.get("open_time")) == opened:
+            raise ValueError("A saved cashflow already exists at the replacement opening. Verify its identity.")
+    return statement, [withdrawal, deposit], None
+
+
 def _import_uploaded_trading_journal_file(
     upload_name: str,
     payload: bytes,
     account_mode: Optional[str] = None,
     statement_currency: Optional[str] = None,
+    replacement_confirmation: Optional[str] = None,
 ) -> Dict[str, object]:
     global _PENDING_MANUAL_SYNC_ROWS, _PENDING_MANUAL_SYNC_BALANCES
     global _TRADING_JOURNAL_CACHE, _TRADING_JOURNAL_CACHE_KEY
@@ -45140,23 +45302,6 @@ def _import_uploaded_trading_journal_file(
                 "uploaded_name": name,
                 "file_type": suffix,
                 "errors": ["invalid_statement_currency"],
-                "warnings": [],
-            }
-        try:
-            preparsed_statement = _parse_excel_account_workbook(
-                name,
-                "manual_upload",
-                payload,
-                statement_currency=normalized_statement_currency or None,
-            )
-        except Exception as exc:
-            return {
-                "ok": False,
-                "status_code": 422,
-                "message": f"The uploaded report is not a valid native Pepperstone MT5 statement: {exc}",
-                "uploaded_name": name,
-                "file_type": suffix,
-                "errors": [str(exc)],
                 "warnings": [],
             }
     stem = Path(name).stem.lower()
@@ -45210,6 +45355,24 @@ def _import_uploaded_trading_journal_file(
                     lock_status.get("error"),
                 )
                 return _excel_workbook_open_payload(extra={"uploaded_name": name, "file_type": suffix, "rows_parsed": 0, "rows_upserted": 0, "warnings": [], "lock_status": lock_status, "import_timings": timings})
+        if suffix in {".html", ".htm"} or _looks_like_html_table_report(payload):
+            try:
+                preparsed_statement = _parse_excel_account_workbook(
+                    name,
+                    "manual_upload",
+                    payload,
+                    statement_currency=normalized_statement_currency or None,
+                )
+            except Exception as exc:
+                return {
+                    "ok": False,
+                    "status_code": 422,
+                    "message": f"The uploaded report is not a valid native Pepperstone MT5 statement: {exc}",
+                    "uploaded_name": name,
+                    "file_type": suffix,
+                    "errors": [str(exc)],
+                    "warnings": [],
+                }
         with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as tf:
             tf.write(payload)
             tmp_path = Path(tf.name)
@@ -45462,6 +45625,29 @@ def _import_uploaded_trading_journal_file(
             workbook_source_preflight = read_master_journal_source(workbook_path) or {}
             workbook_existing_rows = [dict(r) for r in (workbook_source_preflight.get("items") or []) if isinstance(r, dict) and str((r or {}).get("id") or "").strip()]
             pre_import_workbook_row_ids = [str((r or {}).get("id") or "").strip() for r in workbook_existing_rows]
+        demo_import = (_is_pepperstone_mt5_statement_balance(balance)
+                       and _norm_account_key(balance.get("account")) == "PEPPERSTONE DEMO")
+        if demo_import:
+            try:
+                _bind_demo_statement_identity(balance, rows, [*previous_rows, *workbook_existing_rows])
+                parsed_ids = [r["id"] for r in rows]
+                oanda_transaction_export_balance, cashflows, prompt = _pepperstone_demo_import_plan(
+                    balance, workbook_source_preflight, previous_rows, replacement_confirmation)
+            except ValueError as exc:
+                return {"ok": False, "status_code": 422, "message": str(exc), "rows_upserted": 0,
+                        "errors": ["unverified_demo_rollover"]}
+            if prompt:
+                return prompt
+            rows.extend(cashflows)
+            parsed_ids.extend(r["id"] for r in cashflows)
+            # Keep the confirmed native amount independently of the editable
+            # STATS2 balance, so a subsequent replacement can prove its outflow.
+            if rows and balance.get("as_of") and oanda_transaction_export_balance is balance:
+                latest = max((r for r in rows if _pepperstone_account_identity(r) == balance["account_identity"]),
+                             key=lambda r: _timestamp_epoch_seconds(r.get("close_time")), default=None)
+                if latest is not None:
+                    latest.setdefault("raw_refs", {})["statement_closing_balance"] = {
+                        k: balance[k] for k in ("balance", "currency", "as_of", "account_identity")}
         verify_result: Optional[Dict[str, object]] = None
         sync_result: Optional[Dict[str, object]] = None
         github_sync_result: Dict[str, object] = {}
@@ -46596,6 +46782,18 @@ def _import_uploaded_trading_journal_file(
                         pending_balance_verification
                     )
                 )
+            rollover_target = _pepperstone_account_identity(oanda_transaction_export_balance)
+            if demo_import and (cashflows or any(
+                str(r.get("id") or "").endswith(":rollover:" + rollover_target)
+                and _row_type(r) == "cashflow"
+                for r in [*previous_rows, *workbook_existing_rows]
+            )):
+                manual_import_snapshot["_demo_statement_balance"] = {
+                    "expected": oanda_transaction_export_balance,
+                    "verified_replacement": bool(cashflows),
+                    "previous": next((b for b in workbook_source_preflight.get("balances", [])
+                        if _norm_account_key(b.get("account") or b.get("label")) == "PEPPERSTONE DEMO"), None),
+                }
             timings["snapshot_build"] = round(time.perf_counter() - t_snap, 6)
             APP_LOGGER.info("trading_journal_import_stage_done stage=snapshot_build elapsed=%.6fs upload=%s mode=authoritative_workbook", timings["snapshot_build"], name)
             t3 = time.perf_counter()
@@ -46948,6 +47146,7 @@ async def trading_journal_import_file(
     file: UploadFile = File(...),
     account_mode: Optional[str] = Form(None),
     statement_currency: Optional[str] = Form(None),
+    replacement_confirmation: Optional[str] = Form(None),
 ) -> JSONResponse:
     try:
         payload = await file.read()
@@ -46960,6 +47159,7 @@ async def trading_journal_import_file(
         payload,
         account_mode,
         statement_currency,
+        *([replacement_confirmation] if isinstance(replacement_confirmation, str) else []),
     )
     status_code = int(result.get("status_code") or (200 if result.get("ok") else 422))
     return JSONResponse(result, status_code=status_code)

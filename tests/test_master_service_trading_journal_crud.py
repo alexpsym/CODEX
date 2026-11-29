@@ -9329,6 +9329,171 @@ def test_saved_excel_actual_import_and_incremental_recovery(temp_state_paths, mo
     assert len(journal.read_master_journal_source(path)['items'])==2
 
 
+def test_pepperstone_demo_rollover_retry_and_replay(temp_state_paths, monkeypatch):
+    import ctypes
+    import os
+    import zipfile
+    from ctypes import wintypes
+    import requests
+    import tools.master_journal_workbook as journal
+    from test_master_journal_workbook import _simulation_cache_fixture, sample_snapshot
+
+    ms = master_service
+    path = temp_state_paths / 'Trading Journal.xlsx'
+    monkeypatch.setattr(journal, 'REPORT_START_YEAR', 2026)
+    monkeypatch.setattr(journal, 'REPORT_MIN_END_YEAR', 2026)
+    monkeypatch.setattr(ms, '_journal_transaction_lock_path', lambda _: temp_state_paths / 'transaction.lock')
+    monkeypatch.setattr(ms, 'TRADE_CONTEXTS_PATH', temp_state_paths / 'contexts.json')
+    monkeypatch.setattr(ms, '_trade_context_backup_fallback_enabled', lambda: False)
+    monkeypatch.setattr(ms, '_TRADE_CONTEXTS_CACHE', {})
+    for module in (journal, ms):
+        monkeypatch.setattr(module, 'assign_trade_numbers_and_create_folders', lambda *a, **kw: {})
+    def denied(*args, **kwargs):
+        raise AssertionError('fixture external transport denied')
+    monkeypatch.setattr(requests.sessions.Session, 'request', denied)
+
+    def html(rows):
+        return ('<html><table>' + ''.join('<tr>' + ''.join(f'<td>{v}</td>' for v in row)
+                + '</tr>' for row in rows) + '</table></html>').encode('utf-16')
+
+    old = _pepperstone_mt5_balance_rows(login='610001', period='2026.10.19 00:00 - 2026.10.19 08:16:37',
+                                        final_balance=50013.70, profit=13.70)
+    prior, balance = ms._parse_pepperstone_mt5_rows([old], source_kind='html')
+    prior[0]['notes'] = 'Saved manual note'
+    balance.update(source='authoritative_trade_balance', balance_source='authoritative_trade_balance',
+                   as_of=prior[0]['close_time'])
+    snap = sample_snapshot()
+    snap['balances'].append(balance)
+    snap['items'].extend(prior)
+    journal._counter_build(snap, path, publish_recommendation_assets=False)
+    part, sim = _simulation_cache_fixture(path, existing=True)
+    journal._saved_journal_seed(path)
+    # Mirror the legacy source: the previous balance is visible, with native
+    # provenance in the registry, but its STATS2 cell has never been owned.
+    saved_book = load_workbook(path)
+    try:
+        ownership = journal._saved_journal_ownership(saved_book)
+        key = json.dumps(['STATS2', 'balance:PEPPERSTONE DEMO', 'balance'])
+        ownership.setdefault('protected', {})[key] = ownership['cells'].pop(key)
+    finally:
+        saved_book.close()
+    with zipfile.ZipFile(path) as src, zipfile.ZipFile(path.with_suffix('.fixture'), 'w') as dst:
+        for info in src.infolist():
+            data = src.read(info)
+            if info.filename == 'xl/workbook.xml':
+                data = journal._saved_journal_names(data, ownership)
+            dst.writestr(info, data)
+    path.with_suffix('.fixture').replace(path)
+    ms._set_trading_journal_rows(snap['items'])
+    original = path.read_bytes()
+
+    # This fixture can replay a privately supplied report without committing its contents.
+    private = os.environ.get('LTT_PRIVATE_MT5_STATEMENT')
+    if private:
+        payload = Path(private).read_bytes()
+    else:
+        current = _pepperstone_mt5_balance_rows(login='620002', period='2026.11.05 00:00 - 2026.11.17 02:04',
+                                                final_balance=50005.66, profit=5.66)
+        current[4] = ['Date:', '2026.11.17 02:04']
+        current.insert(7, ['2026.11.05 00:01:00', '900', '', 'balance', '', '', '', '', '',
+                           0, 0, 0, 50000, 50000, 'Demo Deposit'])
+        payload = html(current)
+    trades, expected = ms._parse_excel_account_workbook('statement.html', 'manual_upload', payload)
+    wanted = {r['id'] for r in trades}
+    assert len(wanted) == (4 if private else 1)
+    assert sum(r['net_profit'] for r in trades) == pytest.approx(5.66)
+    assert expected['as_of'] == '2026-11-17T10:04:00+10:00'
+
+    saved_prior = journal.read_master_journal_source(path)
+    def rejects(reason, statement=expected, source=saved_prior, records=prior):
+        with pytest.raises(ValueError, match=reason):
+            ms._pepperstone_demo_import_plan(statement, source, records, None)
+    rejects("native statement or closing deal", records=[])
+    rejects("opening deposit", statement=dict(expected, raw_refs={}))
+    rejects("dated", statement=dict(expected, as_of=None))
+    rejects("one current", source=dict(saved_prior, balances=saved_prior['balances'] * 2))
+    rejects("Later Demo activity", records=[*prior, dict(prior[0], close_time=expected['as_of'])])
+    rejects("AUD predecessor", source=dict(saved_prior, balances=[
+        dict(b, currency='USD') if b['label']=='PEPPERSTONE DEMO' else b for b in saved_prior['balances']]))
+    def attempt(data=payload, confirmation=None):
+        return ms._import_uploaded_trading_journal_file('statement.html', data, replacement_confirmation=confirmation)
+
+    kernel = ctypes.WinDLL('kernel32', use_last_error=True)
+    kernel.CreateFileW.argtypes = [wintypes.LPCWSTR,wintypes.DWORD,wintypes.DWORD,wintypes.LPVOID,
+                                   wintypes.DWORD,wintypes.DWORD,wintypes.HANDLE]
+    kernel.CreateFileW.restype = wintypes.HANDLE
+    kernel.CloseHandle.argtypes = [wintypes.HANDLE]
+    handle = kernel.CreateFileW(str(path), 0x80000000, 0, None, 3, 0x80, None)
+    assert handle not in (None, ctypes.c_void_p(-1).value)
+    try:
+        blocked = attempt()
+        assert blocked['code'] == 'WORKBOOK_IN_USE' and blocked['rows_upserted'] == 0
+    finally:
+        assert kernel.CloseHandle(handle)
+    prompt = attempt()
+    assert prompt.get('code') == 'CONFIRM_DEMO_REPLACEMENT', prompt
+    assert path.read_bytes() == original
+    real_replace = os.replace
+    def fail_publication(source, destination):
+        if Path(source) == path.with_suffix('.update-candidate.tmp.xlsx') and Path(destination) == path:
+            raise PermissionError(13, 'isolated late publication denial')
+        return real_replace(source, destination)
+    with monkeypatch.context() as patch:
+        patch.setattr(os, 'replace', fail_publication)
+        failed = attempt(confirmation=prompt['confirmation'])
+    assert not failed['ok'] and path.read_bytes() == original
+    assert {r['id'] for r in ms._get_trading_journal_rows()} == {r['id'] for r in snap['items']}
+    result = attempt(confirmation=prompt['confirmation'])
+    assert result['ok'], result.get('message') or result
+    reports = [payload, html(old)]
+    if private:
+        import re
+        alternate = re.sub(r'(<table\b[^>]*>)', r'\1<tr><td>Server:</td><td>Pepperstone-Demo</td></tr>',
+                           payload.decode('utf-16'), count=1, flags=re.I).encode('utf-16')
+        _, alternate_balance = ms._parse_excel_account_workbook('statement.html', 'manual_upload', alternate)
+        assert alternate_balance['account_identity'] != expected['account_identity']
+        reports.append(alternate)
+    for report in reports:
+        replay = attempt(report)
+        assert replay['ok'], replay.get('message') or replay
+    saved = journal.read_master_journal_source(path)
+    assert ms._verify_imported_account_balance_snapshot(saved, expected,
+        persisted_pepperstone_statement_balance=True)['ok']
+    assert saved['balances'][next(i for i,b in enumerate(saved['balances'])
+               if b['label']=='PEPPERSTONE DEMO')]['balance_source'] == 'pepperstone_mt5_statement_balance'
+    ids = [r['id'] for r in saved['items']]
+    assert all(ids.count(i) == 1 for i in wanted | {r['id'] for r in snap['items']})
+    flows = [r for r in saved['items'] if r['row_type'] == 'cashflow' and r['account']=='PEPPERSTONE DEMO']
+    assert sorted(r['cashflow_new_balance'] for r in flows) == [0, 50000]
+    assert sorted(r['cashflow_amount'] for r in flows) == [-50013.70, 50000]
+    assert all(r['net_profit'] is None for r in flows)
+    successor = copy.deepcopy(expected)
+    successor['account_identity'] = 'third-demo'
+    successor['as_of'] = '2027-01-05T00:00:00+10:00'
+    successor['raw_refs']['opening_deal'] = dict(ticket='future', amount=2000, date='2027-01-01T09:00:00+10:00')
+    _, _, second_prompt = ms._pepperstone_demo_import_plan(successor, saved, ms._get_trading_journal_rows(), None)
+    assert second_prompt and '50,005.66' in second_prompt['message']
+    edited = copy.deepcopy(saved)
+    next(b for b in edited['balances'] if b['label']=='PEPPERSTONE DEMO')['balance'] += 1
+    with pytest.raises(ValueError, match='differs|Conflicting'):
+        ms._pepperstone_demo_import_plan(successor, edited, ms._get_trading_journal_rows(), None)
+    durable = [r for r in ms._get_trading_journal_rows() if r['id'] in {f['id'] for f in flows}]
+    assert sorted(r['cashflow_amount'] for r in durable) == [-50013.70, 50000]
+    assert next(r for r in saved['items'] if r['id']==prior[0]['id'])['notes'] == 'Saved manual note'
+    with zipfile.ZipFile(io.BytesIO(original)) as before, zipfile.ZipFile(path) as after:
+        import xml.etree.ElementTree as ET
+        old_styles = ET.fromstring(before.read('xl/styles.xml'))
+        new_styles = ET.fromstring(after.read('xl/styles.xml'))
+        for group in old_styles:
+            replacement = new_styles.find(group.tag)
+            assert replacement is not None
+            assert [ET.tostring(node) for node in group] == [
+                ET.tostring(node) for node in list(replacement)[:len(group)]]
+        assert after.read(part) == sim
+    if os.environ.get('LTT_PRIVATE_CANDIDATE'):
+        Path(os.environ['LTT_PRIVATE_CANDIDATE']).write_bytes(path.read_bytes())
+
+
 def test_bybit_demo_import_preserves_cached_simulation(temp_state_paths, monkeypatch):
     import tools.master_journal_workbook as journal
     from test_master_journal_workbook import _simulation_cache_fixture, sample_snapshot

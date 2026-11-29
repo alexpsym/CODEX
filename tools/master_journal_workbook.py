@@ -23543,6 +23543,28 @@ def _saved_journal_update(path, snapshot, *, incremental, account_balance=None,
         os.replace(additive, proposal)
         desired_book = load_workbook(proposal, data_only=False, keep_links=True)
         try:
+            demo_import = snapshot.get('_demo_statement_balance')
+            confirmed_balance_cells = set()
+            if demo_import:
+                account_balance = demo_import['expected']
+                label = _incremental_account_balance_label(account_balance)
+                if (label != 'PEPPERSTONE DEMO' or account_balance.get('currency') != 'AUD'
+                        or account_balance.get('balance_source') != 'pepperstone_mt5_statement_balance'
+                        or not account_balance.get('account_identity') or not account_balance.get('as_of')):
+                    raise ValueError('Incomplete Demo statement balance evidence')
+                previous = demo_import['previous']
+                current = [b for b in _read_stats2_account_balances(source)
+                           if _incremental_account_balance_label(b) == label]
+                if len(current) != 1 or current[0] != previous:
+                    raise ValueError('Saved Demo balance changed or its current row is ambiguous')
+                balance_expected = _incremental_update_account_balance(desired_book, account_balance)
+                name = _account_balance_source_defined_name(label)
+                balance_metadata[name] = desired_book.defined_names[name].attr_text
+                # The verified, dated predecessor authorizes migration of this
+                # legacy balance cell only. Keep all unrelated ownership rules.
+                if demo_import.get('verified_replacement'):
+                    confirmed_balance_cells = {json.dumps([STATS2_SHEET, 'balance:' + label, field])
+                                               for field in ('balance', 'as_of')}
             desired, projected_rows, projected_headers, _ = _saved_journal_map(desired_book)
             operations, protected, inserted, updated = {}, [], [], []
             append_donor_rows = {}
@@ -23560,6 +23582,9 @@ def _saved_journal_update(path, snapshot, *, incremental, account_balance=None,
                 if effective_changed and not callable(statistics_builder) and cell.parent.title not in (TRADE_LOG_SHEET, SYMBOLS_SHEET):
                     continue
                 previous = owned.get(key)
+                if (previous is None and key in confirmed_balance_cells
+                        and record.get('protected', {}).get(key, value) == value):
+                    previous = value
                 if previous is None:
                     protected.append([cell.parent.title, cell.coordinate, 'unproven legacy ownership'])
                     protected_values[key] = value
@@ -23629,6 +23654,10 @@ def _saved_journal_update(path, snapshot, *, incremental, account_balance=None,
             try:
                 found = next((b for b in _read_stats2_account_balances(verified)
                               if _canonical_account_label(b.get('account_label')) == balance_expected['label']), {})
+                if demo_import:
+                    _incremental_validate_account_balance(verified, balance_expected)
+                    if found.get('account_identity') != account_balance['account_identity']:
+                        raise ValueError('Saved Demo statement identity did not match')
                 if _as_float(found.get('balance')) != balance_expected['balance']:
                     raise ValueError('Imported balance conflicts with a saved edit; candidate not published')
                 diagnostics['verified_account_balance'] = dict(balance_expected,

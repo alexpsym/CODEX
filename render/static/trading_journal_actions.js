@@ -124,7 +124,7 @@
   });
 
   importBtn?.addEventListener('click', () => fileInput?.click());
-  const runImport = async (file, fixedAccountMode = null) => {
+  const runImport = async (file, fixedAccountMode = null, replacementConfirmation = null) => {
     if (!file || importInFlight) return;
     importInFlight = true;
     if (openBtn) openBtn.disabled = true; if (importBtn) importBtn.disabled = true; if (resyncBtn) resyncBtn.disabled = true;
@@ -171,24 +171,39 @@
       }
       const form = new FormData(); form.append('file', file);
       if (bybitLikely && isExplicitAccountMode(explicitMode)) form.append('account_mode', explicitMode);
-      const res = await fetch('/api/trading-journal/import-file', { method: 'POST', body: form });
-      const payload = await res.json().catch(() => ({}));
+      if (replacementConfirmation) form.set('replacement_confirmation', replacementConfirmation);
+      const postFile = () => fetch('/api/trading-journal/import-file', { method: 'POST', body: form });
+      let res = await postFile();
+      let payload = await res.json().catch(() => ({}));
+      if (payload.code === 'CONFIRM_DEMO_REPLACEMENT' && payload.confirmation) {
+        if (!window.confirm(payload.message)) {
+          clearPendingRetry();
+          setStatus('Demo rollover cancelled.');
+          return;
+        }
+        replacementConfirmation = payload.confirmation;
+        form.set('replacement_confirmation', replacementConfirmation);
+        res = await postFile();
+        payload = await res.json().catch(() => ({}));
+      }
       if (payload?.requires_account_mode || (Array.isArray(payload?.errors) && payload.errors.includes('ambiguous_bybit_account'))) {
         stopImportProgress();
         setStatus(BYBIT_AMBIGUITY_MSG, true);
         accountModeSelect?.focus?.();
         return;
       }
-      if (isActiveSyncPayload(payload)) {
+      if (payload.code === 'TRADING_JOURNAL_IMPORT_IN_PROGRESS' || isActiveSyncPayload(payload)) {
         stopImportProgress();
-        setStatus(formatImportSyncBusyMessage(payload), true);
-        setPendingRetry('import', () => runImport(file, explicitMode));
+        setStatus(payload.code === 'TRADING_JOURNAL_IMPORT_IN_PROGRESS'
+          ? 'Another statement import is running. Retry when it finishes.'
+          : formatImportSyncBusyMessage(payload), true);
+        setPendingRetry('import', () => runImport(file, explicitMode, replacementConfirmation));
         return;
       }
       if (isExcelLockPayload(payload)) {
         stopImportProgress();
         setStatus(`Import failed: ${workbookBusyMessage(payload)}`, true);
-        setPendingRetry('import', () => runImport(file, explicitMode));
+        setPendingRetry('import', () => runImport(file, explicitMode, replacementConfirmation));
         return;
       }
       if (!res.ok || payload.ok !== true) {

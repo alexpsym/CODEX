@@ -370,7 +370,7 @@ const replacement = { name: 'replacement.csv', slice: () => ({ text: async () =>
 class FormData { append(key, value) { this[key] = value; } }
 const intervals = new Map();
 let intervalId = 0, timeoutId = 0, intervalsCleared = 0, timeoutsCleared = 0;
-let postCount = 0, resolveSecondPost, resolveLateStatus;
+let postCount = 0, resolveSecondPost, resolveLateStatus, confirmations = 0;
 const posts = [];
 const response = (payload, ok = false) => ({ ok, json: async () => payload });
 const context = {
@@ -388,11 +388,14 @@ const context = {
     }
     if (url !== '/api/trading-journal/import-file' || options.method !== 'POST') throw new Error('unexpected request ' + url);
     postCount += 1;
-    posts.push({ file: options.body.file, mode: options.body.account_mode });
+    posts.push({ file: options.body.file, mode: options.body.account_mode, confirmation: options.body.replacement_confirmation });
     if (postCount === 1) return response({ ok: false, code: 'MASTER_JOURNAL_SYNC_IN_PROGRESS', active_caller: 'resync', active_elapsed_seconds: 12.34, sync_caller: 'import' });
     if (postCount === 2) return await new Promise((resolve) => { resolveSecondPost = resolve; });
     if (postCount === 3) return response({ ok: false, code: 'WORKBOOK_IN_USE', message: 'Trading Journal.xlsx is in use by another process. Retry when it is available.', errors: ['workbook_locked'] });
     if (postCount === 4) return response({ ok: true, message: 'Import complete.', rows_parsed: 4, rows_upserted: 4, master_journal_path: 'Trading Journal.xlsx' }, true);
+    if (postCount === 5) return response({code:'CONFIRM_DEMO_REPLACEMENT', message:'Confirm verified Demo replacement', confirmation:'bound'});
+    if (postCount === 6 && options.body.replacement_confirmation === 'bound') return response({code:'TRADING_JOURNAL_IMPORT_IN_PROGRESS'});
+    if (postCount === 7 && options.body.replacement_confirmation === 'bound') return response({ok:true, message:'Rollover saved'}, true);
     throw new Error('unexpected extra import POST');
   },
 };
@@ -456,6 +459,15 @@ const enabled = (value) => { for (const id of ['open-journal-btn','import-journa
   assert(retry().style.display === 'none' && cancel().style.display === 'none', 'success must clear retry state');
   assert(intervalsCleared === 8 && timeoutsCleared === 4, 'all attempt progress timers must be cleared');
   assert(postCount === 4, 'exactly four POSTs across the explicit retry sequence');
+  FormData.prototype.set = FormData.prototype.append;
+  context.confirm = msg => { assert(msg === 'Confirm verified Demo replacement', 'show the server confirmation'); confirmations++; return true; };
+  const statement = { name: 'statement.html' };
+  elements['journal-file-input'].files = [statement];
+  await listeners['journal-file-input:change']();
+  assert(confirmations === 1 && postCount === 6 && posts[4].file === statement && posts[5].file === statement, 'same upload is confirmed once');
+  assert(posts[4].confirmation === undefined && posts[5].confirmation === 'bound' && status().includes('Another statement import'), 'server-bound confirmation and competing importer');
+  await listeners['journal-retry-resume-btn:click']();
+  assert(postCount === 7 && posts[6].file === statement && confirmations === 1 && status().includes('Rollover saved'), 'one confirmed retry after contention');
 })().catch((err) => { console.error(err); process.exitCode = 1; });
 """
     subprocess.run([node, "-e", harness, str(ACTIONS_JS_PATH)], check=True, timeout=45)
