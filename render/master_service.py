@@ -157,6 +157,7 @@ from shared.oanda_api import (
 )
 from render.dropbox_sync import download_bytes, list_excel_files, upload_bytes
 from render import dropbox_state_store
+from tools.master_journal_workbook import _apply_saved_pepperstone_test, _retire_saved_test_claims
 from tools.master_journal_workbook import normalize_counter_trend, counter_trend_count, project_commission_cashflow, build_master_journal_workbook, read_master_journal_manual_overrides, read_master_journal_source, update_master_journal_workbook_data_only, update_master_journal_workbook_incremental, assign_trade_numbers_and_create_folders, IncrementalWorkbookUpdateNotEligible, refresh_master_journal_derived_sheets, stable_row_id, SHEET_ORDER, REPORT_YEARLY_SHEET, expected_report_sheet_names, _get_all_trades_sheet, _get_trade_log_sheet, _trade_log_header_map, _trade_log_data_start_row, _trade_log_last_populated_row, _find_instrument_leaders_table, LEADER_LABEL_TO_KEY, _repair_or_flag_zero_trade_qty, _canonicalize_and_dedupe_balances, _trade_execution_fingerprint, _trade_row_source_rank, _dedupe_trade_rows_by_execution, _normalize_master_journal_rows, _instrument_averages_header_map, INSTRUMENT_AVERAGES_FILTER_HEADER_ROW, INSTRUMENT_AVERAGES_DATA_START_ROW, _result_percentage_totals_by_market, _risk_of_ruin_by_account, _stats1_sheet, _stats2_sheet, _symbols_sheet, STATS1_SHEET, STATS2_SHEET, SYMBOLS_SHEET, _parse_duration_text, _duration_ddhhmmss_cell_to_seconds, _is_ddhhmmss_number_format, STOP_RECOMMENDATION_HEADER, TARGET_RECOMMENDATION_HEADER, _distance_recommendation_summary, _stop_recommendation_payload, _apply_recommendation_cell_style, _ensure_dashboard_requested_metric_rows, _stats1_market_columns, _stats1_section_bounds, balance_drawdown_metrics
 from bybit_monitor import bybit_altcoin_monitor as bybit_monitor
 from oanda_monitor import oanda_forex_monitor as oanda_monitor
@@ -7736,6 +7737,88 @@ _JOURNAL_WORKBOOK_MANUAL_PRESERVE_FIELDS = {
 _OANDA_MANUAL_PRESERVE_FIELDS = _JOURNAL_WORKBOOK_MANUAL_PRESERVE_FIELDS
 
 
+def _persist_saved_pepperstone_tests(saved_tests):
+    """Mirror only explicit Trade Log flags, under the caller's journal reservation."""
+    if not saved_tests:
+        return
+    from tools.master_journal_workbook import _trade_allocation_lock, _load_trade_allocations, _save_trade_allocations
+
+    def reconcile(row):
+        rid = row.get("id")
+        if rid not in saved_tests or _row_type(row) != "trade":
+            return row
+        if not rid.startswith("pepperstone_mt5:" + _pepperstone_account_identity(row) + ":"):
+            raise ValueError("Saved Test identity conflicts with journal trade")
+        result = dict(row)
+        _apply_saved_pepperstone_test(result, saved_tests[rid])
+        return result
+
+    global _TRADING_JOURNAL_CACHE_KEY
+    with _TRADING_JOURNAL_ROWS_LOCK, _trade_allocation_lock():
+        claims = _load_trade_allocations()
+        retired = {key: record["status"] for key, record in claims.items()
+                   if saved_tests.get(record.get("row_id")) is True and record.get("status") in {"reserved", "ready"}}
+        claims_installed = False
+        path = TRADING_JOURNAL_PATH
+        before = path.read_bytes() if path.is_file() else None
+        after = None
+        if before:
+            journal = json.loads(before)
+            rows = journal if isinstance(journal, list) else journal["items"]
+            updated = [reconcile(row) for row in rows]
+            if rows != updated:
+                rows[:] = updated
+                after = json.dumps(journal, indent=2, ensure_ascii=False).encode("utf-8")
+        # SQLite is a projection and can be absent on an otherwise valid install.
+        db = TRADING_JOURNAL_SQLITE_PATH
+        conn = sqlite3.connect(db.resolve().as_uri() + "?mode=rw", uri=True) if db.is_file() else None
+        installed = False
+        try:
+            if conn is not None:
+                conn.execute("BEGIN IMMEDIATE")
+                for rid in saved_tests:
+                    hit = conn.execute("SELECT payload_json FROM journal_trades WHERE id=?", (rid,)).fetchone()
+                    if not hit:
+                        continue
+                    row = json.loads(hit[0])
+                    if row.get("id") != rid:
+                        raise ValueError("SQLite payload has a conflicting trade ID")
+                    updated = reconcile(row)
+                    if updated != row:
+                        conn.execute("UPDATE journal_trades SET payload_json=? WHERE id=?", (json.dumps(updated), rid))
+                    metric = conn.execute("SELECT payload_json FROM journal_metrics WHERE id=?", (rid,)).fetchone()
+                    if metric:
+                        values = json.loads(metric[0])
+                        if "is_test_trade" in values and values["is_test_trade"] is not saved_tests[rid]:
+                            values["is_test_trade"] = saved_tests[rid]
+                            conn.execute("UPDATE journal_metrics SET payload_json=? WHERE id=?", (json.dumps(values), rid))
+            if retired:
+                _retire_saved_test_claims(claims, saved_tests)
+                _save_trade_allocations(claims)
+                claims_installed = True
+            if after is not None:
+                if path.read_bytes() != before:
+                    raise RuntimeError("Journal metadata changed before saving Test")
+                _atomic_write_bytes(path, after)
+                installed = True
+                _TRADING_JOURNAL_CACHE_KEY = None
+            if conn is not None:
+                conn.commit()
+        except Exception:
+            if installed and path.read_bytes() == after:
+                _atomic_write_bytes(path, before)
+            if claims_installed and _load_trade_allocations() == claims:
+                for key, status in retired.items():
+                    claims[key]["status"] = status
+                _save_trade_allocations(claims)
+            raise
+        finally:
+            if conn is not None:
+                conn.close()
+    if after is not None:
+        _invalidate_trading_journal_view_snapshot()
+
+
 def _preserve_workbook_manual_fields(
     current: Dict[str, object], workbook_row: Dict[str, object]
 ) -> Dict[str, object]:
@@ -7774,6 +7857,9 @@ def _preserve_workbook_manual_fields(
             merged["manual_overrides"] = manual
             merged["manual_override_fields"] = sorted(set(merged.get("manual_override_fields") or []) | set(manual))
             merged = _apply_journal_classification(merged)
+        saved_test = workbook_row.get("is_test_trade")
+        if current.get("id") == workbook_row.get("id") and isinstance(saved_test, bool):
+            _apply_saved_pepperstone_test(merged, saved_test)
     return merged
 
 
@@ -27945,7 +28031,7 @@ def _backfill_trade_row_context_fields(row: Dict[str, object]) -> Dict[str, obje
         patched["stop_loss"] = _to_float(ctx.get("stop_loss")) if _to_float(ctx.get("stop_loss")) is not None else ctx.get("stop_loss")
     if patched.get("take_profit") in (None, "") and ctx.get("take_profit") not in (None, ""):
         patched["take_profit"] = _to_float(ctx.get("take_profit")) if _to_float(ctx.get("take_profit")) is not None else ctx.get("take_profit")
-    if current_is_test_trade is None:
+    if current_is_test_trade is None and (not is_pepperstone_statement or proven):
         ctx_test = _normalize_test_trade_flag(ctx.get("is_test_trade"))
         if ctx_test is not None:
             patched["is_test_trade"] = ctx_test
@@ -43416,6 +43502,12 @@ def _sync_master_journal_workbook_unlocked(*, defer_github_sync: bool = False, e
             if path.exists()
             else {}
         )
+        if not isinstance(prebuilt_snapshot, dict):
+            _persist_saved_pepperstone_tests({
+                rid: edits["is_test_trade"] for rid, edits in (manual_overrides or {}).items()
+                if re.fullmatch(r"pepperstone_mt5:[^:]+:(?:position|closing-deals):.+", rid)
+                and isinstance(edits.get("is_test_trade"), bool)
+            })
         _finish_substage("manual_override_read")
         def _normalize_rows_for_prewrite() -> Tuple[List[Dict[str, object]], Dict[str, object]]:
             nonlocal snapshot
@@ -45820,6 +45912,8 @@ def _import_uploaded_trading_journal_file(
             ) -> Dict[str, object]:
                 normalized = _normalize_journal_profit_fields(dict(row))
                 normalized.pop("updated_at", None)
+                if _is_pepperstone_mt5_trade(normalized):
+                    normalized.pop("manual_updated_at", None)
                 safe = _json_safe(normalized)
 
                 missing = object()
@@ -45966,11 +46060,14 @@ def _import_uploaded_trading_journal_file(
                 and not preflight_state_delta_row_ids
             )
             if fast_path_noop:
-                # A workbook may contain user-entered MT5 fields that are not
-                # part of the imported trade projection. Reflect those fields
-                # in the in-memory cache only; the verified workbook remains
-                # authoritative and no JSON/workbook/GitHub write is needed.
+                # Preserve explicitly saved Test values durably even when
+                # every broker input already matches the workbook. Other
+                # display-only fields can still be hydrated in memory.
                 global _TRADING_JOURNAL_CACHE, _TRADING_JOURNAL_CACHE_KEY
+                _persist_saved_pepperstone_tests({
+                    rid: workbook_map[rid]["is_test_trade"] for rid, row in preflight_parsed_map.items()
+                    if _is_pepperstone_mt5_trade(row) and isinstance(workbook_map[rid].get("is_test_trade"), bool)
+                })
                 cached_rows = _get_trading_journal_rows()
                 cached_by_id = {
                     str(item.get("id") or "").strip(): dict(item)
@@ -45979,7 +46076,7 @@ def _import_uploaded_trading_journal_file(
                 }
                 for row_id, workbook_row in workbook_map.items():
                     current_row = cached_by_id.get(row_id)
-                    if current_row is None or not _is_pepperstone_mt5_trade(workbook_row):
+                    if current_row is None or not _is_pepperstone_mt5_trade(current_row):
                         continue
                     cached_by_id[row_id] = _preserve_workbook_manual_fields(
                         current_row, workbook_row

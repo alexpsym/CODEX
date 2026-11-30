@@ -1244,6 +1244,8 @@ def test_pepperstone_legacy_zero_stays_historical_and_compatible_cashflow_can_up
 def test_pepperstone_mt5_import_is_idempotent_preserves_manual_fields_and_applies_balance(
     temp_state_paths: Path, monkeypatch: pytest.MonkeyPatch
 ):
+    from tools import master_journal_workbook as journal
+    monkeypatch.setattr(journal, "REPO_ROOT", temp_state_paths)
     # Isolate durable contexts before the normal import touches classification enrichment.
     monkeypatch.setattr(master_service,'TRADE_CONTEXTS_PATH',temp_state_paths/'contexts.json')
     monkeypatch.setattr(master_service,'_TRADE_CONTEXTS_CACHE',{})
@@ -1340,7 +1342,9 @@ def test_pepperstone_mt5_import_is_idempotent_preserves_manual_fields_and_applie
     assert stored[row_id]["account"] == "PEPPERSTONE DEMO"
     assert stored[row_id]["timeframe"] == "M5"
     assert stored[row_id]["is_test_trade"] is True
-    assert stored[row_id]["manual_overrides"] == {"result_pct": 1.25}
+    assert stored[row_id]["manual_overrides"] == {"result_pct": 1.25, "is_test_trade": True}
+    monkeypatch.setattr(master_service, "_TRADING_JOURNAL_CACHE", None)
+    assert master_service._get_trading_journal_rows()[0]["manual_overrides"]["is_test_trade"] is True
     assert stored[row_id]["result_pct"] == 1.25
     assert {key: stored[row_id][key] for key in financial_fields} == original_financials
     assert workbook_state["balances"][0]["balance"] == pytest.approx(1114.20)
@@ -9327,6 +9331,177 @@ def test_saved_excel_actual_import_and_incremental_recovery(temp_state_paths, mo
     replay=master_service._replay_trading_journal_incremental_recovery(dict(master_service.TRADING_JOURNAL_DERIVED_REFRESH_STATE))
     assert replay['ok'],replay
     assert len(journal.read_master_journal_source(path)['items'])==2
+
+
+def test_saved_pepperstone_test_survives_duplicate_overlap_and_resync(temp_state_paths, monkeypatch):
+    import os
+    import sqlite3
+    import zipfile
+    from html import escape
+    from contextlib import closing
+    import requests
+    from tools import master_journal_workbook as journal
+    from test_master_journal_workbook import _simulation_cache_fixture, sample_snapshot
+
+    ms = master_service
+    root = temp_state_paths
+    path = root / 'Trading Journal.xlsx'
+    fx = root / 'FOREX'
+    year = fx / '2026'
+    winner_folder = year / 'F1170'
+    winner_folder.mkdir(parents=True)
+    (winner_folder / 'chart.png').write_bytes(b'authored chart')
+    monkeypatch.setattr(journal, 'REPO_ROOT', root)
+    monkeypatch.setattr(journal, 'REPORT_START_YEAR', 2026)
+    monkeypatch.setattr(journal, 'REPORT_MIN_END_YEAR', 2026)
+    monkeypatch.setattr(journal, '_trade_folder_roots', lambda prefix, explicit_root=None: [fx if prefix == 'F' else root/'CRYPTO'])
+    monkeypatch.setenv('TRADING_JOURNAL_FOREX_ROOT', str(fx))
+    monkeypatch.setenv('TRADING_JOURNAL_CRYPTO_ROOT', str(root / 'CRYPTO'))
+    monkeypatch.setattr(ms, '_journal_transaction_lock_path', lambda _: root / 'transaction.lock')
+    monkeypatch.setattr(ms, 'TRADE_CONTEXTS_PATH', root / 'contexts.json')
+    monkeypatch.setattr(ms, '_trade_context_backup_fallback_enabled', lambda: False)
+    monkeypatch.setattr(ms, '_TRADE_CONTEXTS_CACHE', {})
+    monkeypatch.setattr(requests.sessions.Session, 'request', lambda *a, **kw: pytest.fail('external transport'))
+
+    def html(rows):
+        return ('<html><table>' + ''.join('<tr>' + ''.join('<td>' + escape(str(v)) + '</td>' for v in row)
+                + '</tr>' for row in rows) + '</table></html>').encode('utf-16')
+
+    def deals(index, profit, end):
+        pair = _pepperstone_mt5_balance_rows(login='620002', period='2026.11.16 00:00 - 2026.11.17 02:04',
+                                            final_balance=end, profit=profit)[7:9]
+        for offset, row in enumerate(pair):
+            row[1], row[7], row[8] = str(900000 + 2*index + offset), str(800000 + 2*index + offset), str(700000 + index)
+            row[2] = 'AUDCAD.a'
+            row[0] = row[0].replace('07:', f'{index:02}:').replace('08:', f'{index+1:02}:')
+        return pair
+
+    private = os.environ.get('LTT_PRIVATE_MT5_STATEMENT')
+    if private:
+        payload = Path(private).read_bytes()
+    else:
+        base = _pepperstone_mt5_balance_rows(login='620002', period='2026.11.05 00:00 - 2026.11.17 02:04',
+                                             final_balance=50005.66, profit=5.66)
+        rows = base[:7]
+        balance = 50000
+        for i, profit in enumerate([-8.09, -1.74, 25.38, -9.89]):
+            balance += profit
+            rows.extend(deals(i, profit, balance))
+        payload = html(rows + [['Balance', 50005.66]])
+    trades, balance = ms._parse_excel_account_workbook('history.html', 'manual_upload', payload)
+    assert len(trades) == 4
+    winner = next(r for r in trades if r['net_profit'] > 0)
+    claims = {}
+    for i, row in enumerate(trades):
+        flag = row['net_profit'] < 0
+        row.update(is_test_trade=flag, trade_number='' if flag else 'F1170', notes='authored note')
+        scope, identities = journal._trade_folder_identity(row)
+        number = f'F{1180+i}' if flag else 'F1170'
+        claims[row['id']] = dict(row_id=row['id'], scope=scope, identities=sorted(identities),
+            trade_number=number, folder=str(year/number), root=str(fx), owner=f'fixture-{i}', status='ready')
+    (winner_folder/'.ltt-trade-owner.json').write_text(json.dumps(claims[winner['id']]['owner']))
+    journal._trade_allocation_state_path().parent.mkdir(parents=True)
+    journal._save_trade_allocations(claims)
+    snap = sample_snapshot()
+    snap['items'].extend(trades)
+    snap['balances'].append(balance)
+    journal._counter_build(snap, path, publish_recommendation_assets=False)
+    sim_part, sim_xml = _simulation_cache_fixture(path, existing=True)
+    journal._saved_journal_seed(path)
+    stale = copy.deepcopy(snap['items'])
+    for r in stale:
+        if r['id'] in claims:
+            r.update(is_test_trade=False, manual_overrides={'is_test_trade':False},
+                     trade_number=claims[r['id']]['trade_number'], trade_folder=claims[r['id']]['folder'])
+    ms._set_trading_journal_rows(stale)
+    ms._persist_trading_journal_sqlite(dict(snap, items=stale))
+
+    def attempt(data):
+        result = ms._import_uploaded_trading_journal_file('statement.html', data)
+        assert result['ok'], (result.get('message'), result.get('errors'), result.get('rollback_errors'))
+    def readback():
+        ms._TRADING_JOURNAL_CACHE = ms._TRADING_JOURNAL_CACHE_KEY = None
+        return {r['id']: r for r in ms._get_trading_journal_rows()}
+    def assert_originals():
+        runtime = readback()
+        saved = {r['id']: r for r in journal.read_master_journal_source(path)['items']}
+        with closing(sqlite3.connect(ms.TRADING_JOURNAL_SQLITE_PATH)) as db:
+            for r in trades:
+                rid, flag = r['id'], r['net_profit'] < 0
+                sql = json.loads(db.execute('SELECT payload_json FROM journal_trades WHERE id=?',(rid,)).fetchone()[0])
+                for record in (saved[rid], runtime[rid], sql):
+                    assert record['is_test_trade'] is flag
+                    assert (record.get('trade_number') or '') == ('' if flag else 'F1170')
+                    assert record['net_profit'] == r['net_profit']
+                assert saved[rid]['notes'] == 'authored note'
+                if flag:
+                    assert not Path(claims[rid]['folder']).exists()
+                    assert journal._load_trade_allocations()[rid]['status'] == 'retired_test'
+        with zipfile.ZipFile(path) as package:
+            assert package.read(sim_part) == sim_xml
+        assert (winner_folder/'chart.png').read_bytes() == b'authored chart'
+
+    attempt(payload)
+    attempt(payload)
+    assert_originals()
+    native = ms._mt5_html_rows(payload)
+    header = _pepperstone_mt5_balance_rows(login='620002', period='', final_balance=0, profit=0)[6]
+    extended = html(native + [['Deals'],header] + deals(5, -3, 50002.66) + deals(7, 4, 50006.66) + [['Balance',50006.66]])
+    attempt(extended)
+    assert_originals()
+    added = [r for r in readback().values() if r.get('symbol') == 'AUDCAD' and r['id'] not in claims]
+    assert len(added) == 2
+    def cells(book):
+        sheet = book['Trade Log']
+        cols = journal._trade_log_header_map(sheet)
+        return {sheet.cell(i,cols['Row ID']).value: {k:sheet.cell(i,cols[k]) for k in ('Trade Number','Test','Notes')}
+                for i in range(4,sheet.max_row+1)}
+    wb = load_workbook(path)
+    rows = cells(wb)
+    for r in trades + added:
+        c = rows[r['id']]
+        expected_fill = journal.TEST_TRADE_FILL if r['id'] in claims and r['net_profit'] < 0 else (
+            journal.LOSS_FILL if r['net_profit'] < 0 else journal.PROFIT_FILL)
+        assert c['Notes'].fill.fgColor.rgb.endswith(expected_fill)
+        if r['id'] == winner['id'] or r in added:
+            assert c['Trade Number'].hyperlink and c['Trade Number'].value
+    loss, gain = sorted(added, key=lambda r:r['net_profit'])
+    assert len({rows[r['id']]['Trade Number'].value for r in (winner,loss,gain)}) == 3
+    # Save a fresh No -> Yes edit. Preserve the independently authored SIM cache
+    # while emulating an Excel save with a narrowly edited worksheet package.
+    field = rows[loss['id']]['Test']; assert field.value == 'No';coord=field.coordinate
+    wb.close()
+    with zipfile.ZipFile(path) as src, zipfile.ZipFile(path.with_suffix('.edit'), 'w') as dst:
+        part = journal._worksheet_ooxml_part_name(src, 'Trade Log')
+        for info in src.infolist():
+            data = src.read(info)
+            if info.filename == part:
+                import re
+                pattern = rb'(<c\b[^>]*\br="'+coord.encode()+rb'"[^>]*>(?:(?!</c>).)*?<t[^>]*>)No(</t>)'
+                data,n = re.subn(pattern,rb'\g<1>Yes\2',data,flags=re.S); assert n == 1
+            dst.writestr(info, data)
+    path.with_suffix('.edit').replace(path)
+    ms._save_calculator_trade_contexts([dict(broker='pepperstone',account='demo',instrument=loss['symbol'],
+        side=loss['side'],order_id=loss['raw_refs']['opening_order_id'],is_test_trade=False,
+        calculation_context_id='saved-no',local_tracking=True,local_tracking_kind='pepperstone_calculator',
+        order_type='market',classification_overrides={'is_test_trade': False})])
+    readback()
+    result = ms._sync_master_journal_workbook(defer_github_sync=True, sync_caller='resync')
+    assert result.get('master_journal_ok'), result.get('master_journal_error')
+    assert_originals()
+    assert readback()[loss['id']]['manual_overrides']['is_test_trade'] is True
+    assert not readback()[loss['id']].get('trade_number')
+    wb = load_workbook(path)
+    final = cells(wb)
+    assert final[loss['id']]['Test'].value == 'Yes'
+    assert final[loss['id']]['Trade Number'].value is None
+    assert final[loss['id']]['Trade Number'].hyperlink is None
+    assert final[loss['id']]['Notes'].fill.fgColor.rgb.endswith(journal.TEST_TRADE_FILL)
+    assert final[winner['id']]['Trade Number'].hyperlink.target.endswith('F1170')
+    assert final[gain['id']]['Trade Number'].hyperlink
+    wb.close()
+    if os.environ.get('LTT_PRIVATE_CANDIDATE'):
+        Path(os.environ['LTT_PRIVATE_CANDIDATE']).write_bytes(path.read_bytes())
 
 
 def test_pepperstone_demo_rollover_retry_and_replay(temp_state_paths, monkeypatch):

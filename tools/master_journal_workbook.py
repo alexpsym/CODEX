@@ -1753,6 +1753,9 @@ def _size_recommendation(kind: str, winner_avg: Any, loser_avg: Any) -> str:
 
 
 def _target_r_row_is_test_trade(row: Dict[str, Any]) -> bool:
+    saved = (row.get("manual_overrides") or {}).get("is_test_trade")
+    if str(row.get("id") or "").startswith("pepperstone_mt5:") and isinstance(saved, bool):
+        return saved
     marker_keys = {
         "is_test_trade",
         "is_test",
@@ -5178,7 +5181,7 @@ def _trade_folder_symbol(row: Mapping[str, Any], prefix: str) -> str:
     return symbol
 
 
-def _existing_workbook_trade_numbers(path: Path) -> Tuple[set[str], Dict[str, str]]:
+def _existing_workbook_trade_numbers(path: Path, *, saved_tests=None) -> Tuple[set[str], Dict[str, str]]:
     values: set[str] = set()
     by_row_id: Dict[str, str] = {}
     if not Path(path).exists():
@@ -5197,7 +5200,9 @@ def _existing_workbook_trade_numbers(path: Path) -> Tuple[set[str], Dict[str, st
         if not number_col:
             return values, by_row_id
         data_start_row = _trade_log_data_start_row(ws)
-        last_column = max(number_col, row_id_col or number_col)
+        test_col = headers.get("Test")
+        type_col = headers.get("Row Type")
+        last_column = max(number_col, row_id_col or 0, test_col or 0, type_col or 0)
         for row in ws.iter_rows(
             min_row=data_start_row,
             max_row=ws.max_row,
@@ -5205,6 +5210,14 @@ def _existing_workbook_trade_numbers(path: Path) -> Tuple[set[str], Dict[str, st
             max_col=last_column,
             values_only=True,
         ):
+            if saved_tests is not None and row_id_col and test_col and type_col:
+                rid = str(row[row_id_col - 1] or "").strip()
+                flag = _saved_test_flag(row[test_col - 1])
+                if (rid.startswith("pepperstone_mt5:") and str(row[type_col - 1]).lower() == "trade"
+                        and flag is not None):
+                    if rid in saved_tests:
+                        raise ValueError("Duplicate Pepperstone trade Row ID in saved workbook")
+                    saved_tests[rid] = flag
             number = str(row[number_col - 1] or "").strip().upper()
             if not number:
                 continue
@@ -5381,6 +5394,40 @@ def early_trade_folder_rows(contexts: Sequence[Mapping[str, Any]]) -> List[Dict[
     return rows
 
 
+def _saved_test_flag(value):
+    token = str(value).strip().casefold()
+    if token in {"yes", "y", "true", "1"}:
+        return True
+    if token in {"no", "n", "false", "0"}:
+        return False
+    return None
+
+
+def _apply_saved_pepperstone_test(row, flag):
+    """An explicit saved Test cell owns this classification for its stable trade ID."""
+    row["is_test_trade"] = flag
+    manual = dict(row.get("manual_overrides") or {})
+    manual["is_test_trade"] = flag
+    row["manual_overrides"] = manual
+    row["manual_override_fields"] = sorted(set(row.get("manual_override_fields") or ()) | set(manual))
+    if "is_test_trade" in (row.get("metrics") or {}):
+        row["metrics"] = dict(row["metrics"], is_test_trade=flag)
+    if flag:
+        row["trade_number"] = ""
+        row["trade_folder"] = ""
+        if "trade_number" in manual:
+            manual["trade_number"] = ""
+
+
+def _retire_saved_test_claims(state, saved_tests):
+    changed = False
+    for record in state.values():
+        if saved_tests.get(record.get("row_id")) is True and record.get("status") in {"reserved", "ready"}:
+            record["status"] = "retired_test"
+            changed = True
+    return changed
+
+
 def apply_early_trade_folder_allocations(rows: Sequence[Dict[str, Any]]) -> None:
     """Transfer ready allocations into source rows; no directory/workbook I/O."""
     state = _load_trade_allocations()
@@ -5438,6 +5485,14 @@ def assign_trade_numbers_and_create_folders(
     with _trade_allocation_lock():
         _TRADE_FOLDER_INDEX_CACHE.clear()
         state = _load_trade_allocations()
+        saved_tests = {}
+        workbook_numbers = (_existing_workbook_trade_numbers(Path(workbook_path), saved_tests=saved_tests)
+                            if workbook_path else (set(), {}))
+        if not dry_run and _retire_saved_test_claims(state, saved_tests):
+            _save_trade_allocations(state)
+        for row in rows:
+            if row.get("id") in saved_tests:
+                _apply_saved_pepperstone_test(row, saved_tests[row["id"]])
         # A journal/repair process can win the lock before the service worker.
         # Drain the same durable acceptance outbox first, using its original date.
         outbox = _trade_allocation_state_path().with_name("trade_contexts.json")
@@ -5457,9 +5512,9 @@ def assign_trade_numbers_and_create_folders(
                     if "is_test_trade" in overlay and "is_test_trade" not in (row.get("manual_overrides") or {}):
                         row["is_test_trade"] = overlay["is_test_trade"]
             if pending:
-                _assign_trade_numbers_locked(pending, workbook_path=workbook_path,
+                _assign_trade_numbers_locked(pending, workbook_path=workbook_path, workbook_numbers=workbook_numbers,
                     forex_root=forex_root, crypto_root=crypto_root, dry_run=dry_run, state=state)
-        return _assign_trade_numbers_locked(rows, workbook_path=workbook_path,
+        return _assign_trade_numbers_locked(rows, workbook_path=workbook_path, workbook_numbers=workbook_numbers,
             forex_root=forex_root, crypto_root=crypto_root, dry_run=dry_run, state=state)
 
 
@@ -5470,12 +5525,12 @@ def _assign_trade_numbers_locked(
     forex_root: Path | None = None,
     crypto_root: Path | None = None,
     dry_run: bool = False,
-    state: Dict[str, Any],
+    state: Dict[str, Any], workbook_numbers,
 ) -> Dict[str, Any]:
     """Assign missing canonical trade numbers only after their chart folder is available."""
-    workbook_numbers, workbook_by_row_id = _existing_workbook_trade_numbers(Path(workbook_path)) if workbook_path else (set(), {})
+    used_numbers, workbook_by_row_id = workbook_numbers
     used: Dict[str, set[int]] = {"F": set(), "C": set()}
-    for value in [*workbook_numbers, *(row.get("trade_number") for row in rows),
+    for value in [*used_numbers, *(row.get("trade_number") for row in rows),
                   *(record["trade_number"] for record in state.values())]:
         for prefix in ("F", "C"):
             ordinal = _trade_number_ordinal(value, prefix)
@@ -5567,7 +5622,7 @@ def _assign_trade_numbers_locked(
         # Another candidate in this batch may already own this exact accepted entry.
         if any(_trade_folder_scope(record["scope"]) == scope and identities.intersection(record["identities"])
                for record in state.values()):
-            replay = _assign_trade_numbers_locked([row], workbook_path=workbook_path,
+            replay = _assign_trade_numbers_locked([row], workbook_path=workbook_path, workbook_numbers=workbook_numbers,
                 forex_root=forex_root, crypto_root=crypto_root, dry_run=dry_run, state=state)
             preserved += replay["preserved_existing"]
             skipped_root.extend(replay["skipped_unresolved_root_or_market"])
@@ -7166,6 +7221,8 @@ def _normalize_master_journal_rows(
         combined.update(safe_override)
         row["manual_overrides"] = combined
         row["manual_override_fields"] = sorted(combined)
+        if str(row.get("id") or "").startswith("pepperstone_mt5:") and isinstance(safe_override.get("is_test_trade"), bool):
+            _apply_saved_pepperstone_test(row, safe_override["is_test_trade"])
         overrides_applied += 1
 
     diagnostics = {
@@ -9541,8 +9598,9 @@ def read_master_journal_manual_overrides(path: Path) -> Dict[str, Dict[str, Any]
             edits={}
             test_i=idx.get('Test')
             if test_i is not None:
-                t=str(r[test_i] or '').strip().lower()
-                edits['is_test_trade']=t in {'yes','true','1'}
+                flag = _saved_test_flag(r[test_i])
+                if flag is not None or not rid.startswith('pepperstone_mt5:'):
+                    edits['is_test_trade'] = bool(flag)
             for col,field in [('Setup','setup'),('Timeframe','timeframe'),('Breakeven','breakeven'),('Notes','notes'), *TRADE_LOG_MANUAL_FIELD_MAP.items()]:
                 i=idx.get(col)
                 if i is None:
@@ -16773,6 +16831,12 @@ def read_master_journal_source(path: Path) -> Dict[str, Any]:
                 row_id = computed_id
             currency = str(r[idx.get('Currency')] or '').strip() if 'Currency' in idx else ''
             item={'id': row_id or computed_id, 'row_type':row_type,'account':account,'symbol':symbol,'side':side,'open_time':open_time,'close_time':close_time,'qty':_num(r[idx.get('Qty')]) if 'Qty' in idx else None,'entry_price':_num(r[idx.get('Entry Price')]) if 'Entry Price' in idx else None,'exit_price':_num(r[idx.get('Exit Price')]) if 'Exit Price' in idx else None,'stop_loss':_num(r[i_stop]) if i_stop is not None else None,'take_profit':_num(r[i_tp]) if i_tp is not None else None,'stop_loss_distance_pct':_normalize_pct_distance_cell(r[i_stop_dist], row_cells[i_stop_dist].number_format) if i_stop_dist is not None and i_stop_dist < len(row_cells) else None,'target_distance_pct':_normalize_pct_distance_cell(r[i_target_dist], row_cells[i_target_dist].number_format) if i_target_dist is not None and i_target_dist < len(row_cells) else None,'commission':_num(r[idx.get('Commission')]) if 'Commission' in idx else None,'net_profit':_num(r[i_pnl]) if i_pnl is not None else None,'result_pct':_excel_fraction_to_pct_points(r[i_result_pct]) if i_result_pct is not None else None,'r_multiple':_num(r[idx.get('R-Multiple')]) if 'R-Multiple' in idx else None,'balance_after_trade':balance_after,'balance_after_trade_source':'master_journal','trade_duration_seconds':duration,'is_test_trade':str(r[idx.get('Test')]).strip().lower() in {'yes','y','true','1'} if 'Test' in idx else False,'setup':r[idx.get('Setup',17)] if 'Setup' in idx else '','timeframe':r[idx.get('Timeframe',18)] if 'Timeframe' in idx else '','breakeven':r[idx.get('Breakeven',19)] if 'Breakeven' in idx else '','notes':r[idx.get('Notes',20)] if 'Notes' in idx else '','cashflow_amount':cashflow_amount,'cashflow_new_balance':cashflow_new_balance,'currency':currency, 'asset_class': asset_class, 'source':'master_journal'}
+            if str(item['id']).startswith('pepperstone_mt5:') and row_type == 'trade':
+                flag = _saved_test_flag(r[idx['Test']]) if 'Test' in idx else None
+                if flag is None:
+                    item.pop('is_test_trade', None)
+                else:
+                    item['is_test_trade'] = flag
             if TRADE_NUMBER_HEADER in idx:
                 trade_number_value = r[idx[TRADE_NUMBER_HEADER]] if idx[TRADE_NUMBER_HEADER] < len(r) else ""
                 item["trade_number"] = "" if trade_number_value is None else str(trade_number_value).strip()
@@ -20686,7 +20750,7 @@ def _trade_number_cell_styles_xml(payload, updates):
     return result
 
 
-def prepare_test_trade_fill_package(path: Path, candidate_path: Path, *, expected_sha256: str):
+def prepare_test_trade_fill_package(path: Path, candidate_path: Path, *, expected_sha256: str, row_ids=None):
     """Prepare and validate a fill-only OOXML candidate; caller owns lock/install.
 
     Original style indices and unrelated package bytes remain intact. No journal
@@ -20765,11 +20829,21 @@ def prepare_test_trade_fill_package(path: Path, candidate_path: Path, *, expecte
                 if len(comparison) < 1:
                     comparison.append(info)
                 continue
+            if row_ids is not None and info["id"] not in row_ids:
+                continue
             marked.append(info)
             blue_id = intern(fills, deepcopy(blue))
             for col in range(1, last_col + 1):
                 cell = cells.get(col)
                 old_id = int(cell.get('s', '0')) if cell is not None else int(row.get('s', '0'))
+                if row_ids is not None:
+                    old_fill = fills[int(xfs[old_id].get('fillId', '0'))]
+                    pattern = old_fill.find('s:patternFill', ns)
+                    color = old_fill.find('s:patternFill/s:fgColor', ns)
+                    palette = {PROFIT_FILL, LOSS_FILL, TEST_TRADE_FILL}
+                    if (pattern is None or (pattern.get('patternType') and
+                            (color is None or color.get('rgb', '')[-6:].upper() not in palette))):
+                        continue  # Preserve an authored fill outside the generated palette.
                 if old_id not in style_map:
                     xf = deepcopy(xfs[old_id]); xf.set('fillId', str(blue_id))
                     style_map[old_id] = intern(xfs, xf)
@@ -20808,7 +20882,8 @@ def prepare_test_trade_fill_package(path: Path, candidate_path: Path, *, expecte
                 block = block.replace(old_xml, new_xml, 1)
                 changed_rules.append({'priority': rule.get('priority'), 'before': old, 'after': new})
             return block
-        patched = re.sub(rb'<conditionalFormatting\b[^>]*>.*?</conditionalFormatting>', patch_cf, sheet_bytes, flags=re.S)
+        patched = (re.sub(rb'<conditionalFormatting\b[^>]*>.*?</conditionalFormatting>', patch_cf, sheet_bytes, flags=re.S)
+                   if marked else sheet_bytes)
         patched = _trade_number_cell_styles_xml(patched, updates)
         for row_no, entries in missing.items():
             pattern = rb'(<row\b[^>]*\br="' + str(row_no).encode() + rb'"[^>]*>)(.*?)(</row>)'
@@ -23461,6 +23536,71 @@ def _saved_journal_seed(path):
             target.writestr(copy(info), data)
 
 
+def _remove_saved_test_folder_links(candidate, source, ownership, source_rows, test_ids):
+    """Clear only an unchanged generated number with a matching retired folder claim."""
+    claims = _load_trade_allocations()
+    if not any(claim.get('row_id') in test_ids and claim.get('status') == 'retired_test'
+               for claim in claims.values()):
+        return
+    ws = source[TRADE_LOG_SHEET]
+    headers = _trade_log_header_map(ws)
+    with candidate.open('rb') as handle:
+        book = load_workbook(handle, keep_links=True)
+    try:
+        target = book[TRADE_LOG_SHEET]
+        _, indices, _, _ = _saved_journal_map(book)
+        final_ownership = _saved_journal_ownership(book)
+        updates = {}
+        for rid in test_ids.intersection(indices[TRADE_LOG_SHEET]):
+            row = source_rows.get(rid)
+            if row is None:
+                continue
+            cell = ws.cell(row, headers[TRADE_NUMBER_HEADER])
+            if not cell.value or not cell.hyperlink or not cell.hyperlink.target:
+                continue
+            key = json.dumps([TRADE_LOG_SHEET, rid, TRADE_NUMBER_HEADER])
+            if ownership['cells'].get(key) != _saved_journal_value(cell) or key in ownership.get('protected', {}):
+                continue
+            matches = [claim for claim in claims.values() if claim.get('row_id') == rid]
+            if len(matches) != 1 or matches[0].get('status') != 'retired_test':
+                continue
+            claim = matches[0]
+            folder = Path(claim['folder'])
+            link = cell.hyperlink.target
+            try:
+                linked = Path.from_uri(link) if link.startswith('file:') else candidate.parent / link
+            except ValueError:
+                continue
+            if cell.value != claim['trade_number'] or linked.resolve() != folder.resolve():
+                continue
+            index = indices[TRADE_LOG_SHEET][rid]
+            number = target.cell(index, headers[TRADE_NUMBER_HEADER])
+            if number.value != cell.value or not number.hyperlink or number.hyperlink.target != cell.hyperlink.target:
+                raise RuntimeError('Generated test trade link changed while preparing candidate')
+            updates[number.coordinate] = dict(id=rid, id_cell=target.cell(index, headers['Row ID']).coordinate,
+                old_number=cell.value, old_link=cell.hyperlink.target, new_number=None)
+            final_ownership['cells'][key] = ['blank']
+            final_ownership.get('protected', {}).pop(key, None)
+    finally:
+        book.close()
+    if updates:
+        unlinked = candidate.with_suffix('.test-links.xlsx')
+        resealed = candidate.with_suffix('.test-link-ownership.xlsx')
+        try:
+            patch_existing_trade_numbers_and_links(candidate, unlinked, updates)
+            with zipfile.ZipFile(unlinked) as src, zipfile.ZipFile(resealed, 'x') as dst:
+                dst.comment = src.comment
+                for info in src.infolist():
+                    content = src.read(info.filename)
+                    if info.filename == 'xl/workbook.xml':
+                        content = _saved_journal_names(content, final_ownership)
+                    dst.writestr(copy(info), content)
+            os.replace(resealed, candidate)
+        finally:
+            unlinked.unlink(missing_ok=True)
+            resealed.unlink(missing_ok=True)
+
+
 def _saved_journal_update(path, snapshot, *, incremental, account_balance=None,
                           expected_survivor_row_ids=None, statistics_builder=None, new_row_ids=None):
     """Prepare the canonical generated projection, then permit exact value deltas
@@ -23516,6 +23656,12 @@ def _saved_journal_update(path, snapshot, *, incremental, account_balance=None,
                 continue
             saved = saved_rows.get(identity)
             if saved:
+                if identity.startswith('pepperstone_mt5:') and saved.get('row_type') == 'trade' and isinstance(saved.get('is_test_trade'), bool):
+                    _apply_saved_pepperstone_test(row, saved['is_test_trade'])
+                    if saved['is_test_trade'] and saved.get('trade_number'):
+                        # Keep the number and relationship together until the
+                        # audited package step can remove the exact owned link.
+                        preprotected.add(json.dumps([TRADE_LOG_SHEET, identity, TRADE_NUMBER_HEADER]))
                 for header, field in field_map.items():
                     key = json.dumps([TRADE_LOG_SHEET, identity, header]); cell = old.get(key)
                     if cell is None or field not in saved:
@@ -23635,6 +23781,19 @@ def _saved_journal_update(path, snapshot, *, incremental, account_balance=None,
             audit = _saved_journal_patch(original, candidate, source, operations, next_record,
                 append_donor_rows=append_donor_rows)
             _saved_journal_trade_layout(candidate, inserted)
+            test_ids = {rid for rid, row in saved_rows.items()
+                        if rid.startswith('pepperstone_mt5:') and row.get('row_type') == 'trade'
+                        and row.get('is_test_trade') is True}
+            if test_ids:
+                _remove_saved_test_folder_links(candidate, source, record, row_index[TRADE_LOG_SHEET], test_ids)
+                filled = proposal.with_suffix('.test-fill.xlsx')
+                try:
+                    fill = prepare_test_trade_fill_package(candidate, filled,
+                        expected_sha256=hashlib.sha256(candidate.read_bytes()).hexdigest(), row_ids=test_ids)
+                    if not fill['noop']:
+                        os.replace(filled, candidate)
+                finally:
+                    filled.unlink(missing_ok=True)
         finally:
             desired_book.close()
         if _saved_journal_identity(path) != original_identity or path.read_bytes() != original:
