@@ -289,8 +289,25 @@
     const strategy = pepperstoneStrategy();
     const inputs = { pepperstone_strategy: strategy };
     if (strategy === 'trendline') inputs.pepperstone_trendline_name = $('calc-pepperstone-trendline-name').value;
-    if (strategy === 'ema_bounce') inputs.pepperstone_ema_period = $('calc-pepperstone-ema-period').value;
+    if (strategy === 'ema_bounce') {
+      inputs.pepperstone_ema_period = $('calc-pepperstone-ema-period').value;
+      inputs.ema_offset = $('calc-ema-offset').value;
+      inputs.ema_offset_unit = $('calc-ema-offset-unit').value;
+    }
     return inputs;
+  }
+
+  let emaUnits;
+  function renderEmaEquivalent() {
+    const output = $('calc-ema-equivalent');
+    if (!output) return;
+    const raw = $('calc-ema-offset').value;
+    const points = $('calc-ema-offset-unit').value === 'points';
+    const ready = emaUnits?.key === stopContext() && emaUnits.point > 0 && emaUnits.pip > 0;
+    const ratio = ready ? emaUnits.pip / emaUnits.point : 0;
+    const value = points ? Number(raw) / ratio : Number(raw) * ratio;
+    output.textContent = ready && raw !== '' && Number.isFinite(value) && value >= 0
+      ? '= ' + Number(value.toPrecision(12)) + (points ? ' pips' : ' MT5 points') : '';
   }
 
   function syncPepperstoneStrategyUi() {
@@ -1712,6 +1729,8 @@
       if ((guidanceOnly?guidanceController:resolveController) !== controller || guidanceKey!==stopContext())return;
       if(guidanceOnly){if(instrument.broker!=='pepperstone'||chartSymbolKey(instrument.symbol)!==chartSymbolKey(state.resolvedSymbol))return;}
       else if(!adoptEffectiveRoute(instrument,symbol))return;
+      emaUnits = {key:stopContext(), point:Number(instrument.mt5_point_size), pip:Number(instrument.ema_offset_pip_size)};
+      renderEmaEquivalent();
       receiveStopGuidance(instrument.pepperstone_stop_guidance,stopContext());
       if(!guidanceOnly){loadJournalSummary(state.resolvedSymbol);loadInstrumentSpecs(state.resolvedSymbol);prewarmQuoteDependencies(state.resolvedSymbol);}
     } catch (e) {
@@ -1844,9 +1863,11 @@
     ['calc-pepperstone-strategy', 'change'],
     ['calc-pepperstone-trendline-name', 'input'],
     ['calc-pepperstone-ema-period', 'input'],
+    ['calc-ema-offset', 'input'], ['calc-ema-offset-unit', 'change'],
   ]) {
     $(id)?.addEventListener(event, () => {
       invalidateQuote();
+      renderEmaEquivalent();
       if (id === 'calc-pepperstone-strategy') {
         syncPepperstoneStrategyUi();
         refreshStopContext();

@@ -5949,7 +5949,8 @@ def _run_trader_controls_host(tmp_path, preset, market_cases=(), *, limit_cases=
         names.extend(["TrendlineExists", "GetTrendlinePriceAtTime", "IsValidDesktopTrendline",
                       "ResolveDesktopTrendline", "SaveDesktopActiveTrendline", "ExecuteDesktopTrendline",
                       "PlacePendingTrendlineGeneration", "SelectEmaBounceReference", "ValidateEmaBouncePeriods",
-                      "InitializeEmaBounce", "PricesMateriallyDiffer", "ExecuteDesktopEmaBounce"])
+                      "InitializeEmaBounce", "PricesMateriallyDiffer", "EmaEntryPrice", "ExactDesktopEmaOrder",
+                      "DesktopEmaTermsMatch", "MaintainDesktopEmaOrder", "ExecuteDesktopEmaBounce"])
     functions=[extract(name) for name in names]
     historical=subprocess.check_output([r'C:\Program Files\Git\cmd\git.exe','show','5ffe30f0673d651bddc7164172af534afc4cf075:mt5-clone/MQL5/Experts/Trader.mq5'],cwd=Path(__file__).resolve().parents[1]).decode('utf-8-sig')
     legacy=extract('ComputeAutoTP_NetRR',historical).replace('bool ComputeAutoTP_NetRR(', 'bool LegacyComputeAutoTP_NetRR(',1)
@@ -5995,13 +5996,23 @@ struct DesktopTraderCommand{string commandId,action;};
 struct DesktopTraderResult{string commandId,action,outcome,reason;uint32_t retcode=0;uint64_t ticket=0;};
 DesktopTraderCommand incoming;DesktopTraderResult lastResult;std::set<string> markers;
 struct Request{double volume,entry,sl,tp;string symbol;};std::vector<Request> requests;
+string pendingComment; bool pendingBuy=true, pendingActive=false, historyVisible=false, fillDuringModify=false;
+int modifies=0; int64_t pendingExpiry=0;
 struct FakeTrade{
  bool marketBuy=false;
+ bool OrderModify(uint64_t ticket,double entry,double sl,double tp,int,int64_t exp,double) {
+   if(ticket!=100 || !pendingActive || exp!=pendingExpiry)throw std::runtime_error("wrong modification identity/expiry");
+   ++modifies;
+   if(fillDuringModify){pendingActive=false;historyVisible=true;return false;}
+   auto &p=requests.back();p.entry=entry;p.sl=sl;p.tp=tp;return true;
+ }
  bool Buy(double v,string symbol,double price,double sl,double tp,string){if(price!=0)throw std::runtime_error("not at market");marketBuy=true;requests.push_back({v,ask,sl,tp,symbol});return true;}
  bool Sell(double v,string symbol,double price,double sl,double tp,string){if(price!=0)throw std::runtime_error("not at market");marketBuy=false;requests.push_back({v,bid,sl,tp,symbol});return true;}
  uint64_t ResultDeal(){return 0;}
- bool BuyLimit(double volume,double entry,string symbol,double sl,double tp,int,int64_t,string){requests.push_back({volume,entry,sl,tp,symbol});return true;}
- bool SellLimit(double,double,string,double,double,int,int64_t,string){throw std::runtime_error("unexpected sell");}
+ bool BuyLimit(double volume,double entry,string symbol,double sl,double tp,int,int64_t exp,string comment){
+    pendingBuy=true;pendingActive=true;pendingExpiry=exp;pendingComment=comment;requests.push_back({volume,entry,sl,tp,symbol});return true;}
+ bool SellLimit(double volume,double entry,string symbol,double sl,double tp,int,int64_t exp,string comment){
+    pendingBuy=false;pendingActive=true;pendingExpiry=exp;pendingComment=comment;requests.push_back({volume,entry,sl,tp,symbol});return true;}
  uint32_t ResultRetcode(){return 10009;}uint64_t ResultOrder(){return requests.empty()?0:100;}
  string ResultRetcodeDescription(){return "offline accepted";}
 }trade;
@@ -6058,6 +6069,7 @@ void ExecuteDesktopEmaBounce(DesktopTraderResult&){throw std::runtime_error("wro
     if strategy_cases:
         header = header[:header.index("void ExecuteDesktopTrendline(DesktopTraderResult&)")]
         header += _TRADER_STRATEGY_HOST_DOUBLES
+        header += adapt(source[source.index("struct DesktopEmaOrder"):source.index("// One handoff slot")])
     definitions=[];prototypes=['bool ComputeAutoTP_NetRR(double,bool,double,double,double,double&,int&,double&,string&,bool market=false);']
     for function in functions:
         function=adapt(function);at=function.index('{');signature=function[:at].strip();prototypes.append(signature+';')
@@ -6130,12 +6142,19 @@ int main(){try{
 # Only MT5 platform and durable storage are doubled. The handlers and placement
 # routines are extracted from the same production EA compiled for delivery.
 _TRADER_STRATEGY_HOST_DOUBLES = r"""
-const int _Period=15, MODE_EMA=1, PRICE_CLOSE=2, OBJ_TREND=3, OBJ_HLINE=4, OBJPROP_TYPE=5, OBJPROP_SELECTED=6,
+const int _Period=5, MODE_EMA=1, PRICE_CLOSE=2, OBJ_TREND=3, OBJ_HLINE=4, OBJPROP_TYPE=5, OBJPROP_SELECTED=6,
           TL_BUY_LIMIT=0, ORDER_TYPE_BUY_LIMIT=2, ORDER_TYPE_SELL_LIMIT=3, POSITION_TICKET=9,
           INIT_SUCCEEDED=0, INIT_PARAMETERS_INCORRECT=1, INIT_FAILED=2, EMA_BOUNCE_FAST=0;
 const int64_t TRENDLINE_ARM_GENERATION_MAX=100000;
 int Direction=0, TrendEMAPeriod=20, FastEMAPeriod=9, SlowEMAPeriod=20, BounceReferenceEMA=1;
 int hTrend=-1, hFast=-1, hSlow=-1, lifecycleWrites=0;
+int64_t currentBar=100;
+double fixtureEma=0, fixtureClose=159.560, EmaEntryOffsetPoints=0;
+const double EMPTY_VALUE=1e308;
+bool connected=true;
+string g_traderControlReason, g_traderControlOwnerId="fixture";
+const int TERMINAL_CONNECTED=1, TRADE_RETCODE_DONE=10009, TRADE_RETCODE_NO_CHANGES=10025;
+bool TerminalInfoInteger(int){return connected;}bool TraderControlAccountMatches(){return true;}
 bool UseDualEMA=true, RequireNamedTrendline=false, EnforceOneTradeAtATime=true;
 string g_trendName, TrendlineObjectName;
 std::vector<int> initializedPeriods;
@@ -6168,11 +6187,11 @@ double ObjectGetValueByTime(int,const string& name,int64_t time,int) {
 }
 int64_t iTime(const string& symbol,int timeframe,int shift) {
   if(symbol!=_Symbol || timeframe!=_Period || shift!=0)throw std::runtime_error("wrong trendline chart context");
-  return 100;
+  return currentBar;
 }
 double iClose(const string& symbol,int timeframe,int shift) {
   if(symbol!=_Symbol || timeframe!=_Period || shift!=1)throw std::runtime_error("wrong EMA chart context");
-  return 159.560;
+  return fixtureClose;
 }
 int iMA(const string& symbol,int timeframe,int period,int shift,int mode,int applied) {
   if(symbol!=_Symbol || timeframe!=_Period || shift!=0 || mode!=MODE_EMA || applied!=PRICE_CLOSE)
@@ -6182,14 +6201,15 @@ int iMA(const string& symbol,int timeframe,int period,int shift,int mode,int app
 }
 bool GetBufferValue(int handle,int buffer,int shift,double& price) {
   if(buffer!=0 || (shift!=0 && shift!=1))throw std::runtime_error("wrong EMA buffer");
-  if(handle==20)price=159.350;
+  if(fixtureEma>0)price=fixtureEma;
+  else if(handle==20)price=159.350;
   else if(handle==13)price=159.365;
   else if(handle==9)price=159.370;
   else return false;
   return true;
 }
 struct TrendlineLifecycleRecord {
-  bool exists=false,working=false,replacing=false;
+  bool exists=false,working=false,replacing=false,legacyPreflight=false;
   uint64_t ticket=0;
   int64_t generation=0,blockedGeneration=0,expiration=0;
   int orderType=0;
@@ -6209,10 +6229,24 @@ string TraderControlActiveTrendlineFile(){return "offline active trendline";}
 void MaintainTrendlineLifecycle(string,bool){throw std::runtime_error("unexpected reconciliation");}
 bool FindAnyPendingLimitForEA(uint64_t&){return false;}
 bool PositionSelect(string){return busyPosition;}
-bool OrderSelect(uint64_t){return true;}
-const int ORDER_TIME_EXPIRATION=1;
+bool OrderSelect(uint64_t ticket){return ticket==100 && pendingActive;}
+bool HistoryOrderSelect(uint64_t ticket){return ticket==100 && historyVisible && !pendingActive;}
+int CountTrendlinePendingIdentity(const TrendlineLifecycleRecord&,uint64_t&){return 0;}
+bool CanConsumeLegacyPreflight(const TrendlineLifecycleRecord&,string& why){why="unresolved";return false;}
+const int ORDER_TIME_EXPIRATION=1, ORDER_SYMBOL=2, ORDER_MAGIC=3, ORDER_COMMENT=4, ORDER_TYPE=5,
+          ORDER_STATE=6,ORDER_STATE_PLACED=2,ORDER_VOLUME_CURRENT=7,ORDER_VOLUME_INITIAL=8,ORDER_PRICE_OPEN=9,
+          ORDER_SL=10, ORDER_TP=11, ORDER_TYPE_TIME=12;
+string OrderGetString(int prop){if(prop==ORDER_SYMBOL)return _Symbol;if(prop==ORDER_COMMENT)return pendingComment;throw std::runtime_error("bad order property");}
+double OrderGetDouble(int prop){const auto& p=requests.back();
+  if(prop==ORDER_VOLUME_CURRENT||prop==ORDER_VOLUME_INITIAL)return p.volume;
+  if(prop==ORDER_PRICE_OPEN)return p.entry;if(prop==ORDER_SL)return p.sl;if(prop==ORDER_TP)return p.tp;
+  throw std::runtime_error("bad order property");}
 int64_t PositionGetInteger(int){return 0;}
-int64_t OrderGetInteger(int){return 0;}
+int64_t OrderGetInteger(int prop){
+  if(prop==ORDER_MAGIC)return 91001;if(prop==ORDER_TIME_EXPIRATION)return pendingExpiry;
+  if(prop==ORDER_TYPE_TIME)return ORDER_TIME_SPECIFIED;if(prop==ORDER_STATE)return ORDER_STATE_PLACED;
+  if(prop==ORDER_TYPE)return pendingBuy?ORDER_TYPE_BUY_LIMIT:ORDER_TYPE_SELL_LIMIT;
+  throw std::runtime_error("unknown order property");}
 """
 
 
@@ -6222,10 +6256,11 @@ def _strategy_controls_cases(cases, numeric, booleans):
         "limit": ("limit", "159.360", ".12"),
         "trendline": ("trendline", "159.360", ".12"),
         "ema20": ("ema_bounce", "159.350", ".12"),
-        "ema13": ("ema_bounce", "159.365", ".11"),
+        "ema13": ("ema_bounce", "159.370", ".11"),
     }
     fragments = []
     for case, preset in cases.items():
+        if case == "aud9": continue
         action, entry, volume = expected[case]
         settings = "\n".join(f"{key}={preset.get(key, '0')};" for key in numeric+booleans)
         name = json.dumps(preset.get("TrendlineObjectName", ""))
@@ -6237,6 +6272,7 @@ def _strategy_controls_cases(cases, numeric, booleans):
         TrendlineObjectName={name}; RequireNamedTrendline={strict}; Direction={preset.get('Direction','0')};
         UseDualEMA={preset.get('UseDualEMA','true')}; TrendEMAPeriod={period};
         StandardMarketSide={preset.get('StandardMarketSide','0')};
+        emaOrder={{}}; pendingActive=false; EmaEntryOffsetPoints={preset.get("EmaEntryOffsetPoints","0")};
         requests.clear(); g_ticket=0; g_portablePresetActionActivated=false; lifecycleWrites=0; initializedPeriods.clear();
         incoming={{"",""}};
         require(InitializeEmaBounce()==INIT_SUCCEEDED,"EMA initialization");
@@ -6257,6 +6293,43 @@ def _strategy_controls_cases(cases, numeric, booleans):
             requests.clear(); g_ticket=0;
             observe("legacy selected","trendline",159.370,.12);
             """)
+    aud = cases["aud9"]
+    fragments.append("\n".join(f"{key}={aud.get(key, '0')};" for key in numeric+booleans))
+    fragments.append(f"""
+      DistanceSymbol={json.dumps(aud['DistanceSymbol'])};PresetAccountType={json.dumps(aud['PresetAccountType'])};
+      TrendEMAPeriod={aud['TrendEMAPeriod']};UseDualEMA={aud['UseDualEMA']};EmaEntryOffsetPoints={aud['EmaEntryOffsetPoints']};
+    """)
+    fragments.append(r"""
+      _Symbol="AUDUSD.a";_Digits=5;_Point=tradeTick=.00001;tickValue=1.5;UsePriceDistanceInputs=true;
+      for(int scenario=0;scenario<5;scenario++){
+        emaOrder={};g_ticket=0;requests.clear();modifies=0;pendingActive=historyVisible=fillDuringModify=false;
+        bool buy=scenario==1;
+        bid=buy?.6642:.6622;ask=bid+.0001;fixtureClose=bid;fixtureEma=.66308;currentBar=100;
+        EmaEntryOffsetPoints=scenario==2?0:5;
+        std::string id="ema9-"+std::to_string(scenario);
+        incoming={id,"ema_bounce"};require(InitializeEmaBounce()==INIT_SUCCEEDED,"EMA9 init");
+        HandleDesktopTraderCommand();auto ticket=emaOrder.ticket;
+        require(lastResult.outcome=="accepted" && ticket==100 && pendingBuy==buy,id+": "+lastResult.reason);
+        double start=.66308+(buy?1:-1)*_Point*EmaEntryOffsetPoints;
+        double stop=(buy?-1:1)*SL_PriceDistance,target=(buy?1:-1)*TP_PriceDistance;
+        require(DesktopEmaTermsMatch(start,start+stop,start+target),"initial prices");
+        auto volume=emaOrder.volume;
+        HandleDesktopTraderCommand();MaintainDesktopEmaOrder();require(!modifies && requests.size()==1,"duplicate");
+        fixtureEma=.66318;currentBar+=300;
+        connected=false;MaintainDesktopEmaOrder();require(!modifies,"disconnected");connected=true;
+        if(scenario==3){freezeLevel=1000;MaintainDesktopEmaOrder();require(!modifies && DesktopEmaTermsMatch(start,start+stop,start+target),"freeze");freezeLevel=0;currentBar+=300;}
+        if(scenario==4){requests.back().sl+=.00002;MaintainDesktopEmaOrder();require(!modifies && emaOrder.paused,"manual change overwritten");continue;}
+        MaintainDesktopEmaOrder();MaintainDesktopEmaOrder();double next=start+.00010;
+        require(modifies==1 && requests.size()==1 && emaOrder.ticket==ticket && emaOrder.volume==volume &&
+                DesktopEmaTermsMatch(next,next+stop,next+target),"new bar same ticket");
+        currentBar+=300;MaintainDesktopEmaOrder();require(modifies==1,"unchanged price");
+        std::cout<<id<<" ticket "<<ticket<<" volume "<<volume<<std::setprecision(5)<<" initial "<<start<<" "<<start+stop<<" "<<start+target
+                 <<" moved "<<next<<" "<<next+stop<<" "<<next+target<<std::endl;
+        if(scenario==1){fillDuringModify=true;fixtureEma+=.00010;currentBar+=300;MaintainDesktopEmaOrder();}
+        else{pendingActive=false;historyVisible=true;}
+        MaintainDesktopEmaOrder();require(!emaOrder.ticket && requests.size()==1,"closed ticket recreated");
+      }
+    """)
     return r"""
 void require(bool ok,const string& reason){if(!ok)throw std::runtime_error(reason);}
 void observe(const string& scenario,const string& action,double entry,double volume) {
@@ -6520,8 +6593,8 @@ def test_pepperstone_strategy_presets_in_edge(monkeypatch, tmp_path, pepperstone
             cases[case] = _parse_set_file(path.read_text(encoding="utf-8"))
             assert cases[case]["OrdersEnabled"] == cases[case]["UseDesktopTraderControls"] == "true"
             assert cases[case]["TrendlineArmGeneration"] == "0"
-            assert cases[case]["SL_PriceDistance"] == "0.06"
-            assert cases[case]["TP_PriceDistance"] == "0.15"
+            assert Decimal(cases[case]["SL_PriceDistance"]) == Decimal(".00060" if case=="aud9" else ".060")
+            assert Decimal(cases[case]["TP_PriceDistance"]) == Decimal(".00150" if case=="aud9" else ".150")
             return payload
 
         assert not visible("pepperstone-strategy-wrap")
@@ -6601,7 +6674,16 @@ def test_pepperstone_strategy_presets_in_edge(monkeypatch, tmp_path, pepperstone
         change("calc-pepperstone-ema-period", "13")
         assert evaluate("document.getElementById('calc-pepperstone-set').disabled")
         calculate()
+        change("calc-ema-offset-unit", "pips", "change")
+        change("calc-ema-offset", "0.5")
+        assert evaluate("document.getElementById('calc-pepperstone-set').disabled")
+        wait_for("document.getElementById('calc-ema-equivalent').textContent.includes('5 MT5 points')")
+        calculate()
         ema_payload = save("ema13")
+        assert cases["ema13"]["EmaEntryOffsetPoints"] == "5"
+        with pytest.raises(service.HTTPException) as stale:
+            real_export(dict(ema_payload, ema_offset="0.6"))
+        assert stale.value.status_code == 409
         for case, period in [("ema20", "20"), ("ema13", "13")]:
             assert cases[case]["Strategy"] == "1"
             assert cases[case]["UseDualEMA"] == "false" and cases[case]["TrendEMAPeriod"] == period
@@ -6618,6 +6700,21 @@ def test_pepperstone_strategy_presets_in_edge(monkeypatch, tmp_path, pepperstone
         assert set(folder.iterdir()) == before and len(list(folder.iterdir())) == 5
         assert not list(downloads.iterdir())
         assert len(service._pepperstone_local_tracker_rows()) == 2  # None Market and Limit only.
+        # A delayed USDJPY guidance refresh still has a valid row during the context switch.
+        jpy = json.loads((tmp_path / "Trader-export.json").read_text())["symbols"][0]
+        aud = dict(jpy, symbol="AUDUSD", mt5_symbol="AUDUSD.a", point="0.00001",
+                   trade_tick_size="0.00001", bid="0.66220", ask="0.66230")
+        pepperstone_weekend_reference[0](symbols=[jpy, aud])
+        select("pepperstone-account-type-toggle","standard")
+        change("calc-symbol","AUD_USD")
+        change("calc-pepperstone-ema-period","9")
+        change("calc-ema-offset-unit","points","change")
+        change("calc-ema-offset","5")
+        wait_for("document.getElementById('calc-canonical-symbol').textContent.includes('AUD_USD')")
+        wait_for("document.getElementById('calc-ema-equivalent').textContent.includes('0.5 pips')")
+        calculate()
+        save("aud9")
+        assert cases["aud9"]["TrendEMAPeriod"] == "9" and cases["aud9"]["EmaEntryOffsetPoints"] == "5"
         strategy("none")
         assert visible("calc-order-type-wrap") and visible("limit-wrap")
         assert evaluate("document.getElementById('calc-side-heading').textContent") == "Side"

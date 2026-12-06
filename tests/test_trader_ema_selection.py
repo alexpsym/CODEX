@@ -79,8 +79,8 @@ def test_single_ema_mode_period_validation_version_and_execution_paths_are_prese
     )
     assert "return INIT_PARAMETERS_INCORRECT" in init
 
-    assert '#property version   "2.58"' in trader
-    assert 'string EA_VERSION = "2.58";' in trader
+    assert '#property version   "2.59"' in trader
+    assert 'string EA_VERSION = "2.59";' in trader
     assert 'MaintainTrendlineLifecycle("OnTick")' in tick
     assert 'MaintainStandardLimit("OnTick")' in tick
     assert "if(Strategy == STRAT_STANDARD_MARKET) return;" in tick

@@ -232,7 +232,8 @@ class TraderControlProtocol:
             return ControlState(True, False, "OrdersEnabled is false.", pending, status, result)
         if pending:
             return ControlState(True, False, "A command is pending; repeated clicks are disabled.", pending, status, result)
-        return ControlState(True, True, "Ready for one explicit command.", None, status, result)
+        reason = str(status.get("reason") or "")
+        return ControlState(True, True, reason if reason.startswith("EMA ") else "Ready for one explicit command.", None, status, result)
 
     def issue_command(self, action: str, now: float | None = None) -> dict[str, Any]:
         if action not in ACTIONS:
@@ -684,7 +685,7 @@ class TraderControlWindow:
             "action, click once, then wait for its structured result. Loading or reloading a .set never submits an order.\n"
             "Market uses the configured side and a fresh Bid/Ask. Limit uses the configured standard-limit "
             "side and entry. Trendline uses the selected, configured, or sole valid chart trendline. EMA Bounce "
-            "uses the configured current EMA reference as one fixed limit price."
+            "follows the configured EMA and offset on each new chart bar, using the same pending ticket."
         )
         ttk.Label(frame, text=guidance, wraplength=380, justify="left").grid(
             row=5, column=0, sticky="ew", pady=(12, 4)

@@ -29999,7 +29999,10 @@ CALCULATOR_TEMPLATE = """<!doctype html>
               <tr><th id="calc-side-heading">Side</th><td><div class="group toggle" id="side-toggle"><button type="button" data-v="buy" class="active">Buy</button><button type="button" data-v="sell">Sell</button></div></td></tr>
               <tr id="pepperstone-strategy-wrap" style="display:none"><th><label for="calc-pepperstone-strategy">Strategy</label></th><td><select id="calc-pepperstone-strategy"><option value="none">None</option><option value="trendline">Trendline</option><option value="ema_bounce">EMA Bounce</option></select></td></tr>
               <tr id="pepperstone-trendline-wrap" style="display:none"><th><label for="calc-pepperstone-trendline-name">MT5 chart object name</label></th><td><input id="calc-pepperstone-trendline-name" maxlength="63" type="text"/></td></tr>
-              <tr id="pepperstone-ema-wrap" style="display:none"><th><label for="calc-pepperstone-ema-period">EMA period</label></th><td><input id="calc-pepperstone-ema-period" type="number" min="1" step="1" value="20"/><div class="muted">Trader determines order direction from the last closed candle relative to this EMA.</div></td></tr>
+              <tr id="pepperstone-ema-wrap" style="display:none"><th><label for="calc-pepperstone-ema-period">EMA period</label></th><td><input id="calc-pepperstone-ema-period" type="number" min="1" step="1" value="20"/><label for="calc-ema-offset">Entry offset</label>
+                <input id="calc-ema-offset" type="number" min="0" step="any" value="0"/>
+                <select id="calc-ema-offset-unit" aria-label="Entry offset unit"><option value="points">MT5 points</option><option value="pips">Pips</option></select>
+                <span id="calc-ema-equivalent" class="muted"></span><div class="muted">Trader determines order direction from the last closed candle relative to this EMA.</div></td></tr>
               <tr id="calc-order-type-wrap"><th>Order type</th><td><div class="group toggle" id="order-toggle"><button type="button" data-v="market" class="active">Market</button><button type="button" data-v="limit">Limit</button></div></td></tr>
               <tr><th><label for="calc-symbol">Symbol</label></th><td><input id="calc-symbol" placeholder="BTC or EUR_USD"/><div class="muted" id="calc-canonical-symbol"></div></td></tr>
               <tr id="limit-wrap" style="display:none"><th><label for="calc-limit">Limit entry</label></th><td><input id="calc-limit" type="number" step="any"/></td></tr>
@@ -30189,6 +30192,7 @@ PEPPERSTONE_TRADER_SET_INPUT_NAMES = (
     "Direction",
     "UseDualEMA",
     "TrendEMAPeriod",
+    "EmaEntryOffsetPoints",
     "RiskAUD_Target",
     "RiskAUD_Min",
     "RiskAUD_Max",
@@ -30876,6 +30880,11 @@ def _pepperstone_strategy_inputs(payload: Dict[str, object]) -> Dict[str, object
         if not period.is_finite() or not 1 <= period <= _MQL_INT_MAX or period != period.to_integral_value():
             raise HTTPException(status_code=400, detail="EMA period must be a positive whole number in the MT5 integer range.")
         inputs["pepperstone_ema_period"] = int(period)
+        offset = _dec(payload.get("ema_offset", "0"), "EMA entry offset")
+        unit = payload.get("ema_offset_unit", "points")
+        if not offset.is_finite() or offset < 0 or offset > 2147483647 or unit not in ("points", "pips"):
+            raise HTTPException(status_code=400, detail="Enter a nonnegative EMA offset in points or pips.")
+        inputs.update(ema_offset=_fmt_dec(offset), ema_offset_unit=unit)
     return inputs
 
 
@@ -31042,7 +31051,8 @@ def _build_pepperstone_trader_set(payload: Dict[str, object]) -> Tuple[str, str]
         values.update(TrendlineObjectName=strategy_inputs["pepperstone_trendline_name"],
                       Direction="0" if side == "buy" else "1")
     elif strategy == "ema_bounce":
-        values.update(UseDualEMA="false", TrendEMAPeriod=str(strategy_inputs["pepperstone_ema_period"]))
+        values.update(UseDualEMA="false", TrendEMAPeriod=str(strategy_inputs["pepperstone_ema_period"]),
+                      EmaEntryOffsetPoints=str(quote_snapshot.get("ema_offset_points", "0")))
     elif order_type == "limit":
         values.update(
             {
@@ -32102,6 +32112,7 @@ async def calculator_instrument(asset: str, account: str, symbol: str, broker: s
                     {
                         "mt5_symbol": point_snapshot["mt5_symbol"],
                         "mt5_point_size": _fmt_dec(point_snapshot["point"]),
+                        "ema_offset_pip_size": _fmt_dec(Decimal(1).scaleb(meta["pipLocation"])) if meta.get("pipLocation") in (-2,-4) and point_snapshot.get("exported_account_mode") == account_norm else None,
                         "mt5_point_source": point_snapshot["source"],
                         "mt5_point_timestamp": point_snapshot["timestamp"],
                         "pepperstone_mt5_point_status": {"available": True, "reason": ""},
@@ -33567,6 +33578,22 @@ async def _calculator_quote_impl(request: Request, payload: Optional[Dict[str, o
                     response_payload["market_data_source"] = "Estimated Razor from Standard; " + response_payload["market_data_source"]
                 if source["planning"] and response_payload["pepperstone_mt5_export_status"].get("file_ready"):
                     response_payload["pepperstone_mt5_export_status"].update(broker_check_state="pending", reason="Planning preset; a current broker quote is required for explicit execution.")
+            ema_offset_points = Decimal(0)
+            if strategy_inputs.get("pepperstone_strategy") == "ema_bounce" and Decimal(strategy_inputs["ema_offset"]):
+                snap = pepperstone_point_snapshot or {}
+                point = Decimal(str(snap.get("point") or 0))
+                tick = Decimal(str((snap.get("distance_metadata") or {}).get("trade_tick_size") or 0))
+                if snap.get("exported_account_mode") != account or not tick.is_finite() or tick <= 0 or point <= 0:
+                    raise HTTPException(status_code=422, detail="Matching MT5 point and trade tick sizes are required for the EMA offset.")
+                scale = point
+                if strategy_inputs["ema_offset_unit"] == "pips":
+                    if meta.get("pipLocation") not in (-2,-4):
+                        raise HTTPException(status_code=422, detail="FX pip size unavailable for EMA entry offset.")
+                    scale = Decimal(1).scaleb(meta["pipLocation"])
+                distance = Decimal(strategy_inputs["ema_offset"]) * scale
+                if distance % point or distance % tick or distance / point > 2147483647:
+                    raise HTTPException(status_code=422, detail="EMA offset must fit the symbol's MT5 point and trade tick grids.")
+                ema_offset_points = distance / point
             if chart_entry:
                 reference = "the named trendline" if strategy_inputs["pepperstone_strategy"] == "trendline" else "the selected EMA"
                 response_payload["position_size_estimate_note"] = (
@@ -33583,6 +33610,7 @@ async def _calculator_quote_impl(request: Request, payload: Optional[Dict[str, o
             if is_pepperstone:
                 quote_snapshot = {
                         **strategy_inputs,
+                        "ema_offset_points": _fmt_dec(ema_offset_points),
                         "pepperstone_account_type": account_type,
                         "commission_per_lot_per_side_aud": _fmt_dec(commission_rate),
                         "commission_currency": "AUD",

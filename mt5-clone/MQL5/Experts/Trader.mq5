@@ -1,6 +1,6 @@
 #property strict
 #property description "Trader EA: trendline/standard limits, EMA bounce, and token-gated one-shot standard market execution. SL/TP accept legacy MT5 points or validated portable price distances, with optional AutoTP NetRR."
-#property version   "2.58"
+#property version   "2.59"
 
 #include <Trade/Trade.mqh>
 CTrade trade;
@@ -93,6 +93,7 @@ input bool   UseDualEMA       = true;
 input int    FastEMAPeriod    = 9;
 input int    SlowEMAPeriod    = 20;
 input int    TrendEMAPeriod   = 20;
+input double EmaEntryOffsetPoints = 0; // MT5 points towards the approaching price
 enum EmaBounceReference
 {
    EMA_BOUNCE_FAST = 0, // Fast EMA
@@ -181,7 +182,7 @@ int hSlow  = INVALID_HANDLE;
 int hTrend = INVALID_HANDLE;
 
 string EA_COMMENT = "Trader";
-string EA_VERSION = "2.58";
+string EA_VERSION = "2.59";
 
 void Dbg(const string msg){ if(Debug) Print(EA_COMMENT, ": ", msg); }
 bool PlaceOrReplacePendingLimitAtEntry(const bool isBuyLimit,
@@ -695,7 +696,7 @@ bool CalcBufferedRiskForVolume(const double stopPoints, const int bufferPoints,
 }
 
 bool ComputeVolumeFromRisk(double entry, double sl, double &outVol, double &outRiskRoundedAUD,
-                           double &outRiskBufferedAUD, int &outBufferPoints, string &why)
+                           double &outRiskBufferedAUD, int &outBufferPoints, string &why, double heldVolume=0)
 {
    // Legacy presets may say min 9 / target 10: target is still the nominal floor.
    double riskMin = MathMax(RiskAUD_Min, RiskAUD_Target);
@@ -734,12 +735,13 @@ bool ComputeVolumeFromRisk(double entry, double sl, double &outVol, double &outR
    double last = MathCeil(vmax / step);
    if(NormalizeDouble(last * step, digits) > vmax) last -= 1.0;
    double count = MathMax(first, MathCeil(riskTarget / (riskPerLotSizing * step)));
+   if(heldVolume > 0) count = MathRound(heldVolume/step);
    double vol = NormalizeDouble(count * step, digits);
    double riskSL = lossPerLotSL * vol;
    double riskCommission = commissionRTPerLot * vol;
    double riskTotal = IncludeCommissionInRisk ? (riskSL + riskCommission) : riskSL;
    // Check unrounded modeled loss; division rounding must never admit a below-target lot.
-   if(riskTotal < riskMin)
+   if(heldVolume == 0 && riskTotal < riskMin)
    {
       count += 1.0;
       vol = NormalizeDouble(count * step, digits);
@@ -751,7 +753,7 @@ bool ComputeVolumeFromRisk(double entry, double sl, double &outVol, double &outR
    double previousRisk = IncludeCommissionInRisk
       ? (lossPerLotSL * previousVol + commissionRTPerLot * previousVol)
       : (lossPerLotSL * previousVol);
-   if(count > first && previousVol >= vmin && previousRisk >= riskMin)
+   if(heldVolume == 0 && count > first && previousVol >= vmin && previousRisk >= riskMin)
    {
       count -= 1.0;
       vol = previousVol;
@@ -765,7 +767,8 @@ bool ComputeVolumeFromRisk(double entry, double sl, double &outVol, double &outR
    }
    if(count < first || count > last || vol < vmin || vol > vmax ||
       MathAbs(vol - count * step) > 1e-10 || riskTotal < riskMin || riskTotal > riskMax ||
-      (count > first && previousVol >= vmin && previousRisk >= riskMin))
+      (heldVolume > 0 && vol != heldVolume) ||
+      (heldVolume == 0 && count > first && previousVol >= vmin && previousRisk >= riskMin))
    { why=StringFormat("No fitting lot: %.8f lots, nominal %.4f AUD, band %.4f to %.4f AUD, volume %.8f to %.8f.",vol,riskTotal,riskMin,riskMax,vmin,vmax); return false; }
 
    outVol = vol;
@@ -808,7 +811,7 @@ bool ComputeVolumeFromRisk(double entry, double sl, double &outVol, double &outR
       if(!CalcBufferedRiskForVolume(stopPoints, maximumBuffer, vol, commissionRTPerLot, riskWorst))
       { why="Failed to compute worst-case risk for 1 lot."; return false; }
 
-      while(!portableAutoFit && riskWorst > riskMax && vol - step >= vmin)
+      while(!portableAutoFit && riskWorst > riskMax && vol - step >= vmin && heldVolume == 0)
       {
          double vNext = NormalizeDouble(vol - step, digits);
          double riskNext = IncludeCommissionInRisk
@@ -1485,6 +1488,7 @@ bool FindAnyPendingLimitForEA(ulong &ticketOut)
 struct TrendlineLifecycleRecord
 {
    bool     exists;
+   bool     legacyPreflight;
    long     generation;
    long     blockedGeneration;
    bool     working;
@@ -1542,6 +1546,7 @@ bool TrendlineArmGenerationIsValid()
 void ClearTrendlineLifecycleRecord(TrendlineLifecycleRecord &record)
 {
    record.exists = false;
+   record.legacyPreflight = false;
    record.generation = 0;
    record.blockedGeneration = 0;
    record.working = false;
@@ -1593,6 +1598,19 @@ bool ParseNonnegativeLongStrict(const string value, long &parsed)
    return parsed >= 0;
 }
 
+bool ParseLifecycleExpiration(const string text, long &seconds, bool &legacy)
+{
+   legacy = false;
+   if(ParseNonnegativeLongStrict(text, seconds)) return seconds <= (long)D'3000.12.31 23:59:59';
+   // 2.58 cast datetime to its full, calendar-formatted representation.
+   if(StringLen(text) != 19) return false;
+   datetime parsed = StringToTime(text);
+   if(TimeToString(parsed, TIME_DATE | TIME_SECONDS) != text) return false;
+   seconds = (long)parsed;
+   legacy = true;
+   return true;
+}
+
 bool ReadTrendlineLifecycleRecord(TrendlineLifecycleRecord &record, string &why)
 {
    ClearTrendlineLifecycleRecord(record);
@@ -1616,10 +1634,12 @@ bool ReadTrendlineLifecycleRecord(TrendlineLifecycleRecord &record, string &why)
    if((fields[4] != "0" && fields[4] != "1") || (fields[5] != "0" && fields[5] != "1"))
    { why = "Durable trendline lifecycle Boolean fields must be exactly 0 or 1."; return false; }
    long generation=0, blocked=0, ticketValue=0, expirationValue=0, orderType=0;
+   bool legacy = false;
+   if(!ParseLifecycleExpiration(fields[7], expirationValue, legacy))
+   { why = "Durable trendline expiration is malformed or out of range."; return false; }
    if(!ParseNonnegativeLongStrict(fields[2], generation) ||
       !ParseNonnegativeLongStrict(fields[3], blocked) ||
       !ParseNonnegativeLongStrict(fields[6], ticketValue) ||
-      !ParseNonnegativeLongStrict(fields[7], expirationValue) ||
       !ParseNonnegativeLongStrict(fields[8], orderType))
    { why = "Durable trendline lifecycle numeric fields are malformed or overflowed."; return false; }
    record.generation = generation;
@@ -1636,6 +1656,10 @@ bool ReadTrendlineLifecycleRecord(TrendlineLifecycleRecord &record, string &why)
       (record.orderType != ORDER_TYPE_BUY_LIMIT && record.orderType != ORDER_TYPE_SELL_LIMIT) ||
       (record.replacing && (!record.working || record.ticket == 0)))
    { why = "Durable trendline lifecycle state is contradictory; the line is left disarmed for safety."; return false; }
+   // This 2.58 reservation could not pass its own write/readback before placement.
+   record.legacyPreflight = legacy && record.working && !record.replacing &&
+                            record.ticket == 0 && record.expiration == 0 &&
+                            record.generation == record.blockedGeneration;
    record.exists = true;
    why = "";
    return true;
@@ -1651,7 +1675,7 @@ bool WriteTrendlineLifecycleRecord(const TrendlineLifecycleRecord &record, strin
    string line = "TraderTLV3|" + TrendlineLifecycleFingerprint() + "|" +
                  (string)record.generation + "|" + (string)record.blockedGeneration + "|" +
                  (record.working ? "1" : "0") + "|" + (record.replacing ? "1" : "0") + "|" +
-                 (string)record.ticket + "|" + (string)record.expiration + "|" +
+                 (string)record.ticket + "|" + IntegerToString((long)record.expiration) + "|" +
                  (string)record.orderType + "|" + record.orderComment;
    ResetLastError();
    uint written = FileWriteString(handle, line);
@@ -1971,6 +1995,27 @@ ExactReplacementResult ReplaceExactTrendlinePendingForVolume(TrendlineLifecycleR
    return EXACT_REPLACEMENT_ACCEPTED;
 }
 
+bool CanConsumeLegacyPreflight(const TrendlineLifecycleRecord &record, string &why)
+{
+   if(!record.legacyPreflight || !TerminalInfoInteger(TERMINAL_CONNECTED))
+   { why="Reserved generation has no confirmed broker outcome."; return false; }
+   string key=TrendlineLifecycleGlobalKey();
+   if(GlobalVariableCheck(key) && GlobalVariableGet(key) >= (double)record.generation)
+   { why="A verified cache entry exists for the reserved generation."; return false; }
+   if(!HistorySelect(0,TimeCurrent()))
+   { why="Cannot verify account order history for the legacy reservation."; return false; }
+   for(int i=HistoryOrdersTotal()-1;i>=0;i--)
+   {
+      ulong ticket=HistoryOrderGetTicket(i);
+      if(ticket == 0) { why="Account order history could not be read."; return false; }
+      if(HistoryOrderGetString(ticket,ORDER_SYMBOL)==_Symbol &&
+         HistoryOrderGetInteger(ticket,ORDER_MAGIC)==MagicNumber &&
+         HistoryOrderGetString(ticket,ORDER_COMMENT)==record.orderComment)
+      { why="A broker order already references the legacy reservation."; return false; }
+   }
+   return true;
+}
+
 void CancelExactTrendlineLifecyclePending(const string source)
 {
    TrendlineLifecycleRecord record;
@@ -2002,6 +2047,8 @@ void CancelExactTrendlineLifecyclePending(const string source)
       }
       else
       {
+         if(!CanConsumeLegacyPreflight(record,why))
+         { LogTrendlineLifecycle("cancel_unresolved", source, why); return; }
          TrendlineLifecycleRecord consumedReserved = record;
          consumedReserved.working = false;
          if(!PersistTrendlineLifecycleRecord(record, consumedReserved, why))
@@ -2119,6 +2166,10 @@ void MaintainTrendlineLifecycle(const string source, const bool allowNewArm=true
       ulong positionTicket = 0;
       if(FindExactTrendlinePosition(record, positionTicket))
       { LogTrendlineLifecycle("working", source, "kind=position ticket=" + (string)positionTicket); return; }
+      if(record.ticket == 0 && !CanConsumeLegacyPreflight(record,why))
+      { LogTrendlineLifecycle("unresolved", source, why); return; }
+      if(record.ticket > 0 && !HistoryOrderSelect(record.ticket))
+      { LogTrendlineLifecycle("unresolved", source, "Exact ticket is absent from active orders and history."); return; }
       TrendlineLifecycleRecord completed = record;
       completed.working = false;
       if(!PersistTrendlineLifecycleRecord(record, completed, why))
@@ -2382,7 +2433,7 @@ bool PlaceOrReplacePendingLimitAtEntry(const bool isBuyLimit,
    ulong observedTicket = 0;
    if(IsPendingLimitTicketMatching(orderTicket, isBuyLimit, entry, orderComment))
       observedTicket = orderTicket;
-   else
+   else if(StringFind(orderComment, "TDE:") != 0)
       FindMatchingPendingLimit(isBuyLimit, entry, orderComment, observedTicket);
    if(observedTicket == 0)
    {
@@ -3275,6 +3326,164 @@ void ExecuteDesktopLimit(DesktopTraderResult &result)
                                 "TDL:" + ShortStableFingerprint(result.commandId), result);
 }
 
+// Only the click that received this broker ticket may start following it.
+struct DesktopEmaOrder
+{
+   ulong ticket;
+   bool buy;
+   string comment;
+   double volume;
+   datetime expiration;
+   datetime bar;
+   double entry;
+   double sl;
+   double tp;
+   bool paused;
+   string owner;
+   int timeframe;
+};
+DesktopEmaOrder emaOrder;
+
+// One handoff slot per chart in this terminal process. Only REASON_ACCOUNT
+// writes it. The very next initialization consumes it, even on another account.
+string EmaHandoffFile()
+{
+   return "TraderEMA."+(string)g_traderControlTerminalCreationTime+"."+
+          (string)g_traderControlTerminalPid+"."+(string)ChartID()+".handoff";
+}
+
+void SaveEmaReconnectHandoff()
+{
+   if(emaOrder.ticket==0 || g_traderControlTerminalPid==0 || g_traderControlTerminalCreationTime<=0) return;
+   string terms=emaOrder.owner+"|"+_Symbol+"|"+(string)emaOrder.timeframe+"|"+(string)emaOrder.ticket+"|"+
+                emaOrder.comment+"|"+(emaOrder.buy?"1":"0")+"|"+DoubleToString(emaOrder.volume,8)+"|"+
+                IntegerToString((long)emaOrder.expiration)+"|"+IntegerToString((long)emaOrder.bar)+"|"+
+                DoubleToString(emaOrder.entry,_Digits)+"|"+DoubleToString(emaOrder.sl,_Digits)+"|"+
+                DoubleToString(emaOrder.tp,_Digits)+"|"+(emaOrder.paused?"1":"0")+"|"+
+                IntegerToString((long)GlobalVariableGet("TCA."+emaOrder.owner)+1);
+   string why="";
+   if(!PublishVerifiedCommonSnapshot(EmaHandoffFile(),terms+"|"+ShortStableFingerprint(terms),why))
+      Print(EA_COMMENT,": EMA reconnect handoff failed: ",why);
+}
+
+bool RestoreEmaReconnectHandoff(const long generation)
+{
+   ZeroMemory(emaOrder);
+   if(g_traderControlTerminalPid==0 || g_traderControlTerminalCreationTime<=0) return false;
+   string path=EmaHandoffFile();
+   if(!FileIsExist(path,FILE_COMMON)) return false;
+   int handle=FileOpen(path,FILE_READ|FILE_COMMON|FILE_ANSI|FILE_TXT);
+   if(handle==INVALID_HANDLE) return false;
+   string line=FileSize(handle)<=512 ? FileReadString(handle) : "";
+   bool complete=FileIsEnding(handle);
+   FileClose(handle);
+   if(!FileDelete(path,FILE_COMMON) || !complete) return false;
+   string fields[];
+   if(StringSplit(line,'|',fields)!=15 || fields[0]!=g_traderControlOwnerId ||
+      fields[1]!=_Symbol || fields[2]!=IntegerToString((int)_Period) ||
+      fields[13]!=IntegerToString(generation) || StringLen(fields[14])!=16 ||
+      ShortStableFingerprint(StringSubstr(line,0,StringLen(line)-17))!=fields[14]) return false;
+   long ticket=0,expiration=0,bar=0;
+   if(!ParseNonnegativeLongStrict(fields[3],ticket) || ticket==0 ||
+      !ParseNonnegativeLongStrict(fields[7],expiration) || !ParseNonnegativeLongStrict(fields[8],bar) ||
+      StringLen(fields[4])!=20 || StringFind(fields[4],"TDE:")!=0) return false;
+   emaOrder.ticket=(ulong)ticket; emaOrder.owner=fields[0]; emaOrder.timeframe=(int)_Period;
+   emaOrder.comment=fields[4]; emaOrder.buy=fields[5]=="1"; emaOrder.volume=StringToDouble(fields[6]);
+   emaOrder.expiration=(datetime)expiration; emaOrder.bar=(datetime)bar;
+   emaOrder.entry=StringToDouble(fields[9]); emaOrder.sl=StringToDouble(fields[10]);
+   emaOrder.tp=StringToDouble(fields[11]); emaOrder.paused=fields[12]=="1";
+   return true;
+}
+
+bool EmaEntryPrice(const double reference, const bool buy, double &entry, string &why)
+{
+   double grid = SymbolInfoDouble(_Symbol, SYMBOL_TRADE_TICK_SIZE);
+   double offset = EmaEntryOffsetPoints * _Point, units=0;
+   if(!MathIsValidNumber(reference) || reference <= 0 || !MathIsValidNumber(offset) ||
+      reference == EMPTY_VALUE || offset < 0 || grid <= 0 ||
+      (offset > 0 && (!DistanceUnitsAreWhole(offset,grid,units) || !DistanceUnitsAreWhole(offset,_Point,units))))
+   { why = "EMA offset must be nonnegative and fit the symbol trade tick."; return false; }
+   entry = NormalizePrice(MathRound((reference + (buy ? offset : -offset))/grid)*grid);
+   return entry > 0 && PriceLevelIsOnTradeGrid(entry, why);
+}
+
+bool ExactDesktopEmaOrder()
+{
+   return OrderSelect(emaOrder.ticket) && OrderGetString(ORDER_SYMBOL) == _Symbol &&
+          OrderGetInteger(ORDER_MAGIC) == MagicNumber && OrderGetString(ORDER_COMMENT) == emaOrder.comment &&
+          OrderGetInteger(ORDER_TYPE) == (emaOrder.buy ? ORDER_TYPE_BUY_LIMIT : ORDER_TYPE_SELL_LIMIT) &&
+          OrderGetInteger(ORDER_STATE) == ORDER_STATE_PLACED &&
+          OrderGetDouble(ORDER_VOLUME_CURRENT) == emaOrder.volume &&
+          (datetime)OrderGetInteger(ORDER_TIME_EXPIRATION) == emaOrder.expiration;
+}
+
+bool DesktopEmaTermsMatch(const double entry, const double sl, const double tp)
+{
+   return !PricesMateriallyDiffer(OrderGetDouble(ORDER_PRICE_OPEN),entry) &&
+          !PricesMateriallyDiffer(OrderGetDouble(ORDER_SL),sl) &&
+          !PricesMateriallyDiffer(OrderGetDouble(ORDER_TP),tp);
+}
+
+void MaintainDesktopEmaOrder()
+{
+   if(emaOrder.ticket == 0 || !OrdersEnabled || !TraderControlAccountMatches() ||
+      !TerminalInfoInteger(TERMINAL_CONNECTED)) return;
+   if(!ExactDesktopEmaOrder())
+   {
+      // A temporarily missing ticket on reconnect is never replaced or adopted.
+      if(!OrderSelect(emaOrder.ticket) && HistoryOrderSelect(emaOrder.ticket))
+      { emaOrder.ticket = 0; g_traderControlReason = "EMA tracking ended: ticket filled, changed or closed."; }
+      return;
+   }
+   if(emaOrder.paused) return;
+   if(!DesktopEmaTermsMatch(emaOrder.entry,emaOrder.sl,emaOrder.tp))
+   { emaOrder.paused=true; g_traderControlReason="EMA tracking paused: pending prices were changed externally."; return; }
+   datetime bar = iTime(_Symbol, _Period, 0);
+   if(bar <= emaOrder.bar) return;
+   double fast=0, slow=0, trend=0;
+   if(UseDualEMA)
+   { if(!GetBufferValue(hFast,0,0,fast) || !GetBufferValue(hSlow,0,0,slow)) return; }
+   else if(!GetBufferValue(hTrend,0,0,trend)) return;
+   MqlTick tick;
+   if(!SymbolInfoTick(_Symbol,tick) || tick.bid <= 0 || tick.ask < tick.bid) return;
+   double reference = SelectEmaBounceReference(fast,slow,trend);
+   if(reference <= 0 || reference == EMPTY_VALUE || !MathIsValidNumber(reference)) return;
+   emaOrder.bar = bar;
+   bool buy = emaOrder.buy;
+   double oldEntry = OrderGetDouble(ORDER_PRICE_OPEN), entry=0, sl=0, tp=0;
+   double volume=0, nominal=0, buffered=0, rr=0;
+   int cushion=0, points=0;
+   string why="";
+   long freeze=0;
+   if(!SymbolInfoInteger(_Symbol,SYMBOL_TRADE_FREEZE_LEVEL,freeze) || freeze < 0)
+      why = "Broker freeze level unavailable.";
+   else if(freeze > 0 && (buy ? tick.ask-oldEntry : oldEntry-tick.bid) <= freeze*_Point + _Point*1e-8)
+      why = "Existing EMA pending entry is within the broker freeze level.";
+   else if(EmaEntryPrice(reference,buy,entry,why) && ValidateTradingReadiness(buy,why) &&
+           IsLimitPriceValid(entry,buy,why) && BuildSLFromDistance(entry,buy,sl,why) &&
+           ComputeVolumeFromRisk(entry,sl,volume,nominal,buffered,cushion,why,emaOrder.volume) && ValidateVolumeForBroker(volume,why))
+   {
+      if(volume != emaOrder.volume) why = "Risk sizing requires a different volume; existing ticket retained.";
+      else if(AutoTP_NetRR_Enabled ? ComputeAutoTP_NetRR(entry,buy,volume,nominal,buffered,tp,points,rr,why,false,true)
+                                  : BuildTPManualFromDistance(entry,buy,tp,why))
+      {
+         if(!ExactDesktopEmaOrder() || !DesktopEmaTermsMatch(emaOrder.entry,emaOrder.sl,emaOrder.tp))
+         { emaOrder.paused=true; g_traderControlReason="EMA tracking paused: ticket changed during preparation."; return; }
+         if(DesktopEmaTermsMatch(entry,sl,tp)) return;
+         ENUM_ORDER_TYPE_TIME lifetime = (ENUM_ORDER_TYPE_TIME)OrderGetInteger(ORDER_TYPE_TIME);
+         bool sent = trade.OrderModify(emaOrder.ticket,entry,sl,tp,lifetime,emaOrder.expiration,0);
+         uint code = trade.ResultRetcode();
+         bool exact = ExactDesktopEmaOrder();
+         if(sent && (code == TRADE_RETCODE_DONE || code == TRADE_RETCODE_NO_CHANGES) && exact && DesktopEmaTermsMatch(entry,sl,tp))
+         { emaOrder.entry=entry; emaOrder.sl=sl; emaOrder.tp=tp; g_traderControlReason = "EMA pending ticket updated at the new bar."; return; }
+         why = "EMA ticket modification unconfirmed, broker retcode " + IntegerToString(code);
+         if(!exact || !IsDefinitePendingRejectionRetcode(code)) emaOrder.paused = true;
+      }
+   }
+   g_traderControlReason = "EMA move blocked: " + why;
+   Print(EA_COMMENT, ": ", g_traderControlReason);
+}
+
 void ExecuteDesktopEmaBounce(DesktopTraderResult &result)
 {
    double fast0=0.0, slow0=0.0, trend0=0.0;
@@ -3301,8 +3510,30 @@ void ExecuteDesktopEmaBounce(DesktopTraderResult &result)
       isBuyLimit = (close1 > trend1);
       reference = SelectEmaBounceReference(0.0, 0.0, trend0);
    }
-   ExecuteDesktopPendingAtEntry(isBuyLimit, NormalizePrice(reference),
-                                "TDE:" + ShortStableFingerprint(result.commandId), result);
+   double entry=0;
+   string why="";
+   if(!EmaEntryPrice(reference,isBuyLimit,entry,why))
+   { SetDesktopResult(result,"blocked",why); return; }
+   if(emaOrder.ticket > 0 && (OrderSelect(emaOrder.ticket) || !HistoryOrderSelect(emaOrder.ticket)))
+   { SetDesktopResult(result,"blocked","The previous EMA activation still owns a pending or unresolved ticket."); return; }
+   string comment = "TDE:" + ShortStableFingerprint(result.commandId);
+   ExecuteDesktopPendingAtEntry(isBuyLimit,entry,comment,result);
+   if(result.outcome != "accepted") return;
+   emaOrder.ticket = result.ticket;
+   emaOrder.owner = g_traderControlOwnerId;
+   emaOrder.timeframe = (int)_Period;
+   emaOrder.buy = isBuyLimit;
+   emaOrder.comment = comment;
+   emaOrder.volume = OrderSelect(result.ticket) ? OrderGetDouble(ORDER_VOLUME_INITIAL) : 0;
+   emaOrder.expiration = (datetime)OrderGetInteger(ORDER_TIME_EXPIRATION);
+   emaOrder.entry = OrderGetDouble(ORDER_PRICE_OPEN);
+   emaOrder.sl = OrderGetDouble(ORDER_SL);
+   emaOrder.tp = OrderGetDouble(ORDER_TP);
+   emaOrder.paused = false;
+   emaOrder.bar = iTime(_Symbol,_Period,0);
+   if(!ExactDesktopEmaOrder())
+   { emaOrder.paused=true; SetDesktopResult(result,"uncertain","Accepted EMA ticket is no longer exactly observable.",result.retcode,result.ticket); }
+
 }
 
 bool IsValidDesktopTrendline(const string name)
@@ -3413,11 +3644,28 @@ void ExecuteDesktopTrendline(DesktopTraderResult &result)
    { SetDesktopResult(result, "blocked", why); return; }
    if(record.exists && record.working)
    {
-      MaintainTrendlineLifecycle("desktop command preflight", false);
+      if(!TerminalInfoInteger(TERMINAL_CONNECTED) || !TraderControlAccountMatches())
+      { SetDesktopResult(result, "blocked", "Cannot reconcile a trendline reservation while disconnected or on another account."); return; }
+      if(record.legacyPreflight)
+      {
+         ulong pending=0;
+         if(CountTrendlinePendingIdentity(record,pending)!=0 || PositionSelect(_Symbol))
+         { SetDesktopResult(result,"blocked","Legacy reservation overlaps an active order or position.",0,pending); return; }
+         if(!CanConsumeLegacyPreflight(record,why))
+         { SetDesktopResult(result,"blocked",why); return; }
+         TrendlineLifecycleRecord consumed=record;
+         consumed.working=false;
+         if(!PersistTrendlineLifecycleRecord(record,consumed,why))
+         { SetDesktopResult(result,"blocked",why); return; }
+      }
+      else MaintainTrendlineLifecycle("desktop command preflight", false);
       if(!LoadTrendlineLifecycleRecord(record, why))
       { SetDesktopResult(result, "blocked", why); return; }
       if(record.working)
-      { SetDesktopResult(result, "blocked", "This exact trendline already has an active or unresolved lifecycle.", 0, record.ticket); return; }
+      {
+         if(record.ticket > 0 || CanConsumeLegacyPreflight(record,why)) why="Exact trendline lifecycle is active or unresolved.";
+         SetDesktopResult(result,"blocked",why,0,record.ticket); return;
+      }
    }
 
    ulong unrelated = 0;
@@ -3456,7 +3704,8 @@ void ExecuteDesktopTrendline(DesktopTraderResult &result)
       SetDesktopResult(result, "accepted", "The trendline generation was accepted once.", retcode, g_ticket);
       return;
    }
-   if(g_lastPendingAcceptanceMismatch || resultTicket > 0)
+   if(g_lastPendingAcceptanceMismatch || resultTicket > 0 ||
+      (g_lastPendingBrokerAttempted && !IsDefinitePendingRejectionRetcode(retcode)))
    { SetDesktopResult(result, "uncertain", "Trendline request outcome is ambiguous; lifecycle remains reserved and no retry will occur.", retcode, resultTicket); return; }
 
    TrendlineLifecycleRecord consumed = armed;
@@ -3799,7 +4048,8 @@ int OnInit()
       Print(EA_COMMENT, ": ", terminalProcessWhy);
    PublishDesktopAccount(true);
    g_portablePresetInitializedAt = TimeGMT();
-   g_portablePresetActionActivated = false;
+   // An account reconnect can reinitialize this attachment. A fresh preset stays idle.
+   g_portablePresetActionActivated = RestoreEmaReconnectHandoff((long)generation);
 
    g_lastBarTime = iTime(_Symbol, _Period, 0);
 
@@ -3896,6 +4146,7 @@ int OnInit()
 
 void OnDeinit(const int reason)
 {
+   if(reason == REASON_ACCOUNT) SaveEmaReconnectHandoff();
    if(reason == REASON_ACCOUNT && !TraderControlAccountMatches()) PublishDesktopAccount(true);
    if(UseDesktopTraderControls)
    {
@@ -3924,6 +4175,7 @@ void OnTick()
 
    if(UseDesktopTraderControls)
    {
+      MaintainDesktopEmaOrder();
       MaintainDesktopTrendlineLifecycle("OnTick desktop maintenance");
       return;
    }
