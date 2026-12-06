@@ -153,6 +153,9 @@
         }
       } catch (_err) {}
     };
+    const showDemoResult = (message, payload, error = false) => {
+      setStatusHtml(`<div>${escapeHtml(message)}</div><details><summary>Technical details</summary><pre>${escapeHtml(JSON.stringify(payload, null, 2))}</pre></details>`, error);
+    };
     updateImportTimer();
     try {
       statusPoll = typeof window.setInterval === 'function' ? window.setInterval(pollImportStatus, 2000) : null;
@@ -208,6 +211,13 @@
       }
       if (!res.ok || payload.ok !== true) {
         stopImportProgress();
+        if (bybitLikely && explicitMode === 'demo') {
+          const message = payload.rollback_restored
+            ? 'Bybit Demo import rolled back. Retry after resolving the workbook error.'
+            : 'Bybit Demo import failed. Review the details before retrying.';
+          showDemoResult(message, payload, true);
+          return;
+        }
         throw new Error(formatImportError(payload, 'Import failed.'));
       }
       stopImportProgress();
@@ -215,7 +225,13 @@
       const informationalMessages = Array.isArray(payload.informational_messages) ? payload.informational_messages : [];
       const inferred = payload.pnl_inferred_count ?? 0;
       const unresolved = payload.pnl_unresolved_count ?? 0;
-      setStatus(`${payload.message || 'Import complete.'}${informationalMessages.length ? `\n${informationalMessages.join('\n')}` : ''}\nRows parsed: ${payload.rows_parsed ?? 0}\nRows upserted: ${payload.rows_upserted ?? 0}\nP/L inferred: ${inferred}\nP/L unresolved: ${unresolved}\nWorkbook: ${payload.master_journal_path || ''}\nMissing Row IDs: ${(payload.missing_row_ids || []).join(', ') || 'none'}${warnings.length ? `\nWarnings:\n- ${warnings.join('\n- ')}` : ''}`);
+      if (bybitLikely && explicitMode === 'demo') {
+        const checked = Number(payload.verified_row_ids_count || 0);
+        const message = payload.duplicate_noop_fast_path_used
+          ? (payload.message || 'Bybit Demo trades already verified.')
+          : `Bybit Demo import complete. ${checked} trades verified.`;
+        showDemoResult([message, ...warnings, ...informationalMessages].join(' '), payload);
+      } else setStatus(`${payload.message || 'Import complete.'}${informationalMessages.length ? `\n${informationalMessages.join('\n')}` : ''}\nRows parsed: ${payload.rows_parsed ?? 0}\nRows upserted: ${payload.rows_upserted ?? 0}\nP/L inferred: ${inferred}\nP/L unresolved: ${unresolved}\nWorkbook: ${payload.master_journal_path || ''}\nMissing Row IDs: ${(payload.missing_row_ids || []).join(', ') || 'none'}${warnings.length ? `\nWarnings:\n- ${warnings.join('\n- ')}` : ''}`);
       notifyEquityDataChanged('import');
       clearPendingRetry();
     } catch (err) {
@@ -358,7 +374,7 @@
       ['Ignored invalid workbook anchors', Array.isArray(payload?.ignored_invalid_workbook_anchors) ? String(payload.ignored_invalid_workbook_anchors.length) : '0'],
     ];
     const body = rows.map(([label, value]) => `<div><strong>${escapeHtml(label)}:</strong> ${escapeHtml(value)}</div>`).join('');
-    setStatusHtml(`${body}<details class="crypto-monthly-pnl-diagnostics" open><summary>Crypto Monthly P&amp;L diagnostics / raw JSON</summary><pre>${escapeHtml(rawJson)}</pre></details>`, err);
+    setStatusHtml(`<div>${escapeHtml(payload?.message || 'Crypto monthly P&L update failed.')}</div><details class="crypto-monthly-pnl-diagnostics"><summary>Crypto Monthly P&amp;L diagnostics / raw JSON</summary>${body}<pre>${escapeHtml(rawJson)}</pre></details>`, err);
   };
   const runCryptoMonthly = async () => {
     if (cryptoMonthlyBtn) cryptoMonthlyBtn.disabled = true;

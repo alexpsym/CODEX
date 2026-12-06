@@ -5010,10 +5010,151 @@ def test_crypto_monthly_pnl_syncs_state_month_missing_from_workbook(monkeypatch,
     assert body['target_months'] == ['2026-05']
     assert body['inserted_months'] == []
     assert body['synced_existing_months'] == ['2026-05']
-    assert body['missing_workbook_months'] == ['2026-05']
+    assert body['missing_workbook_months'] == []
     assert body['verified_row_ids'] == ['monthly_aud_reval:bybit_live:2026-05']
     assert run_calls == []
     assert sync_calls and sync_calls[0]['expected_survivor_row_ids'] == ['monthly_aud_reval:bybit_live:2026-05']
+
+
+def _verified_monthly_state_row(month, *, end_balance=224.63865378):
+    from render.monthly_aud_revaluation import _month_bounds, _roundup_away_from_zero
+    from datetime import timedelta
+
+    start, end = _month_bounds(month)
+    start_balance, start_rate, end_rate = 224.63235721, 0.703015, 0.66051
+    return {
+        **_monthly_row(month),
+        "source": "bybit_monthly_aud_reval", "account": "live",
+        "account_label": "Bybit Live", "status": "closed",
+        "open_time": start.isoformat(), "close_time": (end - timedelta(seconds=1)).isoformat(),
+        "entry_price": start_rate, "exit_price": end_rate,
+        "result_cash": _roundup_away_from_zero(end_balance / end_rate - start_balance / start_rate, 2),
+        "raw_refs": {
+            "period_month": month, "start_balance_usdt": start_balance, "end_balance_usdt": end_balance,
+            "start_rate": start_rate, "end_rate": end_rate,
+            "start_balance_source": "current_balance_no_activity_after_boundary",
+            "end_balance_source": "current_balance_no_activity_after_boundary",
+        },
+    }
+
+
+def _seed_legacy_monthly_workbook(journal, path):
+    journal._saved_journal_seed(path)
+    original = path.read_bytes()
+    candidate = path.with_suffix(".ownership.xlsx")
+    wb = load_workbook(io.BytesIO(original))
+    try:
+        ownership = journal._saved_journal_ownership(wb)
+        journal._saved_journal_patch(original, candidate, wb, {}, dict(ownership, legacy=True, preserved=True))
+    finally:
+        wb.close()
+    candidate.replace(path)
+
+
+def test_monthly_workbook_catches_up_on_button_and_schedule(temp_state_paths, monkeypatch):
+    import zipfile
+    import tools.master_journal_workbook as journal
+    from test_master_journal_workbook import _simulation_cache_fixture, sample_snapshot
+
+    ms = master_service
+    path = temp_state_paths / "Trading Journal.xlsx"
+    monkeypatch.setattr(ms, "TRADING_JOURNAL_SOURCE", "master_journal")
+    monkeypatch.setattr(ms, "_is_render_env", lambda: False)
+    monkeypatch.setattr(ms, "_journal_transaction_lock_path", lambda _: path.with_suffix(".lock"))
+    monkeypatch.setattr(journal, "REPORT_START_YEAR", 2026)
+    monkeypatch.setattr(journal, "REPORT_MIN_END_YEAR", 2026)
+    monkeypatch.setattr(ms, "assign_trade_numbers_and_create_folders", lambda *a, **k: {})
+    monkeypatch.setattr(journal, "assign_trade_numbers_and_create_folders", lambda *a, **k: {})
+
+    months = [_verified_monthly_state_row(f"2026-{month:02}") for month in range(3, 12)]
+    november = months[-1]
+    assert november["result_cash"] == 20.58
+    prior_months = {row["id"]: row["result_cash"] for row in months[:-1]}
+    snapshot = sample_snapshot()
+    snapshot["items"] += ms._monthly_aud_revaluation_rows_for_journal_view(months[:-1])
+    journal._counter_build(snapshot, path, publish_recommendation_assets=False)
+    sim_part, sim_xml = _simulation_cache_fixture(path, existing=True)
+    _seed_legacy_monthly_workbook(journal, path)
+    before = path.read_bytes()
+    ms._set_monthly_aud_revaluation_rows(months)
+    now = {"value": datetime(2026, 12, 6, 12)}
+    monkeypatch.setattr(ms, "_brisbane_now", lambda: now["value"])
+
+    # Reproduce the legacy candidate boundary: the expected survivor is in the
+    # projection but the writer's explicit append set is empty.
+    incoming = {"items": ms._monthly_aud_revaluation_rows_for_journal_view(months)}
+    legacy_candidate = journal.update_master_journal_workbook_data_only(
+        path, {**snapshot, "items": [*sample_snapshot()["items"], *incoming["items"]]},
+        expected_survivor_row_ids=[november["id"]], preserve_existing_layout=True,
+        publish_recommendation_assets=False, _new_row_ids=set(),
+    )
+    candidate = Path(legacy_candidate["candidate_path"])
+    invalid = journal.verify_saved_journal_workbook(candidate, expected_snapshot=incoming)
+    assert invalid["error"] == "unproven_missing_trade_identity"
+    assert invalid["diagnostics"]["id"] == november["id"]
+    candidate.unlink()
+    unrelated = {"items": [{"id": "unproven-trade", "row_type": "trade"}]}
+    assert journal.verify_saved_journal_workbook(path, expected_snapshot=unrelated)["error"] == invalid["error"]
+
+    real_publish = ms._publish_verified_journal
+    failure = {"pending": True}
+    def publish(path, record, **kwargs):
+        if failure["pending"]:
+            failure["pending"] = False
+            return {"ok": False, "status_code": 423, "code": "WORKBOOK_IN_USE"}
+        return real_publish(path, record, **kwargs)
+
+    monkeypatch.setattr(ms, "_publish_verified_journal", publish)
+    failed = _json(asyncio.run(ms.trading_journal_crypto_monthly_pnl()))
+    assert not failed["ok"] and failed["code"] == "WORKBOOK_IN_USE", failed
+    assert path.read_bytes() == before
+    assert ms._read_pending_publication(path)["phase"] == "verified"
+    published = _json(asyncio.run(ms.trading_journal_crypto_monthly_pnl()))
+    assert published["ok"] and published["rows_inserted"] == 1, published
+    assert published["verified_row_ids"] == [november["id"]]
+    assert not published["skipped_existing_months"]
+    repeat = _json(asyncio.run(ms.trading_journal_crypto_monthly_pnl()))
+    assert repeat["ok"] and repeat["rows_inserted"] == 0
+
+    december = _verified_monthly_state_row("2026-12", end_balance=225)
+    ms._set_monthly_aud_revaluation_rows([*months, december])
+    now["value"] = datetime(2027, 1, 3, 12)
+    async def unavailable_provider(**kwargs):
+        raise ms.MonthlyAudRevalError("fixture_offline", "Live source unavailable", stage="credentials")
+    async def restored(**kwargs):
+        pass
+    async def stop_after_one_poll(seconds):
+        raise asyncio.CancelledError
+    monkeypatch.setattr(ms, "sync_monthly_aud_revaluation", unavailable_provider)
+    monkeypatch.setattr(ms, "resolve_bybit_credentials_for", lambda _: {})
+    monkeypatch.setattr(ms, "_wait_for_startup_restore_signal", restored)
+    with monkeypatch.context() as scheduler:
+        scheduler.setattr(ms.asyncio, "sleep", stop_after_one_poll)
+        with pytest.raises(asyncio.CancelledError):
+            asyncio.run(ms._schedule_monthly_aud_revaluation_sync())
+    readback = journal.read_master_journal_source(path)["items"]
+    saved = [(r["id"], r["result_cash"]) for r in readback if r["row_type"] == "monthly_aud_reval"]
+    assert len(saved) == 10
+    assert dict(saved) == {**prior_months, november["id"]: 20.58, december["id"]: december["result_cash"]}
+    with zipfile.ZipFile(path) as archive:
+        assert archive.read(sim_part) == sim_xml
+
+    wb = load_workbook(path)
+    try:
+        ws = wb["Trade Log"]
+        headers = journal._trade_log_header_map(ws)
+        idx = {ws.cell(r, headers["Row ID"]).value: r for r in range(4, ws.max_row + 1)}
+        pnl_col = headers["Net P/L"]
+        assert ws.cell(idx[november["id"]], pnl_col).value == 20.58
+        assert ws.cell(idx[november["id"]], pnl_col).number_format == ws.cell(idx[months[-2]["id"]], pnl_col).number_format
+        # Leave a known missing identity in the workbook's ownership history.
+        ws.delete_rows(idx[november["id"]])
+        wb.save(path)
+    finally:
+        wb.close()
+    deleted = _json(asyncio.run(ms.trading_journal_crypto_monthly_pnl()))
+    assert deleted["ok"] and deleted["rows_inserted"] == 0
+    assert november["id"] not in ms._read_monthly_aud_reval_months_from_workbook(path)["row_ids"]
 
 
 def test_crypto_monthly_pnl_noops_when_workbook_has_valid_may(monkeypatch, tmp_path):
@@ -9682,11 +9823,17 @@ def test_bybit_demo_import_preserves_cached_simulation(temp_state_paths, monkeyp
     real_temp=master_service.tempfile.NamedTemporaryFile
     def fixture_temp(*a,**k):k.setdefault('dir',str(temp_state_paths));return real_temp(*a,**k)
     monkeypatch.setattr(master_service.tempfile,'NamedTemporaryFile',fixture_temp)
-    snapshot=sample_snapshot();snapshot['items'].append(dict(snapshot['items'][0],id='ordinary-third',close_time='2026-03-01T00:00:00Z',open_time='2026-03-01T00:00:00Z'));snapshot['items'].sort(key=lambda r:r.get('close_time') or r.get('open_time') or '',reverse=True);prior={str(r['id']) for r in snapshot['items']}
+    snapshot=sample_snapshot();snapshot['items'].append(dict(snapshot['items'][0],id='ordinary-third',close_time='2026-03-01T00:00:00Z',open_time='2026-03-01T00:00:00Z'))
+    october = _verified_monthly_state_row('2026-10')
+    november = _verified_monthly_state_row('2026-11')
+    master_service._set_monthly_aud_revaluation_rows([october, dict(november, result_cash=20.57)])
+    monkeypatch.setattr(master_service, '_brisbane_now', lambda: datetime(2026, 12, 6, 12))
+    snapshot['items'] += master_service._monthly_aud_revaluation_rows_for_journal_view([october])
+    snapshot['items'].sort(key=lambda r:r.get('close_time') or r.get('open_time') or '',reverse=True);prior={str(r['id']) for r in snapshot['items']}
     journal._counter_build(snapshot,path,publish_recommendation_assets=False)
     authored=load_workbook(path);ws=authored.create_sheet('Authored fixture');ws['A1']='Keep manual content';ws['A1'].hyperlink='https://example.invalid/manual';ws.column_dimensions['A'].width=37;ws.freeze_panes='B2';authored.save(path);authored.close()
     part,sim=_simulation_cache_fixture(path,existing=True)
-    journal._saved_journal_seed(path)
+    _seed_legacy_monthly_workbook(journal, path)
     master_service._set_trading_journal_rows(snapshot['items'])
     with zipfile.ZipFile(path) as z:authored_part=journal._worksheet_ooxml_part_name(z,'Authored fixture');authored_xml=z.read(authored_part)
     csv=temp_state_paths/'synthetic.csv'
@@ -9763,6 +9910,18 @@ def test_bybit_demo_import_preserves_cached_simulation(temp_state_paths, monkeyp
     source=journal.read_master_journal_source(path);ids=[str(r['id']) for r in source['items']]
     assert prior.issubset(ids)
     for identity in expected:assert ids.count(identity)==1
+    assert november['id'] not in ids and any('2026-11' in w for w in result['warnings'])
+    skipped = ms._import_uploaded_trading_journal_file('bybit_demo.csv', csv.read_bytes(), account_mode='demo')
+    assert skipped['ok'] and any('2026-11' in text for text in [skipped['message'], *skipped['warnings']]), skipped
+    ms._set_monthly_aud_revaluation_rows([october, november])
+    catch_up = ms._import_uploaded_trading_journal_file('bybit_demo.csv', csv.read_bytes(), account_mode='demo')
+    assert catch_up['ok'], catch_up
+    actual = journal.read_master_journal_source(path)['items']
+    assert sorted(row['id'] for row in actual) == sorted([*ids, november['id']])
+    assert next(row for row in actual if row['id'] == november['id'])['result_cash'] == 20.58
+    repeat = ms._import_uploaded_trading_journal_file('bybit_demo.csv', csv.read_bytes(), account_mode='demo')
+    assert repeat['ok'], repeat
+    assert sorted(row['id'] for row in journal.read_master_journal_source(path)['items']) == sorted([*ids, november['id']])
     with zipfile.ZipFile(path) as z:
         assert z.read(part)==sim
         assert z.read(authored_part)==authored_xml

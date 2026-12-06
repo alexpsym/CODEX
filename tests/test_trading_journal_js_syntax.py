@@ -396,6 +396,8 @@ const context = {
     if (postCount === 5) return response({code:'CONFIRM_DEMO_REPLACEMENT', message:'Confirm verified Demo replacement', confirmation:'bound'});
     if (postCount === 6 && options.body.replacement_confirmation === 'bound') return response({code:'TRADING_JOURNAL_IMPORT_IN_PROGRESS'});
     if (postCount === 7 && options.body.replacement_confirmation === 'bound') return response({ok:true, message:'Rollover saved'}, true);
+    if (postCount === 8) return response({ok:false, rollback_restored:true, errors:['unproven_missing_trade_identity']});
+    if (postCount === 9) return response({ok:true, verified_row_ids_count:3, warnings:['Bybit Live monthly P&L still needs verification for 2026-11.']}, true);
     throw new Error('unexpected extra import POST');
   },
 };
@@ -468,6 +470,18 @@ const enabled = (value) => { for (const id of ['open-journal-btn','import-journa
   assert(posts[4].confirmation === undefined && posts[5].confirmation === 'bound' && status().includes('Another statement import'), 'server-bound confirmation and competing importer');
   await listeners['journal-retry-resume-btn:click']();
   assert(postCount === 7 && posts[6].file === statement && confirmations === 1 && status().includes('Rollover saved'), 'one confirmed retry after contention');
+  elements['journal-account-mode'].value = 'demo';
+  elements['journal-file-input'].files = [file];
+  await listeners['journal-file-input:change']();
+  const statusHtml = () => elements['journal-actions-status'].innerHTML;
+  assert(statusHtml().startsWith('<div>Bybit Demo import rolled back.') &&
+         statusHtml().includes('<details>') && statusHtml().includes('unproven_missing_trade_identity'),
+         'rollback summary and collapsed diagnostics expected');
+  elements['journal-file-input'].files = [file];
+  await listeners['journal-file-input:change']();
+  assert(postCount === 9 && statusHtml().startsWith('<div>Bybit Demo import complete. 3 trades verified.') &&
+         statusHtml().includes('still needs verification for 2026-11') && statusHtml().includes('<details>'),
+         'successful Demo import must distinguish pending Live P&L');
 })().catch((err) => { console.error(err); process.exitCode = 1; });
 """
     subprocess.run([node, "-e", harness, str(ACTIONS_JS_PATH)], check=True, timeout=45)

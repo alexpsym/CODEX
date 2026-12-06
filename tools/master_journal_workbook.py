@@ -23747,6 +23747,12 @@ def _saved_journal_update(path, snapshot, *, incremental, account_balance=None,
             # Only genuinely unseen identities append. Seen-but-missing rows
             # are durable deletion tombstones and cannot replay from snapshots.
             explicit_ids = {str(r.get('id')) for r in incoming} if incremental else set(new_row_ids or ())
+            monthly_donors = {}
+            saved_monthly_rows = {
+                _monthly_aud_reval_row_id_month(identity): row
+                for identity, row in row_index[TRADE_LOG_SHEET].items()
+                if _trade_log_monthly_aud_row(source[TRADE_LOG_SHEET], row, headers[TRADE_LOG_SHEET])
+            }
             for sheet in (TRADE_LOG_SHEET, SYMBOLS_SHEET):
                 if sheet not in row_index or sheet not in projected_rows:
                     continue
@@ -23764,6 +23770,9 @@ def _saved_journal_update(path, snapshot, *, incremental, account_balance=None,
                         raise ValueError('No unoccupied append row in ' + sheet)
                     if template_row is not None:
                         append_donor_rows[sheet] = template_row
+                    if (sheet == TRADE_LOG_SHEET and saved_monthly_rows
+                            and _trade_log_monthly_aud_row(desired_book[sheet], row, projected_headers[sheet])):
+                        monthly_donors[last] = saved_monthly_rows[max(saved_monthly_rows)]
                     for label, col in headers[sheet].items():
                         if label not in projected_headers[sheet]:
                             continue
@@ -23779,7 +23788,7 @@ def _saved_journal_update(path, snapshot, *, incremental, account_balance=None,
                                ranges=deepcopy(record.get('ranges', {})),
                                legacy=record.get('legacy', not bool(record['cells'])))
             audit = _saved_journal_patch(original, candidate, source, operations, next_record,
-                append_donor_rows=append_donor_rows)
+                append_donor_rows=append_donor_rows, monthly_donor_rows=monthly_donors)
             _saved_journal_trade_layout(candidate, inserted)
             test_ids = {rid for rid, row in saved_rows.items()
                         if rid.startswith('pepperstone_mt5:') and row.get('row_type') == 'trade'
@@ -24047,15 +24056,19 @@ def _saved_journal_trade_layout(path, inserted):
                 formats = ET.Element(ns+'numFmts',count='0');styles.insert(0,formats)
             fonts = styles.find(ns+'fonts')
             known_fonts = [Font.from_tree(deepcopy(node)) for node in fonts]
-            bases = _saved_journal_trade_style_bases(wb,ws,rows,styles,index,headers,
-                legacy_ids | set(inserted))
+            trade_style_targets = {
+                identity for identity in targets
+                if not _trade_log_monthly_aud_row(ws, index[identity], headers)
+            }
+            bases = (_saved_journal_trade_style_bases(wb,ws,rows,styles,index,headers,legacy_ids | set(inserted))
+                     if trade_style_targets else {})
             def qualified(node):
                 node = ET.fromstring(ET.tostring(node))
                 for child in node.iter():
                     if not child.tag.startswith('{'):child.tag = ns+child.tag
                 return node
             style_edits = {}
-            for identity in sorted(targets):
+            for identity in sorted(trade_style_targets):
                 row = index[identity]
                 # Existing style edits prevent legacy adoption per cell, while
                 # saved values/manual fields are always used by format helpers.
@@ -24291,7 +24304,7 @@ def _saved_journal_trade_filter_plan(wb, operations, ownership, workbook_xml):
     return dict(old=ref, new=re.sub(r'\d+$', str(end), ref))
 
 
-def _saved_journal_patch(original, candidate, wb, operations, ownership, *, append_donor_rows=None):
+def _saved_journal_patch(original, candidate, wb, operations, ownership, *, append_donor_rows=None, monthly_donor_rows=None):
     """Copy every original part; change only declared values/affected caches.
     Styles, extensions, relationships, tables and worksheet metadata are never
     round-tripped through openpyxl. Reopen both views AND inverse-audit the ZIP.
@@ -24310,9 +24323,14 @@ def _saved_journal_patch(original, candidate, wb, operations, ownership, *, appe
             data = root.find(ns + 'sheetData')
             rows = {int(r.get('r')): r for r in data}
             original_rows = set(rows)
-            donor = rows.get((append_donor_rows or {}).get(sheet))
-            donor_styles = {coordinate_to_tuple(cell.get('r'))[1]: cell.get('s', '0')
-                            for cell in donor} if donor is not None else {}
+            def styles_for_row(number):
+                return {coordinate_to_tuple(cell.get('r'))[1]: cell.get('s', '0')
+                        for cell in rows.get(number, ())}
+            donor_styles = styles_for_row((append_donor_rows or {}).get(sheet))
+            monthly_styles = {}
+            if sheet == TRADE_LOG_SHEET and monthly_donor_rows:
+                styles_by_donor = {number: styles_for_row(number) for number in set(monthly_donor_rows.values())}
+                monthly_styles = {row: styles_by_donor[donor] for row, donor in monthly_donor_rows.items()}
             added_links = []
             relpart = _worksheet_relationship_part_name(part)
             relns = '{http://schemas.openxmlformats.org/package/2006/relationships}'
@@ -24327,8 +24345,9 @@ def _saved_journal_patch(original, candidate, wb, operations, ownership, *, appe
                 if existing is not None and existing.find(ns + 'f') is not None:
                     raise ValueError('Refusing formula overwrite: ' + sheet + '!' + coordinate)
                 if existing is None:
+                    styles = monthly_styles.get(target.row, donor_styles)
                     existing = ET.SubElement(row, ns + 'c', r=coordinate,
-                        s=donor_styles.get(target.column, '0') if target.row not in original_rows else '0')
+                        s=styles.get(target.column, '0') if target.row not in original_rows else '0')
                 # Existing cell attributes/extensions are presentation, preserved.
                 for child in list(existing):
                     if child.tag in {ns + 'v', ns + 'is'}:

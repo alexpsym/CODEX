@@ -131,7 +131,11 @@ from bybit_credentials import (
     describe_bybit_credentials_for,
     resolve_bybit_credentials_for,
 )
-from render.monthly_aud_revaluation import MonthlyAudRevalError, sync_monthly_aud_revaluation
+from render.monthly_aud_revaluation import (
+    MonthlyAudRevalError,
+    is_publishable_live_month,
+    sync_monthly_aud_revaluation,
+)
 from render.trendline_plans import (
     TrendlinePlanError,
     TrendlinePlanPersistenceError,
@@ -7559,9 +7563,11 @@ def _get_monthly_aud_revaluation_rows() -> List[Dict[str, object]]:
 
 
 
-def _monthly_aud_revaluation_rows_for_journal_view() -> List[Dict[str, object]]:
+def _monthly_aud_revaluation_rows_for_journal_view(
+    rows: Optional[List[Dict[str, object]]] = None,
+) -> List[Dict[str, object]]:
     dedup: Dict[str, Dict[str, object]] = {}
-    for row in _get_monthly_aud_revaluation_rows():
+    for row in _get_monthly_aud_revaluation_rows() if rows is None else rows:
         if not isinstance(row, dict) or str(row.get("row_type") or "").strip().lower() != "monthly_aud_reval":
             continue
         row_id = str(row.get("id") or "").strip()
@@ -16175,10 +16181,15 @@ async def _schedule_monthly_aud_revaluation_sync() -> None:
         timeout=STARTUP_RESTORE_WAIT_TIMEOUT_SECONDS,
         timeout_warning="MONTHLY_AUD_REVAL_STARTUP_WAIT_TIMEOUT proceeding without restore signal",
     )
-    await _run_monthly_aud_revaluation_sync(reason="startup")
+    reason = "startup"
     while True:
+        await _run_monthly_aud_revaluation_sync(reason=reason)
+        if not _is_render_env() and _master_journal_single_file_mode() and _master_journal_path().is_file():
+            response = await _update_crypto_monthly_workbook(refresh_state=False)
+            if response.status_code >= 400:
+                BYBIT_LOGGER.warning("Monthly AUD P&L workbook catch-up pending (%s)", response.status_code)
+        reason = "hourly"
         await asyncio.sleep(MONTHLY_AUD_REVAL_SYNC_INTERVAL_SECONDS)
-        await _run_monthly_aud_revaluation_sync(reason="hourly")
 
 
 async def _start_bybit_demo_closed_pnl_poll_after_restore() -> None:
@@ -43340,7 +43351,7 @@ def _release_master_journal_workbook_sync() -> None:
     MASTER_JOURNAL_WORKBOOK_SYNC_LOCK.release()
 
 
-def _sync_master_journal_workbook(*, defer_github_sync: bool = False, expected_survivor_row_ids: Optional[List[str]] = None, prebuilt_snapshot: Optional[Dict[str, object]] = None, sync_caller: Optional[str] = None, sync_id: Optional[str] = None) -> Dict[str, object]:
+def _sync_master_journal_workbook(*, defer_github_sync: bool = False, expected_survivor_row_ids: Optional[List[str]] = None, prebuilt_snapshot: Optional[Dict[str, object]] = None, sync_caller: Optional[str] = None, sync_id: Optional[str] = None, allow_deferred_live_months: bool = False) -> Dict[str, object]:
     sync_id = str(sync_id or f"mjsync-{uuid4().hex[:12]}")
     raw_caller = "" if sync_caller is None else str(sync_caller).strip()
     path = _master_journal_path()
@@ -43365,12 +43376,22 @@ def _sync_master_journal_workbook(*, defer_github_sync: bool = False, expected_s
         return rejected
     APP_LOGGER.info("master_journal_workbook_sync_start sync_id=%s caller=%s path=%s prebuilt_snapshot=%s", sync_id, caller, path, isinstance(prebuilt_snapshot, dict))
     try:
+        if caller == "crypto_monthly_pnl":
+            pending = _read_pending_publication(path)
+            if pending and pending.get("origin_caller") == caller and pending.get("phase") == "verified":
+                if not _retire_stale_journal_publication(path, pending):
+                    return _publish_verified_journal(path, pending, sync_id=sync_id, resumed=True)
+                pending = None
+            if pending:
+                return {"ok": False, "status_code": 409, "code": "PENDING_PUBLICATION",
+                        "error": "A prior journal publication needs review before saving monthly P&L."}
         result = _sync_master_journal_workbook_unlocked(
             defer_github_sync=defer_github_sync,
             expected_survivor_row_ids=expected_survivor_row_ids,
             prebuilt_snapshot=prebuilt_snapshot,
             sync_caller=caller,
             sync_id=sync_id,
+            allow_deferred_live_months=allow_deferred_live_months,
         )
         if isinstance(result, dict):
             result.setdefault("sync_id", sync_id)
@@ -43424,7 +43445,7 @@ def _trade_log_filter_coverage(ws) -> Dict[str, object]:
     return result
 
 
-def _sync_master_journal_workbook_unlocked(*, defer_github_sync: bool = False, expected_survivor_row_ids: Optional[List[str]] = None, prebuilt_snapshot: Optional[Dict[str, object]] = None, sync_caller: str = "internal", sync_id: Optional[str] = None, deadline: Optional[float] = None) -> Dict[str, object]:
+def _sync_master_journal_workbook_unlocked(*, defer_github_sync: bool = False, expected_survivor_row_ids: Optional[List[str]] = None, prebuilt_snapshot: Optional[Dict[str, object]] = None, sync_caller: str = "internal", sync_id: Optional[str] = None, deadline: Optional[float] = None, allow_deferred_live_months: bool = False) -> Dict[str, object]:
     path = _master_journal_path()
     from tools.master_journal_workbook import _saved_journal_identity, verify_saved_journal_workbook
     _saved_edits_pin = (_saved_journal_identity(path), hashlib.sha256(path.read_bytes()).hexdigest()) if path.exists() else None
@@ -43522,6 +43543,19 @@ def _sync_master_journal_workbook_unlocked(*, defer_github_sync: bool = False, e
                     raise
                 snapshot = _build_trading_journal_view_snapshot(force=True) or {}
         source_items = [r for r in (snapshot.get("items") or []) if isinstance(r, dict)]
+        monthly_appends, deferred_live_months = {}, []
+        if path.exists() and (allow_deferred_live_months or any(_is_monthly_aud_reval_state_row(r) for r in source_items)):
+            monthly_appends, deferred_live_months = _plan_monthly_workbook_rows(path, source_items)
+            if deferred_live_months:
+                deferred_ids = {f"monthly_aud_reval:bybit_live:{m}" for m in deferred_live_months}
+                required = set(expected_survivor_row_ids or ())
+                if not allow_deferred_live_months:
+                    required.update(str(row.get("id") or "") for row in source_items)
+                if blocked := deferred_ids & required:
+                    raise RuntimeError("unproven_missing_trade_identity: " + ", ".join(sorted(blocked)))
+                if allow_deferred_live_months:
+                    source_items = [r for r in source_items if r.get("id") not in deferred_ids]
+                    snapshot["items"] = source_items
         source_trade_rows = [r for r in source_items if _row_type(r) == "trade"]
         _finish_substage("snapshot_build")
 
@@ -43576,8 +43610,9 @@ def _sync_master_journal_workbook_unlocked(*, defer_github_sync: bool = False, e
         )
         normalization_changed_rows = normalized_rows != source_items
         snapshot = dict(snapshot)
-        snapshot["items"] = normalized_rows
-        if normalization_changed_rows:
+        snapshot["items"] = [monthly_appends.get(str(row.get("id") or ""), row) for row in normalized_rows]
+        normalized_rows = snapshot["items"]
+        if normalization_changed_rows or monthly_appends or (allow_deferred_live_months and deferred_live_months):
             # A manual Test override, execution de-duplication, or row repair can
             # change which trades contribute to every dashboard/report metric.
             # Keep the snapshot aggregates tied to the exact normalized rows
@@ -43635,25 +43670,16 @@ def _sync_master_journal_workbook_unlocked(*, defer_github_sync: bool = False, e
         def _update_workbook_data() -> Path:
             nonlocal tmp, created_tmp
             if path.exists():
-                if expected_survivor_row_ids is None:
-                    update_result = update_master_journal_workbook_data_only(
-                        path,
-                        snapshot,
-                        preserve_existing_layout=True,
-                        publish_recommendation_assets=False,
-                        _statistics_builder=_compute_journal_stats_with_period_reports,
-                        _new_row_ids={str(r.get("id") or "") for r in _PENDING_MANUAL_SYNC_ROWS if isinstance(r,dict)},
-                    )
-                else:
-                    update_result = update_master_journal_workbook_data_only(
-                        path,
-                        snapshot,
-                        expected_survivor_row_ids=expected_survivor_row_ids,
-                        preserve_existing_layout=True,
-                        publish_recommendation_assets=False,
-                        _statistics_builder=_compute_journal_stats_with_period_reports,
-                        _new_row_ids={str(r.get("id") or "") for r in _PENDING_MANUAL_SYNC_ROWS if isinstance(r,dict)},
-                    )
+                new_row_ids = {str(r.get("id") or "") for r in _PENDING_MANUAL_SYNC_ROWS if isinstance(r, dict)}
+                update_result = update_master_journal_workbook_data_only(
+                    path,
+                    snapshot,
+                    expected_survivor_row_ids=expected_survivor_row_ids,
+                    preserve_existing_layout=True,
+                    publish_recommendation_assets=False,
+                    _statistics_builder=_compute_journal_stats_with_period_reports,
+                    _new_row_ids=new_row_ids | monthly_appends.keys(),
+                )
                 if not bool((update_result or {}).get("ok")):
                     raise RuntimeError(str((update_result or {}).get("error") or "Trading Journal data-only update failed."))
                 writer_audit.update(_json_safe((update_result or {}).get("diagnostics") or {}))
@@ -43663,6 +43689,8 @@ def _sync_master_journal_workbook_unlocked(*, defer_github_sync: bool = False, e
                     raise RuntimeError("Trading Journal data-only update failed: candidate workbook path missing.")
                 tmp = Path(candidate_path)
                 created_tmp = True
+                if monthly_appends.keys() - set(update_result.get("inserted_row_ids") or ()):
+                    raise RuntimeError("Verified monthly rows were not appended to the workbook candidate.")
                 return tmp
             build_master_journal_workbook(
                 snapshot,
@@ -44179,6 +44207,10 @@ def _sync_master_journal_workbook_unlocked(*, defer_github_sync: bool = False, e
             master_journal_size_bytes=tmp.stat().st_size, source_trade_rows=len(source_trade_rows), source_rows_total=len(source_items),
             master_journal_diagnostics=dict(writer_audit=writer_audit, source_rows_total=len(source_items), source_trade_rows=len(source_trade_rows), source_balances=len(snapshot.get('balances') or []), recommendation_row_normalization=dict(recommendation_row_normalization), snapshot_shrink_guard=dict(snapshot_shrink_guard), workbook_sync_substage_timings=dict(substage_timings)))
         if validation_warnings: prepared_payload['master_journal_warnings'] = list(validation_warnings)
+        if monthly_appends:
+            prepared_payload["monthly_rows_added"] = sorted(monthly_appends)
+        if allow_deferred_live_months and deferred_live_months:
+            prepared_payload["deferred_live_months"] = deferred_live_months
         record = dict(schema=1, canonical=str(path), candidate=str(tmp), candidate_sha256=_publication_file_hash(tmp),
             source_sha256=original_workbook_hash, source=_resync_source_fingerprint(path), phase='verified',
             request_id=sync_id, origin_caller=sync_caller, created_at=_utc_now_iso(), validation=_json_safe(recommendation_preflight),
@@ -46087,6 +46119,11 @@ def _import_uploaded_trading_journal_file(
                 and bool(preflight_balance_verification.get("ok"))
                 and not preflight_state_delta_row_ids
             )
+            deferred_duplicate_months = []
+            if fast_path_noop and is_bybit_csv and mode == "demo":
+                monthly_rows = _monthly_aud_revaluation_rows_for_journal_view()
+                monthly_appends, deferred_duplicate_months = _plan_monthly_workbook_rows(workbook_path, monthly_rows)
+                fast_path_noop = not monthly_appends
             if fast_path_noop:
                 # Preserve explicitly saved Test values durably even when
                 # every broker input already matches the workbook. Other
@@ -46167,6 +46204,8 @@ def _import_uploaded_trading_journal_file(
                     message += (
                         " A derived workbook refresh and GitHub sync are still queued."
                     )
+                if deferred_duplicate_months:
+                    message += " Bybit Live monthly P&L is still pending for " + ", ".join(deferred_duplicate_months) + "."
                 return {
                     "ok": True,
                     "status_code": 200,
@@ -46924,7 +46963,8 @@ def _import_uploaded_trading_journal_file(
             t3 = time.perf_counter()
             _update_trading_journal_import_status(stage="workbook_sync", message="Updating Trading Journal.xlsx")
             APP_LOGGER.info("trading_journal_import_stage_start stage=workbook_sync upload=%s", name)
-            sync_result = _sync_master_journal_workbook(defer_github_sync=True, expected_survivor_row_ids=expected_survivors, prebuilt_snapshot=manual_import_snapshot, sync_caller="manual_import")
+            sync_options = {"allow_deferred_live_months": True} if is_bybit_csv and mode == "demo" else {}
+            sync_result = _sync_master_journal_workbook(defer_github_sync=True, expected_survivor_row_ids=expected_survivors, prebuilt_snapshot=manual_import_snapshot, sync_caller="manual_import", **sync_options)
             timings["workbook_sync"] = round(time.perf_counter() - t3, 6)
             APP_LOGGER.info("trading_journal_import_stage_done stage=workbook_sync elapsed=%.6fs upload=%s", timings["workbook_sync"], name)
             if not _master_journal_sync_ok(sync_result):
@@ -47242,6 +47282,11 @@ def _import_uploaded_trading_journal_file(
         APP_LOGGER.info("trading_journal_import_success timings=%s upload=%s", timings, name)
         message = "Import complete. Duplicate rows already present; stats refreshed; workbook trade rows unchanged." if duplicate_noop_fast_path_used else "Import complete."
         result = {"ok": True, "status_code": 200, "message": message, "uploaded_name": name, "file_type": suffix, "rows_parsed": len(rows), "rows_upserted": rows_upserted, "duplicate_rows_merged": duplicate_rows_merged, "balance_parsed": bool(balance), "rows_persisted": rows_persisted, "balance_applied": bool(balance_verification.get("balance_applied")), "snapshot_visible": bool(balance_verification.get("snapshot_visible")), "balance_verification": balance_verification, "master_journal_path": str(_master_journal_path()), "verified_row_ids_count": len(parsed_ids), "missing_row_ids": [], "warnings": inference_warnings, "errors": [], "import_timings": timings, **inference_diag, **bybit_diag, **github_sync_result, "github_sync_deferred": False, "github_sync_commit_sha": github_sync_result.get("github_sync_commit"), "github_sync_path": str(_master_journal_path()), "github_sync_message": ("GitHub sync disabled" if not github_sync_result.get("github_sync_enabled") else ("GitHub sync complete" if github_sync_result.get("github_sync_ok") else str(github_sync_result.get("github_sync_error") or "")))}
+        if (sync_result or {}).get("deferred_live_months"):
+            months = ", ".join(sync_result["deferred_live_months"])
+            result["warnings"].append(f"Bybit Live monthly P&L still needs verification for {months}. Demo import is complete.")
+        if (sync_result or {}).get("monthly_rows_added") and is_bybit_csv and mode == "demo":
+            result["warnings"].append("Verified Bybit Live monthly P&L saved with the Demo import.")
         result.update(
             {
                 "incremental_workbook_update_used": False,
@@ -47424,7 +47469,7 @@ def _verify_bybit_imported_trade_log_values(
 
 
 
-_MONTHLY_AUD_REVAL_ROW_ID_RE = re.compile(r"^monthly_aud_reval:bybit_live:(\d{4}-\d{2})$")
+_MONTHLY_AUD_REVAL_ROW_ID_RE = re.compile(r"^monthly_aud_reval:bybit_live:(\d{4}-(?:0[1-9]|1[0-2]))$")
 
 def _monthly_aud_reval_row_id_month(row_id: object) -> str:
     m = _MONTHLY_AUD_REVAL_ROW_ID_RE.match(str(row_id or "").strip())
@@ -47455,6 +47500,7 @@ def _read_monthly_aud_reval_months_from_workbook(workbook_path: Path) -> Dict[st
         "ok": True,
         "months": [],
         "row_ids": [],
+        "seen_months": [],
         "ignored_invalid_workbook_anchors": [],
         "error": "",
         "workbook_exists": workbook_path.exists(),
@@ -47506,7 +47552,11 @@ def _read_monthly_aud_reval_months_from_workbook(workbook_path: Path) -> Dict[st
                     "account": account,
                     "reason": "invalid_monthly_aud_reval_anchor_semantics",
                 })
-        return {**base, "months": sorted(set(months)), "row_ids": row_ids, "ignored_invalid_workbook_anchors": ignored, "workbook_exists": True, "trade_log_exists": True, "row_id_column_exists": True}
+        from tools.master_journal_workbook import _saved_journal_ownership
+
+        record = _saved_journal_ownership(wb)
+        seen_months = sorted(filter(None, map(_monthly_aud_reval_row_id_month, record["seen_ids"])))
+        return {**base, "months": sorted(set(months)), "row_ids": row_ids, "seen_months": seen_months, "ignored_invalid_workbook_anchors": ignored, "workbook_exists": True, "trade_log_exists": True, "row_id_column_exists": True}
     finally:
         try: wb.close()
         finally: source_handle.close()
@@ -47632,8 +47682,51 @@ def _monthly_months_from_rows(rows: List[Dict[str, object]]) -> Set[str]:
 
 
 
+def _plan_monthly_workbook_rows(
+    path: Path, items: List[Dict[str, object]],
+) -> Tuple[Dict[str, Dict[str, object]], List[str]]:
+    """Admit only a contiguous, verified tail beyond the saved monthly history."""
+    anchor = _read_monthly_aud_reval_months_from_workbook(path)
+    if not anchor.get("ok"):
+        raise RuntimeError(str(anchor.get("error")))
+    present_ids = set(anchor["row_ids"])
+    history = set(anchor["months"]) | set(anchor["seen_months"])
+    invalid_ids = {entry["row_id"] for entry in anchor["ignored_invalid_workbook_anchors"]}
+    state = _get_monthly_aud_revaluation_rows()
+    by_id: Dict[str, List[Dict[str, object]]] = {}
+    for row in state:
+        if isinstance(row, dict):
+            by_id.setdefault(str(row.get("id") or ""), []).append(row)
+
+    missing = {}
+    for row in items:
+        rid = str(row.get("id") or "")
+        month = _monthly_aud_reval_row_id_month(rid)
+        if _is_monthly_aud_reval_state_row(row) and rid not in present_ids | invalid_ids and month not in anchor["seen_months"]:
+            missing[month] = rid
+    today = _brisbane_now().strftime("%Y-%m")
+    due = _ym_iter(max(history), today)[1:-1] if present_ids and history else []
+    if not missing and not due:
+        return {}, []
+    # An invalid or duplicated workbook identity is a workbook error, not missing Live data.
+    if invalid_ids & set(by_id) or len(present_ids) != len(anchor["row_ids"]):
+        raise RuntimeError("Conflicting Bybit Live monthly identities in Trading Journal.xlsx.")
+    appends = {}
+    for month in due:
+        rid = missing.get(month)
+        candidates = by_id.get(rid, [])
+        if len(candidates) != 1 or not is_publishable_live_month(candidates[0], month):
+            break
+        appends[rid] = _monthly_aud_revaluation_rows_for_journal_view(candidates)[0]
+    return appends, sorted((set(missing) | set(due)) - {_monthly_aud_reval_row_id_month(rid) for rid in appends})
+
+
 @app.post("/api/trading-journal/crypto-monthly-pnl")
 async def trading_journal_crypto_monthly_pnl() -> JSONResponse:
+    return await _update_crypto_monthly_workbook()
+
+
+async def _update_crypto_monthly_workbook(*, refresh_state: bool = True) -> JSONResponse:
     now_bne = _brisbane_now()
     now_brisbane = now_bne.isoformat()
     current_month = now_bne.strftime("%Y-%m")
@@ -47664,7 +47757,8 @@ async def trading_journal_crypto_monthly_pnl() -> JSONResponse:
 
     pre_wb_months: Set[str] = {str(m) for m in (workbook_anchor.get("months") or []) if str(m) and str(m) <= last_completed}
     response_diag["workbook_months"] = sorted(pre_wb_months)
-    missing_from_workbook = sorted(m for m in pre_months if m <= last_completed and m not in pre_wb_months)
+    deleted_months = set(workbook_anchor.get("seen_months") or []) - pre_wb_months
+    missing_from_workbook = sorted(pre_months - pre_wb_months - deleted_months)
     response_diag["missing_workbook_months"] = missing_from_workbook
 
     if not pre_months and not pre_wb_months:
@@ -47676,7 +47770,9 @@ async def trading_journal_crypto_monthly_pnl() -> JSONResponse:
         due_from_workbook = _ym_iter(latest_workbook, last_completed)
         if due_from_workbook and due_from_workbook[0] == latest_workbook:
             due_from_workbook = due_from_workbook[1:]
-    target_months = sorted({m for m in [*missing_from_workbook, *due_from_workbook] if m <= last_completed and m < current_month})
+    target_months = sorted({m for m in [*missing_from_workbook, *due_from_workbook] if m <= last_completed and m not in deleted_months})
+    if not refresh_state:
+        target_months = [m for m in target_months if m in pre_months]
 
     if not target_months:
         invalid_months = sorted({str(x.get("row_id_month") or "") for x in ignored_invalid if isinstance(x, dict) and str(x.get("row_id_month") or "")})
@@ -47691,7 +47787,7 @@ async def trading_journal_crypto_monthly_pnl() -> JSONResponse:
     if needs_state_sync:
         run = await _run_monthly_aud_revaluation_sync(reason="manual_crypto_monthly_pnl")
         if not run.get("ok"):
-            return JSONResponse({"ok": False, "button": "crypto_monthly_pnl", **response_diag, "target_months": target_months, "processed_months": target_months, "needed_state_sync_months": needs_state_sync, **run}, status_code=500)
+            return JSONResponse({"ok": False, "button": "crypto_monthly_pnl", **response_diag, "target_months": target_months, "needed_state_sync_months": needs_state_sync, **run, "message": "Bybit Live monthly source data could not be verified. Retry after the source is available."}, status_code=500)
 
     post_state_months = _monthly_months_from_rows(_monthly_aud_revaluation_rows_for_journal_view())
     missing_state_months = [m for m in target_months if m not in post_state_months]
@@ -47699,10 +47795,15 @@ async def trading_journal_crypto_monthly_pnl() -> JSONResponse:
         return JSONResponse({"ok": False, "button": "crypto_monthly_pnl", **response_diag, "target_months": target_months, "processed_months": target_months, "inserted_months": [m for m in target_months if m in post_state_months and m not in pre_months], "synced_existing_months": [], "skipped_existing_months": [m for m in target_months if m in pre_months], "rows_inserted": 0, "verified_row_ids": [], "missing_months": missing_state_months, "master_journal_path": str(wb_path), "message": "Crypto monthly AUD P&L state update incomplete."}, status_code=500)
 
     expected_ids = [f"monthly_aud_reval:bybit_live:{m}" for m in target_months]
-    workbook_sync = _sync_master_journal_workbook(sync_caller="crypto_monthly_pnl", expected_survivor_row_ids=expected_ids)
+    try:
+        workbook_sync = await asyncio.to_thread(
+            _sync_master_journal_workbook, sync_caller="crypto_monthly_pnl", expected_survivor_row_ids=expected_ids,
+        )
+    except (OSError, RuntimeError) as exc:
+        workbook_sync = {"ok": False, "error": str(exc)}
     if not _master_journal_sync_ok(workbook_sync):
         status_code = int(workbook_sync.get("status_code") or 500) if isinstance(workbook_sync, dict) else 500
-        return JSONResponse({"ok": False, "button": "crypto_monthly_pnl", **response_diag, "target_months": target_months, "processed_months": target_months, "inserted_months": [m for m in target_months if m in post_state_months and m not in pre_months], "synced_existing_months": [], "skipped_existing_months": [m for m in target_months if m in pre_months], "rows_inserted": 0, "verified_row_ids": [], "master_journal_path": str(wb_path), "message": f"Workbook sync failed: {_master_journal_sync_error(workbook_sync)}", **(workbook_sync if isinstance(workbook_sync, dict) else {})}, status_code=status_code)
+        return JSONResponse({"ok": False, "button": "crypto_monthly_pnl", **response_diag, "target_months": target_months, "processed_months": target_months, "inserted_months": [m for m in target_months if m in post_state_months and m not in pre_months], "synced_existing_months": [], "skipped_existing_months": [m for m in target_months if m in pre_months], "rows_inserted": 0, "verified_row_ids": [], "master_journal_path": str(wb_path), **(workbook_sync if isinstance(workbook_sync, dict) else {}), "message": "Trading Journal could not publish the monthly update. Review the details before retrying."}, status_code=status_code)
 
     path = Path(str(workbook_sync.get("master_journal_path") or wb_path))
     verification = _verify_trade_log_row_ids_in_workbook(path, expected_ids)
@@ -47712,9 +47813,8 @@ async def trading_journal_crypto_monthly_pnl() -> JSONResponse:
     verified_ids = [f"monthly_aud_reval:bybit_live:{m}" for m in target_months if f"monthly_aud_reval:bybit_live:{m}" not in (verification.get("missing_row_ids") or [])]
     if missing or not verification.get("ok"):
         return JSONResponse({"ok": False, "button": "crypto_monthly_pnl", **response_diag, "target_months": target_months, "processed_months": target_months, "inserted_months": inserted, "synced_existing_months": synced_existing, "skipped_existing_months": synced_existing, "rows_inserted": len(inserted), "verified_row_ids": verified_ids, "missing_months": missing, "missing_row_ids": verification.get("missing_row_ids") or [], "master_journal_path": str(path), "message": "Crypto monthly AUD P&L update incomplete."}, status_code=500)
-    action_word = "Inserted" if inserted else "Synced"
-    action_months = inserted if inserted else synced_existing
-    return JSONResponse({"ok": True, "button": "crypto_monthly_pnl", **response_diag, "target_months": target_months, "processed_months": target_months, "inserted_months": inserted, "synced_existing_months": synced_existing, "skipped_existing_months": synced_existing, "rows_inserted": len(inserted), "verified_row_ids": verified_ids, "master_journal_path": str(path), "message": f"{action_word} crypto monthly AUD P&L for {', '.join(action_months)}."})
+    published_ids = set(workbook_sync.get("monthly_rows_added") or [])
+    return JSONResponse({"ok": True, "button": "crypto_monthly_pnl", **response_diag, "missing_workbook_months": [], "target_months": target_months, "processed_months": target_months, "inserted_months": inserted, "synced_existing_months": synced_existing, "skipped_existing_months": [], "rows_inserted": len(published_ids.intersection(verified_ids)), "verified_row_ids": verified_ids, "master_journal_path": str(path), "message": f"Verified Bybit Live monthly AUD P&L in Trading Journal for {', '.join(target_months)}."})
 
 @app.get("/api/trading-journal/import/status")
 async def trading_journal_import_status() -> JSONResponse:

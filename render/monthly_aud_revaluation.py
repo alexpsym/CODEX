@@ -686,6 +686,44 @@ def _row_is_valid_month_row(row: Dict[str, Any], month_key: str) -> bool:
     )
 
 
+def is_publishable_live_month(row: Dict[str, Any], month_key: str) -> bool:
+    """Check the saved producer record before adding a missing workbook row."""
+    if (
+        row.get("row_type") != "monthly_aud_reval"
+        or row.get("source") != "bybit_monthly_aud_reval"
+        or row.get("account") != "live"
+        or row.get("account_label") != "Bybit Live"
+        or row.get("symbol") != "MONTHLY AUD P/L"
+        or row.get("status") != "closed"
+        or row.get("result_currency") != "AUD"
+        or not _row_is_valid_month_row(row, month_key)
+    ):
+        return False
+    refs = row["raw_refs"]
+    if refs.get("period_month") != month_key:
+        return False
+    balance_sources = {
+        "current_balance_no_activity_after_boundary",
+        "latest_transaction_log_on_or_before_boundary",
+    }
+    if any(refs.get(key) not in balance_sources for key in ("start_balance_source", "end_balance_source")):
+        return False
+    try:
+        start, end = _month_bounds(month_key)
+        if (
+            datetime.fromisoformat(row["open_time"]) != start
+            or datetime.fromisoformat(row["close_time"]) != end - timedelta(seconds=1)
+        ):
+            return False
+        start_rate, end_rate = (float(refs[key]) for key in ("start_rate", "end_rate"))
+        if min(start_rate, end_rate) <= 0:
+            return False
+        delta = float(refs["end_balance_usdt"]) / end_rate - float(refs["start_balance_usdt"]) / start_rate
+        return math.isfinite(delta * 100) and float(row["result_cash"]) == _roundup_away_from_zero(delta, 2)
+    except (KeyError, TypeError, ValueError, OverflowError):
+        return False
+
+
 def _persist_error_state(
     *,
     state: Dict[str, Any],
