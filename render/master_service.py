@@ -13240,6 +13240,12 @@ def _update_state_sync_status(**updates: object) -> Dict[str, object]:
         _STATE_SYNC_STATUS.update(updates)
         return dict(_STATE_SYNC_STATUS)
 
+def _calendar_open_time_warnings(row_ids) -> List[str]:
+    if not row_ids:
+        return []
+    return ["P&L Calendar skipped these Row IDs because Open Time is missing or invalid: " + ", ".join(sorted(row_ids))]
+
+
 def _calendar_missing_expected_pl_cells(
     cal_ws,
     expected_year_months: Set[Tuple[int, int]],
@@ -43473,6 +43479,7 @@ def _sync_master_journal_workbook_unlocked(*, defer_github_sync: bool = False, e
     blocked_stage = 'snapshot_build'
     blocked_operation = 'prepare_candidate'
     validation_warnings: List[str] = []
+    calendar_missing_open_time_ids: Set[str] = set()
     snapshot_shrink_guard: Dict[str, object] = {}
     substage_timings: Dict[str, float] = {}
     _substage_t0 = time.perf_counter()
@@ -43733,6 +43740,7 @@ def _sync_master_journal_workbook_unlocked(*, defer_github_sync: bool = False, e
             verification = verify_saved_journal_workbook(validate_path, expected_snapshot=snapshot)
             if not verification or not verification.get('ok'):
                 raise RuntimeError('Saved-edit candidate verification failed: ' + str(verification))
+            calendar_missing_open_time_ids.update((verification.get("diagnostics") or {}).get("calendar_missing_open_time_row_ids", ()))
             validation_warnings.extend(['Preserved saved edit: ' + '!'.join(item[:2]) for item in _saved_edits_audit['protected']])
             validation_warnings.extend(_saved_edits_audit['mapping_issues'])
         else:
@@ -43999,7 +44007,9 @@ def _sync_master_journal_workbook_unlocked(*, defer_github_sync: bool = False, e
                 if non_test_with_results:
                     from tools.master_journal_workbook import _pnl_calendar_monthly_values
 
-                    expected_months = _pnl_calendar_monthly_values(snapshot)
+                    expected_months = _pnl_calendar_monthly_values(
+                        snapshot, missing_open_time_ids=calendar_missing_open_time_ids,
+                    )
                     missing_calendar_cells = _calendar_missing_expected_pl_cells(
                         cal, set(expected_months), expected_values=expected_months,
                     )
@@ -44217,6 +44227,8 @@ def _sync_master_journal_workbook_unlocked(*, defer_github_sync: bool = False, e
             master_journal_size_bytes=tmp.stat().st_size, source_trade_rows=len(source_trade_rows), source_rows_total=len(source_items),
             master_journal_diagnostics=dict(writer_audit=writer_audit, source_rows_total=len(source_items), source_trade_rows=len(source_trade_rows), source_balances=len(snapshot.get('balances') or []), recommendation_row_normalization=dict(recommendation_row_normalization), snapshot_shrink_guard=dict(snapshot_shrink_guard), workbook_sync_substage_timings=dict(substage_timings)))
         if validation_warnings: prepared_payload['master_journal_warnings'] = list(validation_warnings)
+        if calendar_missing_open_time_ids:
+            prepared_payload["calendar_missing_open_time_row_ids"] = sorted(calendar_missing_open_time_ids)
         if monthly_appends:
             prepared_payload["monthly_rows_added"] = sorted(monthly_appends)
         if allow_deferred_live_months and deferred_live_months:
@@ -46216,6 +46228,11 @@ def _import_uploaded_trading_journal_file(
                     )
                 if deferred_duplicate_months:
                     message += " Bybit Live monthly P&L is still pending for " + ", ".join(deferred_duplicate_months) + "."
+                from tools.master_journal_workbook import _pnl_calendar_monthly_values
+
+                missing_open_times: Set[str] = set()
+                _pnl_calendar_monthly_values(workbook_existing_rows, missing_open_time_ids=missing_open_times)
+                inference_warnings.extend(_calendar_open_time_warnings(missing_open_times))
                 return {
                     "ok": True,
                     "status_code": 200,
@@ -46910,7 +46927,9 @@ def _import_uploaded_trading_journal_file(
                         "master_journal_path": str(workbook_path),
                         "verified_row_ids_count": len(parsed_ids),
                         "missing_row_ids": [],
-                        "warnings": inference_warnings,
+                        "warnings": inference_warnings + _calendar_open_time_warnings(
+                            diagnostics.get("calendar_missing_open_time_row_ids")
+                        ),
                         "errors": [],
                         "import_timings": timings,
                         **inference_diag,
@@ -47292,6 +47311,11 @@ def _import_uploaded_trading_journal_file(
         APP_LOGGER.info("trading_journal_import_success timings=%s upload=%s", timings, name)
         message = "Import complete. Duplicate rows already present; stats refreshed; workbook trade rows unchanged." if duplicate_noop_fast_path_used else "Import complete."
         result = {"ok": True, "status_code": 200, "message": message, "uploaded_name": name, "file_type": suffix, "rows_parsed": len(rows), "rows_upserted": rows_upserted, "duplicate_rows_merged": duplicate_rows_merged, "balance_parsed": bool(balance), "rows_persisted": rows_persisted, "balance_applied": bool(balance_verification.get("balance_applied")), "snapshot_visible": bool(balance_verification.get("snapshot_visible")), "balance_verification": balance_verification, "master_journal_path": str(_master_journal_path()), "verified_row_ids_count": len(parsed_ids), "missing_row_ids": [], "warnings": inference_warnings, "errors": [], "import_timings": timings, **inference_diag, **bybit_diag, **github_sync_result, "github_sync_deferred": False, "github_sync_commit_sha": github_sync_result.get("github_sync_commit"), "github_sync_path": str(_master_journal_path()), "github_sync_message": ("GitHub sync disabled" if not github_sync_result.get("github_sync_enabled") else ("GitHub sync complete" if github_sync_result.get("github_sync_ok") else str(github_sync_result.get("github_sync_error") or "")))}
+        calendar_exclusions = (sync_result or {}).get("calendar_missing_open_time_row_ids")
+        if not calendar_exclusions:
+            fast_verification = (sync_result or {}).get("fast_verification") or {}
+            calendar_exclusions = (fast_verification.get("diagnostics") or {}).get("calendar_missing_open_time_row_ids")
+        result["warnings"].extend(_calendar_open_time_warnings(calendar_exclusions))
         if (sync_result or {}).get("deferred_live_months"):
             months = ", ".join(sync_result["deferred_live_months"])
             result["warnings"].append(f"Bybit Live monthly P&L still needs verification for {months}. Demo import is complete.")

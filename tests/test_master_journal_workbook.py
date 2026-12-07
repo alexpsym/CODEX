@@ -12947,10 +12947,21 @@ def test_pnl_calendar_monthly_net_r_preserves_existing_pct_and_count():
         {"id": "test", "row_type": "trade", "close_time": "2026-05-05", "result_pct": 99, "r_multiple": 99, "is_test_trade": True},
         {"id": "bad_pct", "row_type": "trade", "close_time": "2026-05-06", "result_pct": None, "r_multiple": 99},
     ]
+    for row in rows:
+        row["open_time"] = row["close_time"]
+    rows.extend([
+        dict(id="year-cross", row_type="trade", open_time="2026-12-31T23:59:00-05:00",
+             close_time="2027-01-01T22:00:00-05:00", result_pct=0.5, r_multiple=2.0),
+        dict(id="missing-open", row_type="trade", close_time="2027-02-01", result_pct=99.0),
+        dict(id="invalid-open", row_type="trade", open_time="not a date", close_time="2027-02-01", result_pct=99.0),
+    ])
     before = deepcopy(rows)
+    missing_open = set()
+    monthly = mjw._pnl_calendar_monthly_values({"items": rows}, missing_open_time_ids=missing_open)
 
-    monthly = mjw._pnl_calendar_monthly_values({"items": rows})
-
+    assert missing_open == {"missing-open", "invalid-open"}
+    assert monthly[(2026, 12)] == {"pct": 0.5, "count": 1, "net_r": 2.0, "r_count": 1}
+    assert monthly[(2027, 1)]["count"] == 2
     assert monthly[(2026, 5)] == {"pct": pytest.approx(1.1), "count": 3, "net_r": pytest.approx(1.0), "r_count": 2}
     assert mjw._format_pnl_calendar_month_cell(**{
         "pct_points": monthly[(2026, 5)]["pct"],
@@ -13037,11 +13048,12 @@ def test_saved_calendar_reconciles_owned_summary_after_trade_append(tmp_path, mo
     cal = wb["P&L Calendar"]
     _calendar_month_cell(cal, 2026, "June").value = "Authored reminder"
     _calendar_month_cell(cal, 2026, "July").value = '="Authored calculation"'
+    _calendar_month_cell(cal, 2026, "August").value = "2.00%, +3.00R, 1 trade"
     wb.save(path)
     wb.close()
     existing = snapshot["items"][0]
     incoming = [
-        dict(existing, id="may-win", close_time="2026-05-02T12:00:00", result_pct=2.0, r_multiple=3.0),
+        dict(existing, id="may-win", close_time="2026-08-02T12:00:00", result_pct=2.0, r_multiple=3.0),
         dict(existing, id="may-test", close_time="2026-05-03T12:00:00", result_pct=9.0,
              r_multiple=8.0, is_test_trade=True),
     ]
@@ -13059,6 +13071,7 @@ def test_saved_calendar_reconciles_owned_summary_after_trade_append(tmp_path, mo
         try:
             cell = _calendar_month_cell(wb["P&L Calendar"], 2026, "May")
             assert cell.value == "1.00%, +2.00R, 2 trades"
+            assert _calendar_month_cell(wb["P&L Calendar"], 2026, "August").value is None
             assert tuple(cell._style) == original_style
             assert _calendar_month_cell(wb["P&L Calendar"], 2026, "June").value == "Authored reminder"
             assert _calendar_month_cell(wb["P&L Calendar"], 2026, "July").value == '="Authored calculation"'
@@ -13067,10 +13080,25 @@ def test_saved_calendar_reconciles_owned_summary_after_trade_append(tmp_path, mo
         rows = mjw.read_master_journal_source(path)["items"]
         assert sorted(row["id"] for row in rows) == ["may-existing", "may-test", "may-win"]
     wb = load_workbook(path)
-    _calendar_month_cell(wb["P&L Calendar"], 2026, "May").value = "1.00%, +2.00R, 1 trade"
+    cal = wb["P&L Calendar"]
+    _calendar_month_cell(cal, 2026, "May").value = "-1.00%, -1.00R, 1 trade"
+    _calendar_month_cell(cal, 2026, "August").value = "2.00%, +3.00R, 1 trade"
     wb.save(path)
     wb.close()
     assert mjw.verify_saved_journal_workbook(path)["error"] == "stale_pnl_calendar_month"
+
+    wb = load_workbook(path)
+    _, indexed, columns, _ = mjw._saved_journal_map(wb)
+    wb["Trade Log"].cell(indexed["Trade Log"]["may-win"], columns["Trade Log"]["Open Time"]).value = "unknown"
+    wb.save(path)
+    wb.close()
+    refreshed = update_master_journal_workbook_data_only(
+        path, combined, preserve_existing_layout=True, publish_recommendation_assets=False,
+    )
+    assert refreshed["ok"], refreshed
+    checked = mjw.verify_saved_journal_workbook(Path(refreshed["candidate_path"]))
+    assert checked["ok"]
+    assert checked["diagnostics"]["calendar_missing_open_time_row_ids"] == ["may-win"]
 
 
 def test_pnl_calendar_net_r_persists_through_preservation_refresh(tmp_path: Path, monkeypatch):

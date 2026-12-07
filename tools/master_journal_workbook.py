@@ -24,6 +24,7 @@ from openpyxl.utils.cell import coordinate_to_tuple
 from openpyxl.utils.datetime import to_excel
 from openpyxl.utils.indexed_list import IndexedList
 import calendar
+import logging
 from copy import copy, deepcopy
 import json
 import math
@@ -10718,11 +10719,16 @@ def _dashboard_extended_metrics(
     return result
 
 
-def _trade_log_datetime_value(value: Any) -> Any:
+def _trade_log_datetime_value(value: Any, *, preserve_invalid: bool = False) -> Any:
     if not isinstance(value, str) or not value:
         parsed = value
     else:
-        parsed = datetime.fromisoformat(value.replace("Z", ""))
+        try:
+            parsed = datetime.fromisoformat(value.replace("Z", ""))
+        except ValueError:
+            if preserve_invalid:
+                return value
+            raise
     if isinstance(parsed, datetime) and parsed.tzinfo is not None:
         parsed = parsed.replace(tzinfo=None)
     return parsed
@@ -10832,7 +10838,7 @@ def _trade_log_row_values(
     recommendations = dict(recommendations_by_symbol or {})
     values: Dict[str, Any] = {
         TRADE_NUMBER_HEADER: str(row_map.get("trade_number") or ""),
-        "Open Time": _trade_log_datetime_value(open_time),
+        "Open Time": _trade_log_datetime_value(open_time, preserve_invalid=True),
         "Close Time": _trade_log_datetime_value(close_time),
         "Account": account,
         "Symbol": symbol,
@@ -16078,7 +16084,7 @@ def _existing_pnl_calendar_years(ws) -> Set[int]:
     return years
 
 
-def _pnl_calendar_monthly_values(snapshot_or_rows: Any) -> Dict[Tuple[int, int], Dict[str, Any]]:
+def _pnl_calendar_monthly_values(snapshot_or_rows: Any, *, missing_open_time_ids: Optional[Set[str]] = None) -> Dict[Tuple[int, int], Dict[str, Any]]:
     rows = snapshot_or_rows.get("items") if isinstance(snapshot_or_rows, dict) else snapshot_or_rows
     monthly: Dict[Tuple[int, int], Dict[str, Any]] = defaultdict(
         lambda: {"pct": 0.0, "count": 0, "net_r": 0.0, "r_count": 0}
@@ -16090,11 +16096,18 @@ def _pnl_calendar_monthly_values(snapshot_or_rows: Any) -> Dict[Tuple[int, int],
             continue
         if str(row.get("row_type") or "trade").strip().lower() != "trade":
             continue
-        timestamp = _as_date(row.get("close_time") or row.get("open_time"))
         pct = _as_float(row.get("result_pct"))
-        if not timestamp or pct is None or not math.isfinite(pct):
+        if pct is None or not math.isfinite(pct):
             continue
-        key = (timestamp.year, timestamp.month)
+        # Use the wall time shown in Trade Log, including at month boundaries.
+        try:
+            opened = datetime.fromisoformat(str(row.get("open_time") or "").strip().replace("Z", "+00:00"))
+        except ValueError:
+            row_id = str(row.get("id") or "").strip()
+            if missing_open_time_ids is not None and row_id:
+                missing_open_time_ids.add(row_id)
+            continue
+        key = (opened.year, opened.month)
         monthly[key]["pct"] += pct
         monthly[key]["count"] += 1
         recorded_r = _as_float(row.get("r_multiple"))
@@ -16163,7 +16176,9 @@ def _pnl_calendar_is_summary(cell):
         str(value).strip(), re.IGNORECASE))
 
 
-def _pnl_calendar_trade_log_values(wb, headers, row_numbers, *, updates=None, cached_book=None):
+def _pnl_calendar_trade_log_values(
+    wb, headers, row_numbers, *, updates=None, cached_book=None, missing_open_time_ids=None,
+):
     """Read the exact calendar inputs in the saved Trade Log projection."""
     ws = wb[TRADE_LOG_SHEET]
     updates = updates or {}
@@ -16179,7 +16194,7 @@ def _pnl_calendar_trade_log_values(wb, headers, row_numbers, *, updates=None, ca
             if cached_sheet is None:
                 raise ValueError("Calendar inputs require the saved formula cache")
             cached_value = cached_sheet[cell.coordinate].value
-            if cached_value is None:
+            if cached_value is None and name != "Open Time":
                 raise ValueError("Missing saved Calendar input at Trade Log!" + cell.coordinate)
             return cached_value
         return cell.value
@@ -16194,20 +16209,26 @@ def _pnl_calendar_trade_log_values(wb, headers, row_numbers, *, updates=None, ca
             symbol = str(value(number, "Symbol") or "").strip().upper()
             row_type = {"CASHFLOW": "cashflow", "MONTHLY AUD P/L": "monthly_aud_reval"}.get(symbol, "trade")
         rows[identity] = {
-            "row_type": row_type, "is_test_trade": _saved_test_flag(value(number, "Test")) is True,
-            "close_time": _excel_datetime_to_iso(value(number, "Close Time")),
+            "id": identity, "row_type": row_type,
+            "is_test_trade": _saved_test_flag(value(number, "Test")) is True,
             "open_time": _excel_datetime_to_iso(value(number, "Open Time")),
             "result_pct": _excel_fraction_to_pct_points(value(number, "Profit %")),
             "r_multiple": _as_float(value(number, "R-Multiple")),
         }
-    return _pnl_calendar_monthly_values([rows[identity] for identity in sorted(rows)])
+    return _pnl_calendar_monthly_values(
+        [rows[identity] for identity in sorted(rows)], missing_open_time_ids=missing_open_time_ids,
+    )
 
 
-def _pnl_calendar_projection(wb, headers, rows, path, updates=None, *, cached_payload=None):
+def _pnl_calendar_projection(
+    wb, headers, rows, path, updates=None, *, cached_payload=None, missing_open_time_ids=None,
+):
     # Avoid loading a second workbook for ordinary saved values. Formula-backed
     # inputs use the existing saved values and the candidate is checked again.
     try:
-        return _pnl_calendar_trade_log_values(wb, headers, rows, updates=updates)
+        return _pnl_calendar_trade_log_values(
+            wb, headers, rows, updates=updates, missing_open_time_ids=missing_open_time_ids,
+        )
     except ValueError as exc:
         if str(exc) != "Calendar inputs require the saved formula cache":
             raise
@@ -16215,7 +16236,9 @@ def _pnl_calendar_projection(wb, headers, rows, path, updates=None, *, cached_pa
     with source:
         cached = load_workbook(source, data_only=True, keep_links=True)
         try:
-            return _pnl_calendar_trade_log_values(wb, headers, rows, updates=updates, cached_book=cached)
+            return _pnl_calendar_trade_log_values(
+                wb, headers, rows, updates=updates, cached_book=cached, missing_open_time_ids=missing_open_time_ids,
+            )
         finally:
             cached.close()
 
@@ -16293,7 +16316,12 @@ def _copy_calendar_cell_style(src, dst) -> None:
 
 def _write_pnl_calendar_one_line_layout(ws, snapshot: Dict[str, Any], diagnostics: Dict[str, Any] | None = None) -> None:
     diagnostics = diagnostics if isinstance(diagnostics, dict) else {}
-    monthly = _pnl_calendar_monthly_values(snapshot)
+    missing_open_time_ids: Set[str] = set()
+    monthly = _pnl_calendar_monthly_values(snapshot, missing_open_time_ids=missing_open_time_ids)
+    diagnostics["calendar_missing_open_time_row_ids"] = sorted(missing_open_time_ids)
+    if missing_open_time_ids:
+        logging.getLogger(__name__).warning("P&L Calendar excluded rows with missing or invalid Open Time: %s",
+                                            ", ".join(sorted(missing_open_time_ids)))
     years = sorted(_existing_pnl_calendar_years(ws) | {year for year, _month in monthly.keys()})
     target_rows = 13
     target_cols = max(1, len(years) + 1)
@@ -23418,11 +23446,13 @@ def verify_saved_journal_workbook(path, *, expected_snapshot=None):
         cells, rows, headers, issues = _saved_journal_map(wb)
         if TRADE_LOG_SHEET not in rows:
             return dict(ok=False, error='saved_journal_identity_mapping', diagnostics={'issues': issues})
+        calendar_missing_open_time_ids: Set[str] = set()
         if "P&L Calendar" in wb:
             months = _pnl_calendar_month_cells(wb["P&L Calendar"])
             if months:
                 actual_monthly = _pnl_calendar_projection(
                     wb, headers[TRADE_LOG_SHEET], rows[TRADE_LOG_SHEET].values(), path,
+                    missing_open_time_ids=calendar_missing_open_time_ids,
                 )
                 for month, cell in months.items():
                     if not _pnl_calendar_is_summary(cell):
@@ -23462,6 +23492,7 @@ def verify_saved_journal_workbook(path, *, expected_snapshot=None):
                                 diagnostics={'id': identity, 'field': header})
         return dict(ok=True, diagnostics={'saved_package_projection_verified': True,
                     'protected_cell_count': len(record.get('protected', {})), 'mapping_issues': issues,
+                    'calendar_missing_open_time_row_ids': sorted(calendar_missing_open_time_ids),
                     'sheet_order': wb.sheetnames})
     finally:
         wb.close()
@@ -23896,6 +23927,7 @@ def _saved_journal_update(path, snapshot, *, incremental, account_balance=None,
                         owned[json.dumps([sheet, identity, label])] = _saved_journal_value(wanted)
                     if sheet == TRADE_LOG_SHEET:
                         inserted.append(identity)
+            calendar_missing_open_time_ids: Set[str] = set()
             if "P&L Calendar" in source:
                 calendar_ws = source["P&L Calendar"]
                 month_cells = _pnl_calendar_month_cells(calendar_ws)
@@ -23905,7 +23937,7 @@ def _saved_journal_update(path, snapshot, *, incremental, account_balance=None,
                     trade_rows.update(target.row for _, target in trade_updates.values())
                     monthly = _pnl_calendar_projection(
                         source, headers[TRADE_LOG_SHEET], sorted(trade_rows), path, trade_updates,
-                        cached_payload=original,
+                        cached_payload=original, missing_open_time_ids=calendar_missing_open_time_ids,
                     )
                     for (year, month), cell in month_cells.items():
                         key = json.dumps([calendar_ws.title, str(calendar_ws.cell(cell.row, 1).value).strip(), str(year)])
@@ -23953,6 +23985,7 @@ def _saved_journal_update(path, snapshot, *, incremental, account_balance=None,
                             changed_cells=audit, source_sha256=source_hash,
                             candidate_sha256=hashlib.sha256(candidate.read_bytes()).hexdigest()),
                            trade_numbering=numbering,
+                           calendar_missing_open_time_row_ids=sorted(calendar_missing_open_time_ids),
                            counter_trend='projection completed before final package audit',
                            preservation_contract_verified=True)
         result = dict(ok=True, path=str(path), candidate_path=str(candidate), diagnostics=diagnostics,

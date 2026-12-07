@@ -299,7 +299,12 @@
       if (!res.ok || payload.ok !== true) throw new Error(payload.message || payload.error || payload.detail || 'Trading Journal resync failed.');
       const diagnostics = payload.master_journal_diagnostics || payload.diagnostics || {};
       const stageTimings = diagnostics.workbook_sync_substage_timings || payload.resync_timings || {};
-      setStatus(`Resync complete.\nWorkbook: ${payload.master_journal_path || ''}${formatTimings(stageTimings)}`);
+      const missingOpenTimes = payload.calendar_missing_open_time_row_ids
+        || payload.fast_verification?.diagnostics?.calendar_missing_open_time_row_ids || [];
+      const calendarWarning = missingOpenTimes.length
+        ? `\nP&L Calendar skipped these Row IDs because Open Time is missing or invalid: ${missingOpenTimes.join(', ')}`
+        : '';
+      setStatus(`Resync complete.\nWorkbook: ${payload.master_journal_path || ''}${formatTimings(stageTimings)}${calendarWarning}`);
       notifyEquityDataChanged('resync');
       clearPendingRetry();
     } catch (err) {
