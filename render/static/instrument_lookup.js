@@ -398,20 +398,15 @@
     });
   }
 
-  async function downloadSpecsPng() {
-    if (!exportSnapshot || exportJob) return;
-    const snapshot = exportSnapshot;
-    const job = { canvas: document.createElement('canvas') };
-    exportJob = job;
-    updatePngControl('Creating PNG...');
+  async function saveSpecsPng(snapshot, isCurrent, canvas = document.createElement('canvas')) {
     let url = null;
     let anchor = null;
     try {
-      drawSpecsTable(job.canvas, snapshot);
+      drawSpecsTable(canvas, snapshot);
       const blob = await new Promise((resolve, reject) => {
-        job.canvas.toBlob((value) => value ? resolve(value) : reject(new Error('PNG encoding failed')), 'image/png');
+        canvas.toBlob((value) => value ? resolve(value) : reject(new Error('PNG encoding failed')), 'image/png');
       });
-      if (exportSnapshot !== snapshot || exportJob !== job) return;
+      if (!isCurrent()) return false;
       url = URL.createObjectURL(blob);
       anchor = document.createElement('a');
       anchor.href = url;
@@ -423,14 +418,27 @@
       const dispatchedUrl = url;
       setTimeout(() => URL.revokeObjectURL(dispatchedUrl), 1000);
       url = null;
-      updatePngControl('PNG downloaded.');
-    } catch (_error) {
-      if (exportSnapshot === snapshot && exportJob === job) updatePngControl('PNG download failed. Please try again.');
+      return true;
     } finally {
       if (url) URL.revokeObjectURL(url);
       anchor?.remove();
-      job.canvas.width = job.canvas.height = 0;
-      job.canvas.remove();
+      canvas.width = canvas.height = 0;
+      canvas.remove();
+    }
+  }
+
+  async function downloadSpecsPng() {
+    if (!exportSnapshot || exportJob) return;
+    const snapshot = exportSnapshot;
+    const job = { canvas: document.createElement('canvas') };
+    const isCurrent = () => exportSnapshot === snapshot && exportJob === job;
+    exportJob = job;
+    updatePngControl('Creating PNG...');
+    try {
+      if (await saveSpecsPng(snapshot, isCurrent, job.canvas) && isCurrent()) updatePngControl('PNG downloaded.');
+    } catch (_error) {
+      if (isCurrent()) updatePngControl('PNG download failed. Please try again.');
+    } finally {
       if (exportJob === job) {
         exportJob = null;
         if (pngButton) pngButton.disabled = !exportSnapshot;
@@ -659,17 +667,7 @@
     return state.asset === 'fx' ? 'AUD' : 'USDT';
   }
 
-  function renderMarketDataSource(specs) {
-    if (!rows?.parentNode) return '';
-    let indicator = document.getElementById('instrument-data-source');
-    if (!indicator) {
-      indicator = document.createElement('div');
-      indicator.id = 'instrument-data-source';
-      indicator.className = 'panel-note';
-      indicator.setAttribute('role', 'status');
-      indicator.style.marginBottom = '0.65rem';
-      rows.parentNode.insertBefore(indicator, rows);
-    }
+  function marketDataSourceLabel(specs) {
     let label = '';
     if (specs?.source === 'bybit') {
       label = 'Data source: Bybit';
@@ -680,15 +678,26 @@
     } else if (specs?.source === 'oanda') {
       label = 'Data source: OANDA';
     }
-    indicator.textContent = label;
-    indicator.hidden = !label;
     return label;
   }
 
-  function renderSpecs(specs) {
-    if (!rows) return;
+  function renderMarketDataSource(label) {
+    if (!rows?.parentNode) return;
+    let indicator = document.getElementById('instrument-data-source');
+    if (!indicator) {
+      indicator = document.createElement('div');
+      indicator.id = 'instrument-data-source';
+      indicator.className = 'panel-note';
+      indicator.setAttribute('role', 'status');
+      indicator.style.marginBottom = '0.65rem';
+      rows.parentNode.insertBefore(indicator, rows);
+    }
+    indicator.textContent = label;
+    indicator.hidden = !label;
+  }
+
+  function buildSpecModel(specs) {
     const source = specs && typeof specs === 'object' ? specs : {};
-    const sourceLabel = renderMarketDataSource(source);
     const sections = [];
     const btcRef = source._btc_reference && typeof source._btc_reference === 'object' ? source._btc_reference : null;
     const usableKeys = Object.keys(source).filter((key) => {
@@ -698,48 +707,49 @@
     });
     const used = new Set();
 
-    const sectionHtml = SPEC_SECTIONS.map((section) => {
-      const exportRows = [];
-      const body = section.keys
-        .filter((key) => usableKeys.includes(key))
-        .map((key) => {
-          used.add(key);
-          return renderSpecRow(key, source[key], btcRef, exportRows);
-        })
-        .join('');
-      if (!body) return '';
-      sections.push({ title: section.title, note: section.note, rows: exportRows });
-      return `<div class="spec-section"><div class="section-title">${escapeHtml(section.title)}<span class="section-subtitle">${escapeHtml(section.note)}</span></div>${body}</div>`;
-    }).join('');
+    function specRow(key) {
+      const hasReference = btcRef && hasValue(btcRef[key]);
+      return {
+        label: SPEC_LABELS[key] || key,
+        value: formatSpecValue(key, source[key]),
+        reference: hasReference ? formatSpecValue(key, btcRef[key]) : '',
+      };
+    }
 
-    const extraRows = [];
-    const extras = usableKeys
-      .filter((key) => !used.has(key))
-      .sort()
-      .map((key) => renderSpecRow(key, source[key], btcRef, extraRows))
-      .join('');
-    const extraHtml = extras
-      ? `<div class="spec-section"><div class="section-title">Other Specs<span class="section-subtitle">Additional broker fields</span></div>${extras}</div>`
-      : '';
-
-    if (extraRows.length) sections.push({ title: 'Other Specs', note: 'Additional broker fields', rows: extraRows });
-    rows.innerHTML = sectionHtml || extraHtml
-      ? sectionHtml + extraHtml
-      : '<div class="empty-state">No instrument specs loaded yet.</div>';
-    return { sections, source: sourceLabel, warning: specWarnings(source) };
+    for (const { title, note, keys } of SPEC_SECTIONS) {
+      const fields = keys.filter((key) => usableKeys.includes(key));
+      fields.forEach((key) => used.add(key));
+      if (fields.length) sections.push({ title, note, rows: fields.map(specRow) });
+    }
+    const extras = usableKeys.filter((key) => !used.has(key)).sort().map(specRow);
+    if (extras.length) sections.push({ title: 'Other Specs', note: 'Additional broker fields', rows: extras });
+    return { sections, source: marketDataSourceLabel(source), warning: specWarnings(source) };
   }
 
-  function renderSpecRow(key, value, btcRef, exportRows) {
-    const formatted = formatSpecValue(key, value);
-    const reference = btcRef && hasValue(btcRef[key]) ? formatSpecValue(key, btcRef[key]) : '';
-    exportRows.push({ label: SPEC_LABELS[key] || key, value: formatted, reference });
-    const btcLine = btcRef && hasValue(btcRef[key])
+  function createSpecsSnapshot(specs, model = buildSpecModel(specs)) {
+    const symbol = String(specs?.resolved_symbol || '').trim();
+    if (!symbol || !model.sections.length) return null;
+    return { ...model, symbol, stamp: snapshotStamp(new Date()) };
+  }
+
+  function renderSpecs(specs) {
+    if (!rows) return;
+    const model = buildSpecModel(specs);
+    renderMarketDataSource(model.source);
+    rows.innerHTML = model.sections.map(({ title, note, rows }) =>
+      `<div class="spec-section"><div class="section-title">${escapeHtml(title)}<span class="section-subtitle">${escapeHtml(note)}</span></div>${rows.map(renderSpecRow).join('')}</div>`
+    ).join('') || '<div class="empty-state">No instrument specs loaded yet.</div>';
+    return model;
+  }
+
+  function renderSpecRow({ label, value, reference }) {
+    const btcLine = reference
       ? `<span class="btc-reference-row">BTC reference: ${escapeHtml(reference)}</span>`
       : '';
     return [
       '<div class="spec-row">',
-      `<div class="spec-label">${escapeHtml(SPEC_LABELS[key] || key)}</div>`,
-      `<div class="spec-value">${escapeHtml(formatted)}${btcLine}</div>`,
+      `<div class="spec-label">${escapeHtml(label)}</div>`,
+      `<div class="spec-value">${escapeHtml(value)}${btcLine}</div>`,
       '</div>',
     ].join('');
   }
@@ -966,11 +976,8 @@
       specs = specsResult.value || {};
       resolved = String(specs.resolved_symbol || raw).trim() || raw;
       if (qInput && resolved !== raw) qInput.value = resolved;
-      const model = renderSpecs(specs);
-      if (model?.sections.length && specs.resolved_symbol) {
-        exportSnapshot = { ...model, symbol: resolved, stamp: snapshotStamp(new Date()) };
-        updatePngControl();
-      }
+      exportSnapshot = createSpecsSnapshot(specs, renderSpecs(specs));
+      updatePngControl();
     } else {
       renderSpecs({});
       errors.push(`Instrument specs failed: ${specsResult.reason?.message || String(specsResult.reason)}`);
@@ -991,6 +998,9 @@
     const warningText = specWarnings(specs);
     setErr([...errors, warningText].filter(Boolean).join(' | '));
   }
+
+  window.instrumentSpecsPng = { createSnapshot: createSpecsSnapshot, download: saveSpecsPng };
+  if (!qInput) return;
 
   assetToggle?.addEventListener('click', (event) => {
     const button = event.target.closest('button[data-asset]');

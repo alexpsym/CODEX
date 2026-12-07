@@ -73,6 +73,9 @@
   const webhookCopyBtn = $('calc-webhook-copy');
   const webhookCopyUrlBtn = $('calc-webhook-copy-url');
   const submitBtn = $('calc-submit');
+  const pngBtn = $('calc-download-png');
+  const pngStatus = $('calc-png-status');
+  let pngJob = null;
   const pepperstoneSetBtn = $('calc-pepperstone-set');
   const quoteStatusEl = $('calc-quote-status');
   const webhookStatusEl = $('calc-webhook-status');
@@ -455,6 +458,52 @@
     }, delay);
   }
 
+  function clearQuotePng() {
+    const previous = pngJob;
+    pngJob = null;
+    previous?.abort();
+    if (pngBtn) {
+      pngBtn.style.display = 'none';
+      pngBtn.disabled = false;
+    }
+    if (pngStatus) pngStatus.textContent = '';
+  }
+
+  async function downloadQuotePng() {
+    const quote = state.quote;
+    const symbol = state.resolvedSymbol;
+    if (pngJob || !quote || !symbol || state.asset !== 'crypto' || state.quoteStatus !== 'ready') return;
+
+    const controller = new AbortController();
+    const isCurrent = () => pngJob === controller && state.quote === quote
+      && state.quoteStatus === 'ready' && state.asset === 'crypto' && state.resolvedSymbol === symbol;
+    pngJob = controller;
+    pngBtn.disabled = true;
+    pngStatus.textContent = 'Creating PNG...';
+    try {
+      const specs = await request(`/api/instrument-specs?query=${encodeURIComponent(symbol)}&prefer=bybit`, {
+        cache: 'no-store',
+        signal: controller.signal,
+      });
+      if (!isCurrent()) return;
+      if (String(specs?.resolved_symbol || '').trim().toUpperCase() !== symbol) {
+        throw new Error('Instrument specs do not match the quote.');
+      }
+      const snapshot = window.instrumentSpecsPng.createSnapshot(specs);
+      if (!snapshot) throw new Error('Instrument specs are unavailable.');
+      if (await window.instrumentSpecsPng.download(snapshot, isCurrent) && isCurrent()) {
+        pngStatus.textContent = 'PNG downloaded.';
+      }
+    } catch (_error) {
+      if (isCurrent()) pngStatus.textContent = 'PNG download failed. Please try again.';
+    } finally {
+      if (pngJob === controller) {
+        pngJob = null;
+        pngBtn.disabled = false;
+      }
+    }
+  }
+
   function invalidateQuote({ clearResults = true, status = 'stale', reason = '' } = {}) {
     syncExpiryControls();
     if (state.quoteStatus === 'calculating' && status !== 'calculating' && status !== 'error') {
@@ -468,6 +517,7 @@
     }
     clearSubmitClicked();
     clearPepperstoneSetDownload();
+    clearQuotePng();
     state.quote = null;
     state.quoteStatus = status;
     if (status === 'calculating' || status === 'error' || !commissionPreviewActive) resetCommissionPreview();
@@ -1988,6 +2038,7 @@
       renderRequestSummary(payload, quote);
       renderQuote(quote);
       state.quoteStatus = 'ready';
+      if (pngBtn && state.asset === 'crypto') pngBtn.style.display = '';
       setQuoteStatus('Quote ready.');
       if (isPepperstoneFx()) {
         const exportStatus = quote.pepperstone_mt5_export_status;
@@ -2099,6 +2150,8 @@
       if (requestedPreset === state.pepperstoneSetPayload) pepperstoneSetBtn.disabled = !requestedPreset;
     }
   });
+
+  pngBtn?.addEventListener('click', downloadQuotePng);
 
   $('calc-submit').addEventListener('click', async () => {
     if (submitInFlight) return;

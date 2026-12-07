@@ -30083,11 +30083,13 @@ CALCULATOR_TEMPLATE = """<!doctype html>
           <div class="action-row">
             <button id="calc-quote" type="button">Calculate</button>
             <button id="calc-submit" type="button" style="display:none">Submit Order</button>
+            <button id="calc-download-png" type="button" style="display:none">Download PNG</button>
             <button id="calc-pepperstone-set" type="button" style="display:none">Download .set</button>
             <div id="calc-quote-status" class="muted"></div>
           </div>
           <div id="calc-pepperstone-risk-preflight" class="muted" style="display:none"></div>
           <div class="status-area">
+            <div id="calc-png-status" class="muted" role="status"></div>
             <div id="calc-error" class="error"></div>
             <div class="grid" id="calc-error-debug"></div>
             <div id="calc-success" class="ok"></div>
@@ -30128,6 +30130,7 @@ CALCULATOR_TEMPLATE = """<!doctype html>
       </div>
     </div>
   </div>
+  <script src="/static/instrument_lookup.js"></script>
   <script src="{{CALCULATOR_JS_URL}}" data-pepperstone-presets="{{PEPPERSTONE_PRESETS_FOLDER}}"></script>
 </body>
 </html>"""

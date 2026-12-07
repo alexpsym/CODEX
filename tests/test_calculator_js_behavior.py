@@ -148,6 +148,9 @@ const el=Object.fromEntries(ids.map(id=>[id,new Element(id)]));
 const groups={'risk-toggle':['fixed_aud','percent'],'asset-toggle':['crypto','fx'],'broker-toggle':['oanda','pepperstone'],'account-toggle':['live','demo'],'side-toggle':['buy','sell'],'order-toggle':['market','limit'],'webhook-toggle':['no','yes'],'test-toggle':['no','yes']};
 for(const [id,values] of Object.entries(groups))el[id].buttons=values.map(v=>new Button(v));
 el['calc-sl-ticks'].value='10';el['calc-rr'].value='2';el['calc-risk'].value='1';
+// This quote-routing fixture does not include the separate Trendline Plans panel.
+delete el['trendline-plans-panel'];
+el['calc-download-png'] = new Element('calc-download-png');
 const calls=[];let quotePayload=null,submitPayload=null,intervalClears=0,invalidQuote=false;const checks={};
 const response=data=>({ok:true,status:200,statusText:'OK',headers:{get:()=> 'application/json'},text:async()=>JSON.stringify(data)});
 const quote={asset:'fx',broker:'oanda',venue:'OANDA',resolved_venue:'OANDA',symbol:'USD_JPY',tick_size:'0.001',entry_price:'150.000',stop_price:'149.990',target_price:'150.020',target_distance:'0.020',quantity:'1000',estimated_fees_or_spread:'1',estimated_total_loss:'10',estimated_reward:'20',calculation_context_id:'ctx-usdjpy',quote_created_at_ms:123,quote_valid_for_submit:true};
@@ -184,6 +187,7 @@ const flush=()=>new Promise(resolve=>setImmediate(resolve));
     checks.submits=calls.filter(c=>c.url==='/api/calculator/submit').length;
   }
   if(mode==='race') { await el['calc-submit'].listeners.click();await flush(); }
+  assert.strictEqual(el['calc-download-png'].style.display, 'none');
   const active=(id,v)=>!!el[id].buttons.find(b=>b.dataset.v===v)?.active;
   console.log(JSON.stringify({checks,calls,quotePayload,submitPayload,canonical:el['calc-canonical-symbol'].textContent,assetFx:active('asset-toggle','fx'),brokerOanda:active('broker-toggle','oanda'),riskVisible:el['risk-toggle-wrap'].style.display!=='none',brokerVisible:el['broker-toggle-wrap'].style.display!=='none',intervalClears,submitEnabled:!el['calc-submit'].disabled}));
 })().catch(e=>{console.error(e);process.exitCode=1;});

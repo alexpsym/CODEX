@@ -200,7 +200,7 @@ def _exercise_pepperstone_calculator_page(tmp_path, pepperstone_weekend_referenc
                     mime='text/html'
                 elif path=='/orders':
                     value=service.OPEN_ORDERS_TEMPLATE.replace('{{OPEN_ORDERS_JS_URL}}','/static/open_orders.js');mime='text/html'
-                elif path in ('/static/calculator.js','/static/open_orders.js'):
+                elif path in ('/static/calculator.js','/static/open_orders.js','/static/instrument_lookup.js'):
                     value=(ROOT/'render'/path.lstrip('/')).read_text(encoding='utf-8');mime='text/javascript'
                 elif path=='/api/calculator/bootstrap':value=dict(app_profile='local',trendline_plans_available=False,webhook=dict(available=False))
                 elif path=='/api/calculator/instrument':
@@ -409,6 +409,270 @@ def _exercise_pepperstone_calculator_page(tmp_path, pepperstone_weekend_referenc
             if process is not None:
                 code=process.wait(timeout=20);print('PRIVATE_EDGE_ACTUAL_EXIT',code);assert code==0
             server.shutdown();server.server_close();worker.join(timeout=10);assert not worker.is_alive()
+
+
+def test_calculator_downloads_the_instrument_lookup_png_in_edge(tmp_path):
+    import http.server
+    import subprocess
+    import threading
+    import urllib.parse
+    import urllib.request
+
+    import websocket
+
+    requests = []
+    service = master_service
+    pages = {
+        "/calculator": service.CALCULATOR_TEMPLATE.replace("{{CALCULATOR_JS_URL}}", "/static/calculator.js")
+        .replace("{{PEPPERSTONE_PRESETS_FOLDER}}", ""),
+        "/instrument-lookup": service.INSTRUMENT_SPECS_TEMPLATE,
+    }
+
+    class FixtureHandler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_GET(self):
+            self.respond()
+
+        def do_POST(self):
+            self.respond(json.loads(self.rfile.read(int(self.headers["Content-Length"]))))
+
+        def respond(self, data=None):
+            url = urllib.parse.urlsplit(self.path)
+            path = url.path
+            requests.append((self.command, path))
+            fields = data if data is not None else dict(urllib.parse.parse_qsl(url.query))
+            symbol = fields.get("symbol") or fields.get("query") or "BTCUSDT"
+            symbol = {"BTC": "BTCUSDT", "ETH": "ETHUSDT"}.get(symbol, symbol)
+            asset = "fx" if symbol == "EUR_USD" else "crypto"
+            status, mime, value = 200, "application/json", {}
+            if path in pages:
+                mime, value = "text/html", pages[path]
+            elif path in ("/static/instrument_lookup.js", "/static/calculator.js"):
+                mime, value = "text/javascript", (ROOT / "render" / path.lstrip("/")).read_text(encoding="utf-8")
+            elif path in ("/api/calculator/instrument", "/api/calculator/quote"):
+                value = dict(symbol=symbol, asset=asset, broker="oanda" if asset == "fx" else "bybit",
+                             entry_price="100", stop_price="99", target_price="102", target_distance="2",
+                             quantity="1", estimated_fees_or_spread="0.1", estimated_total_loss="10",
+                             estimated_reward="20", tick_size="0.1")
+            elif path == "/api/instrument-specs":
+                value = {
+                    "resolved_symbol": symbol, "source": "binance_usdm", "lastPrice": "100",
+                    "_source_notice": "Fixture fallback", "range.5m": "0.005",
+                    "_btc_reference": {"range.5m": "0.004"},
+                    "_spec_warnings": [{"field": "range.1m", "symbol": symbol}],
+                }
+            elif path in ("/api/calculator/prewarm", "/api/calculator/prewarm-account"):
+                value = dict(asset=asset, account=fields.get("account"), symbol=symbol, ready_for_quote=True)
+            elif self.command == "POST":
+                status = 405
+            raw = (value if isinstance(value, str) else json.dumps(value)).encode("utf-8")
+            self.send_response(status)
+            self.send_header("Content-Type", mime + "; charset=utf-8")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            try:
+                self.wfile.write(raw)
+            except ConnectionError:
+                if self.command != "GET":
+                    raise
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), FixtureHandler)
+    worker = threading.Thread(target=server.serve_forever, daemon=True)
+    worker.start()
+    origin = f"http://127.0.0.1:{server.server_port}"
+    profile = tmp_path / "edge-profile"
+    lookup_dir, calculator_dir, stale_dir = (tmp_path / name for name in ("lookup", "calculator", "stale"))
+    for folder in (profile, lookup_dir, calculator_dir, stale_dir):
+        folder.mkdir()
+    process = ws = None
+    try:
+        with (tmp_path / "edge.log").open("wb") as log:
+            process = subprocess.Popen([
+                r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
+                "--headless=new", "--disable-gpu", "--no-first-run", "--no-default-browser-check",
+                "--disable-background-networking", "--disable-component-update", "--disable-sync",
+                "--remote-debugging-port=0", "--user-data-dir=" + str(profile), "about:blank",
+            ], stdout=log, stderr=subprocess.STDOUT, creationflags=subprocess.CREATE_NO_WINDOW)
+        deadline = time.monotonic() + 30
+        while True:
+            try:
+                port = int((profile / "DevToolsActivePort").read_text().splitlines()[0])
+                break
+            except (FileNotFoundError, PermissionError, ValueError, IndexError):
+                assert process.poll() is None and time.monotonic() < deadline, "Private Edge did not start"
+                time.sleep(.05)
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/json/list", timeout=5) as response:
+            target = next(item for item in json.load(response) if item["type"] == "page")
+        ws = websocket.create_connection(target["webSocketDebuggerUrl"], timeout=15, suppress_origin=True)
+        sequence = 0
+        downloads = []
+
+        def call(method, **params):
+            nonlocal sequence
+            sequence += 1
+            ws.send(json.dumps(dict(id=sequence, method=method, params=params)))
+            while True:
+                value = json.loads(ws.recv())
+                if value.get("method") == "Page.downloadWillBegin":
+                    downloads.append(value["params"]["suggestedFilename"])
+                if value.get("id") == sequence:
+                    assert "error" not in value, value
+                    return value.get("result", {})
+
+        def evaluate(script):
+            value = call("Runtime.evaluate", expression=script, awaitPromise=True, returnByValue=True)
+            assert "exceptionDetails" not in value, value.get("exceptionDetails")
+            return value["result"].get("value")
+
+        def wait_for(predicate, description):
+            deadline = time.monotonic() + 15
+            while not predicate():
+                if time.monotonic() >= deadline:
+                    page_status = evaluate("""({
+                        quote: document.querySelector('#calc-quote-status')?.textContent,
+                        error: document.querySelector('#calc-error')?.textContent,
+                        png: document.querySelector('#calc-png-status')?.textContent,
+                        symbol: document.querySelector('#calc-canonical-symbol')?.textContent
+                    })""")
+                    pytest.fail(f"{description}: {page_status!r}; requests={requests!r}")
+                time.sleep(.05)
+
+        def wait_js(expression):
+            wait_for(lambda: evaluate(expression), expression)
+
+        def click(selector):
+            rect = evaluate("""(selector => {
+                const e = document.querySelector(selector);
+                e.scrollIntoView({block: 'center'});
+                const r = e.getBoundingClientRect();
+                return {x: r.x + r.width/2, y: r.y + r.height/2};
+            })(""" + json.dumps(selector) + ")")
+            for event in ("mousePressed", "mouseReleased"):
+                call("Input.dispatchMouseEvent", type=event, button="left", clickCount=1, **rect)
+
+        def edit(symbol):
+            evaluate("""(symbol => {
+                document.querySelector('#calc-symbol').value = symbol;
+                document.querySelector('#calc-symbol').dispatchEvent(new Event('input', {bubbles: true}));
+                for (const [id, value] of Object.entries({'calc-sl-ticks':'10', 'calc-rr':'2', 'calc-risk':'1'})) {
+                    document.getElementById(id).value = value;
+                }
+            })(""" + json.dumps(symbol) + ")")
+
+        def calculate(symbol):
+            edit(symbol)
+            canonical = {"BTC": "BTCUSDT", "ETH": "ETHUSDT"}.get(symbol, symbol)
+            wait_js("document.querySelector('#calc-canonical-symbol').textContent === "
+                    + json.dumps(f"Canonical symbol: {canonical}"))
+            click("#calc-quote")
+            wait_js("document.querySelector('#calc-submit').dataset.state === 'ready'")
+
+        call("Page.enable")
+        call("Page.addScriptToEvaluateOnNewDocument", source="""
+            const RealDate = Date;
+            window.Date = class extends RealDate {
+                constructor(...args) { super(...(args.length ? args : ['2026-12-07T03:04:05Z'])); }
+            };
+        """)
+        filename = "instrument_specs_BTCUSDT_2026-12-07_130405.png"
+        sys.audit("ltt.browser_output", str(lookup_dir / filename))
+        sys.audit("ltt.browser_output", str(calculator_dir / filename))
+        call("Page.setDownloadBehavior", behavior="allow", downloadPath=str(lookup_dir))
+        call("Page.navigate", url=origin + "/instrument-lookup?q=BTCUSDT")
+        wait_js("!!document.querySelector('#download-spec-png:enabled')")
+        click("#download-spec-png")
+        wait_for(lambda: (lookup_dir / filename).is_file(), "Lookup download")
+
+        call("Page.setDownloadBehavior", behavior="allow", downloadPath=str(calculator_dir))
+        call("Page.navigate", url=origin + "/calculator")
+        wait_js("!!document.querySelector('#setup-toggle button')")
+        hidden = "document.querySelector('#calc-download-png').offsetWidth === 0"
+        assert evaluate(hidden)
+        calculate("BTC")
+        assert evaluate("document.querySelector('#calc-submit').nextElementSibling.id === 'calc-download-png'")
+        assert not list(calculator_dir.iterdir()) and downloads == [filename]
+        click("#calc-download-png")
+        wait_for(lambda: (calculator_dir / filename).is_file(), "Calculator download")
+        evaluate("0")  # Read download events queued while waiting for the filesystem.
+        lookup_bytes = (lookup_dir / filename).read_bytes()
+        assert lookup_bytes.startswith(b"\x89PNG\r\n\x1a\n")
+        assert (calculator_dir / filename).read_bytes() == lookup_bytes
+        assert downloads == [filename, filename]
+
+        call("Page.setDownloadBehavior", behavior="allow", downloadPath=str(stale_dir))
+        evaluate("""
+            window.realFetch = window.fetch;
+            window.fetch = (url, options) => {
+                if (!String(url).startsWith('/api/instrument-specs')) return realFetch(url, options);
+                window.fetch = realFetch;
+                // Deliver the completed response after switching quotes, even if cancellation arrives.
+                return realFetch(url).then(response => new Promise(resolve => {
+                    window.releaseSpecs = () => resolve(response);
+                }));
+            };
+        """)
+        click("#calc-download-png")
+        wait_js("typeof releaseSpecs === 'function'")
+        calculate("ETH")
+        evaluate("releaseSpecs()")
+        # Also supersede after a real canvas encoding has completed.
+        evaluate("""
+            const realToBlob = HTMLCanvasElement.prototype.toBlob;
+            HTMLCanvasElement.prototype.toBlob = function(callback, type) {
+                HTMLCanvasElement.prototype.toBlob = realToBlob;
+                realToBlob.call(this, blob => { window.releaseEncoding = () => callback(blob); }, type);
+            };
+        """)
+        click("#calc-download-png")
+        wait_js("typeof releaseEncoding === 'function'")
+        click('#asset-toggle [data-v="fx"]')
+        calculate("EUR_USD")
+        evaluate("releaseEncoding()")
+        assert evaluate(hidden)
+        assert not list(stale_dir.iterdir()) and downloads == [filename, filename]
+
+        calculate("ETH")
+        evaluate("""
+            window.fetch = (url, options) => {
+                if (!String(url).startsWith('/api/instrument-specs')) return realFetch(url, options);
+                window.fetch = realFetch;
+                return Promise.resolve(new Response('Fixture outage', {status: 503}));
+            };
+        """)
+        click("#calc-download-png")
+        wait_js("document.querySelector('#calc-png-status').textContent.includes('failed')")
+        assert evaluate("document.querySelector('#calc-submit:enabled') !== null")
+        assert evaluate("document.querySelector('#calc-download-png:enabled') !== null")
+        assert not list(stale_dir.iterdir())
+        eth_filename = filename.replace("BTCUSDT", "ETHUSDT")
+        sys.audit("ltt.browser_output", str(stale_dir / eth_filename))
+        click("#calc-download-png")
+        wait_for(lambda: (stale_dir / eth_filename).is_file(), "Successful ETH retry")
+        evaluate("0")
+        assert sorted(p.name for p in stale_dir.iterdir()) == [eth_filename]
+        assert downloads == [filename, filename, eth_filename]
+        assert {path for method, path in requests if method == "POST"} <= {
+            "/api/calculator/quote", "/api/calculator/prewarm", "/api/calculator/prewarm-account",
+        }
+        print("PNG parity:", filename, len(lookup_bytes), __import__("hashlib").sha256(lookup_bytes).hexdigest())
+    finally:
+        try:
+            if ws is not None:
+                try:
+                    ws.send(json.dumps(dict(id=999999, method="Browser.close")))
+                finally:
+                    ws.close()
+            if process is not None:
+                code = process.wait(timeout=20)
+                print("PRIVATE_EDGE_ACTUAL_EXIT", code)
+                assert code == 0
+        finally:
+            server.shutdown()
+            server.server_close()
+            worker.join(timeout=10)
+            assert not worker.is_alive()
 
 
 def _exercise_limit_fill_editor(call, evaluate, wait_for, origin, service, identity,
