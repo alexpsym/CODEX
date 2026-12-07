@@ -16125,6 +16125,101 @@ def _format_pnl_calendar_month_cell(
     return f"{percentage}, {r_text}, {int(count)} {label}"
 
 
+def _pnl_calendar_month_cells(ws):
+    """Locate the generated one-line layout by its saved labels."""
+    if str(ws.cell(1, 1).value or "").strip().casefold() != "month":
+        return {}
+    years, months = {}, {}
+    limits = range(1, 13)
+    by_name = {calendar.month_name[m].casefold(): m for m in limits}
+    for col in range(2, ws.max_column + 1):
+        value = str(ws.cell(1, col).value or "").strip()
+        if re.fullmatch(r"[12]\d{3}", value):
+            years.setdefault(int(value), []).append(col)
+    for row in range(2, ws.max_row + 1):
+        month = by_name.get(str(ws.cell(row, 1).value or "").strip().casefold())
+        if month:
+            months.setdefault(month, []).append(row)
+    return {(year, month): ws.cell(rows[0], cols[0])
+            for year, cols in years.items() if len(cols) == 1
+            for month, rows in months.items() if len(rows) == 1}
+
+
+def _pnl_calendar_expected_text(values):
+    if values is None:
+        return None
+    return _format_pnl_calendar_month_cell(values["pct"], values["count"], values["net_r"], values["r_count"])
+
+
+def _pnl_calendar_is_summary(cell):
+    if isinstance(cell, MergedCell) or cell.data_type == "f":
+        return False
+    value = cell.value
+    if value in (None, "") or isinstance(value, (int, float)):
+        return True
+    return bool(re.fullmatch(
+        r"[+-]?\d+(?:\.\d+)?%,\s+(?:(?:R N/A|[+-]?\d+(?:\.\d+)?R"
+        r"(?: \(partial \d+/\d+\))?),\s+)?\d+\s+trades?",
+        str(value).strip(), re.IGNORECASE))
+
+
+def _pnl_calendar_trade_log_values(wb, headers, row_numbers, *, updates=None, cached_book=None):
+    """Read the exact calendar inputs in the saved Trade Log projection."""
+    ws = wb[TRADE_LOG_SHEET]
+    updates = updates or {}
+    cached_sheet = cached_book[TRADE_LOG_SHEET] if cached_book is not None else None
+    def value(row, name):
+        col = headers.get(name)
+        if col is None:
+            return None
+        cell = ws.cell(row, col)
+        if cell.coordinate in updates:
+            return updates[cell.coordinate][0].value
+        if cell.data_type == "f":
+            if cached_sheet is None:
+                raise ValueError("Calendar inputs require the saved formula cache")
+            cached_value = cached_sheet[cell.coordinate].value
+            if cached_value is None:
+                raise ValueError("Missing saved Calendar input at Trade Log!" + cell.coordinate)
+            return cached_value
+        return cell.value
+
+    rows = {}
+    for number in row_numbers:
+        identity = str(value(number, "Row ID") or "").strip()
+        if not identity:
+            continue
+        row_type = str(value(number, "Row Type") or "").strip().lower()
+        if not row_type:
+            symbol = str(value(number, "Symbol") or "").strip().upper()
+            row_type = {"CASHFLOW": "cashflow", "MONTHLY AUD P/L": "monthly_aud_reval"}.get(symbol, "trade")
+        rows[identity] = {
+            "row_type": row_type, "is_test_trade": _saved_test_flag(value(number, "Test")) is True,
+            "close_time": _excel_datetime_to_iso(value(number, "Close Time")),
+            "open_time": _excel_datetime_to_iso(value(number, "Open Time")),
+            "result_pct": _excel_fraction_to_pct_points(value(number, "Profit %")),
+            "r_multiple": _as_float(value(number, "R-Multiple")),
+        }
+    return _pnl_calendar_monthly_values([rows[identity] for identity in sorted(rows)])
+
+
+def _pnl_calendar_projection(wb, headers, rows, path, updates=None, *, cached_payload=None):
+    # Avoid loading a second workbook for ordinary saved values. Formula-backed
+    # inputs use the existing saved values and the candidate is checked again.
+    try:
+        return _pnl_calendar_trade_log_values(wb, headers, rows, updates=updates)
+    except ValueError as exc:
+        if str(exc) != "Calendar inputs require the saved formula cache":
+            raise
+    source = BytesIO(cached_payload) if cached_payload is not None else Path(path).open("rb")
+    with source:
+        cached = load_workbook(source, data_only=True, keep_links=True)
+        try:
+            return _pnl_calendar_trade_log_values(wb, headers, rows, updates=updates, cached_book=cached)
+        finally:
+            cached.close()
+
+
 def _pnl_calendar_rendered_text_width(text: Any, font: Font) -> float:
     """Estimate Excel width from complete text and the cell's font settings.
 
@@ -23320,9 +23415,23 @@ def verify_saved_journal_workbook(path, *, expected_snapshot=None):
         record = _saved_journal_ownership(wb)
         if not record.get('preserved'):
             return None
-        cells, rows, _, issues = _saved_journal_map(wb)
+        cells, rows, headers, issues = _saved_journal_map(wb)
         if TRADE_LOG_SHEET not in rows:
             return dict(ok=False, error='saved_journal_identity_mapping', diagnostics={'issues': issues})
+        if "P&L Calendar" in wb:
+            months = _pnl_calendar_month_cells(wb["P&L Calendar"])
+            if months:
+                actual_monthly = _pnl_calendar_projection(
+                    wb, headers[TRADE_LOG_SHEET], rows[TRADE_LOG_SHEET].values(), path,
+                )
+                for month, cell in months.items():
+                    if not _pnl_calendar_is_summary(cell):
+                        continue
+                    expected = _pnl_calendar_expected_text(actual_monthly.get(month))
+                    if (cell.value or None) != expected:
+                        return dict(ok=False, error='stale_pnl_calendar_month',
+                                    diagnostics={'cell': cell.coordinate, 'month': month,
+                                                 'actual': cell.value, 'expected': expected})
         for key, cell in cells.items():
             expected = record.get('protected', {}).get(key, record['cells'].get(key))
             if expected is not None and _saved_journal_value(cell) != expected:
@@ -23716,9 +23825,14 @@ def _saved_journal_update(path, snapshot, *, incremental, account_balance=None,
             append_donor_rows = {}
             owned = dict(record['cells'])
             protected_values = {}
+            generated_month_coordinates = {
+                cell.coordinate for cell in _pnl_calendar_month_cells(source["P&L Calendar"]).values()
+            } if "P&L Calendar" in source else set()
             for key, cell in old.items():
                 wanted = desired.get(key)
                 if wanted is None or cell.data_type == 'f':
+                    continue
+                if cell.parent.title == "P&L Calendar" and cell.coordinate in generated_month_coordinates:
                     continue
                 value, next_value = _saved_journal_value(cell), _saved_journal_value(wanted)
                 if key in preprotected:
@@ -23782,6 +23896,34 @@ def _saved_journal_update(path, snapshot, *, incremental, account_balance=None,
                         owned[json.dumps([sheet, identity, label])] = _saved_journal_value(wanted)
                     if sheet == TRADE_LOG_SHEET:
                         inserted.append(identity)
+            if "P&L Calendar" in source:
+                calendar_ws = source["P&L Calendar"]
+                month_cells = _pnl_calendar_month_cells(calendar_ws)
+                if month_cells:
+                    trade_updates = operations.get(TRADE_LOG_SHEET, {})
+                    trade_rows = set(row_index[TRADE_LOG_SHEET].values())
+                    trade_rows.update(target.row for _, target in trade_updates.values())
+                    monthly = _pnl_calendar_projection(
+                        source, headers[TRADE_LOG_SHEET], sorted(trade_rows), path, trade_updates,
+                        cached_payload=original,
+                    )
+                    for (year, month), cell in month_cells.items():
+                        key = json.dumps([calendar_ws.title, str(calendar_ws.cell(cell.row, 1).value).strip(), str(year)])
+                        if not _pnl_calendar_is_summary(cell):
+                            if key in old:
+                                protected_values[key] = _saved_journal_value(cell)
+                            continue
+                        value = _pnl_calendar_expected_text(monthly.get((year, month)))
+                        # This is generated output from the final Trade Log cells.
+                        # Legacy ownership or an old protected total cannot freeze it.
+                        protected_values.pop(key, None)
+                        if (cell.value or None) != value:
+                            wanted = copy(cell)
+                            wanted.value = value
+                            operations.setdefault(calendar_ws.title, {})[cell.coordinate] = (wanted, cell)
+                        else:
+                            wanted = cell
+                        owned[key] = _saved_journal_value(wanted)
             seen = set(record['seen_ids']) | set(row_index[TRADE_LOG_SHEET]) | set(inserted)
             next_record = dict(schema=1, cells=owned, seen_ids=sorted(seen), protected=protected_values,
                                preserved=True, balance_metadata=balance_metadata,

@@ -13021,6 +13021,58 @@ def test_pnl_calendar_net_r_column_widths_fit_complete_text():
     wb.close()
 
 
+def test_saved_calendar_reconciles_owned_summary_after_trade_append(tmp_path, monkeypatch):
+    monkeypatch.setattr(mjw, "REPORT_START_YEAR", 2026)
+    monkeypatch.setattr(mjw, "REPORT_MIN_END_YEAR", 2026)
+    path = tmp_path / "Calendar.xlsx"
+    snapshot = sample_snapshot()
+    snapshot["items"] = [dict(snapshot["items"][0], id="may-existing",
+                              close_time="2026-05-01T12:00:00", result_pct=-1.0, r_multiple=-1.0)]
+    mjw._counter_build(snapshot, path, publish_recommendation_assets=False)
+    mjw._saved_journal_seed(path)
+    wb = load_workbook(path)
+    cell = _calendar_month_cell(wb["P&L Calendar"], 2026, "May")
+    cell.value = "-0.83%, -0.99R, 1 trade"
+    original_style = tuple(cell._style)
+    cal = wb["P&L Calendar"]
+    _calendar_month_cell(cal, 2026, "June").value = "Authored reminder"
+    _calendar_month_cell(cal, 2026, "July").value = '="Authored calculation"'
+    wb.save(path)
+    wb.close()
+    existing = snapshot["items"][0]
+    incoming = [
+        dict(existing, id="may-win", close_time="2026-05-02T12:00:00", result_pct=2.0, r_multiple=3.0),
+        dict(existing, id="may-test", close_time="2026-05-03T12:00:00", result_pct=9.0,
+             r_multiple=8.0, is_test_trade=True),
+    ]
+    combined = {**snapshot, "items": [existing, *incoming]}
+    for _ in range(2):
+        result = update_master_journal_workbook_data_only(
+            path, combined, preserve_existing_layout=True,
+            publish_recommendation_assets=False, _new_row_ids={row["id"] for row in incoming},
+        )
+        assert result["ok"], result
+        candidate = Path(result["candidate_path"])
+        assert mjw.verify_saved_journal_workbook(candidate)["ok"]
+        candidate.replace(path)
+        wb = load_workbook(path)
+        try:
+            cell = _calendar_month_cell(wb["P&L Calendar"], 2026, "May")
+            assert cell.value == "1.00%, +2.00R, 2 trades"
+            assert tuple(cell._style) == original_style
+            assert _calendar_month_cell(wb["P&L Calendar"], 2026, "June").value == "Authored reminder"
+            assert _calendar_month_cell(wb["P&L Calendar"], 2026, "July").value == '="Authored calculation"'
+        finally:
+            wb.close()
+        rows = mjw.read_master_journal_source(path)["items"]
+        assert sorted(row["id"] for row in rows) == ["may-existing", "may-test", "may-win"]
+    wb = load_workbook(path)
+    _calendar_month_cell(wb["P&L Calendar"], 2026, "May").value = "1.00%, +2.00R, 1 trade"
+    wb.save(path)
+    wb.close()
+    assert mjw.verify_saved_journal_workbook(path)["error"] == "stale_pnl_calendar_month"
+
+
 def test_pnl_calendar_net_r_persists_through_preservation_refresh(tmp_path: Path, monkeypatch):
     monkeypatch.setattr(mjw, "REPORT_START_YEAR", 2026)
     monkeypatch.setattr(mjw, "REPORT_MIN_END_YEAR", 2026)
@@ -13028,7 +13080,8 @@ def test_pnl_calendar_net_r_persists_through_preservation_refresh(tmp_path: Path
     snapshot["items"] = [dict(snapshot["items"][0]), dict(snapshot["items"][1])]
     snapshot["items"][1]["close_time"] = "2026-05-02T02:00:00Z"
     path = tmp_path / "calendar-net-r-preservation.xlsx"
-    build_master_journal_workbook(snapshot, path, publish_recommendation_assets=False)
+    mjw._counter_build(snapshot, path, publish_recommendation_assets=False)
+    mjw._saved_journal_seed(path)
 
     wb = load_workbook(path, data_only=False)
     assert _calendar_month_cell(wb["P&L Calendar"], 2026, "May").value == "1.20%, +0.40R, 2 trades"

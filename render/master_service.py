@@ -13243,7 +13243,22 @@ def _update_state_sync_status(**updates: object) -> Dict[str, object]:
 def _calendar_missing_expected_pl_cells(
     cal_ws,
     expected_year_months: Set[Tuple[int, int]],
+    *,
+    expected_values: Optional[Dict[Tuple[int, int], Dict[str, Any]]] = None,
 ) -> List[Tuple[int, int]]:
+    if expected_values is not None:
+        from tools.master_journal_workbook import (
+            _pnl_calendar_expected_text, _pnl_calendar_is_summary, _pnl_calendar_month_cells,
+        )
+
+        cells = _pnl_calendar_month_cells(cal_ws)
+        if cells:
+            return sorted(
+                month for month in expected_year_months
+                if month not in cells
+                or (_pnl_calendar_is_summary(cells[month])
+                    and cells[month].value != _pnl_calendar_expected_text(expected_values.get(month)))
+            )
     def _has_pl_cell_value(value: object) -> bool:
         if isinstance(value, (int, float)):
             return True
@@ -43982,20 +43997,15 @@ def _sync_master_journal_workbook_unlocked(*, defer_github_sync: bool = False, e
                     non_test_with_results.append(r)
                 _finish_substage("validation_instrument_averages")
                 if non_test_with_results:
-                    expected_year_months: Set[Tuple[int, int]] = set()
-                    for row in non_test_with_results:
-                        ts_value = row.get("close_time") or row.get("open_time")
-                        dt = _journal_as_date(ts_value) if ts_value else None
-                        if dt:
-                            expected_year_months.add((int(dt.year), int(dt.month)))
+                    from tools.master_journal_workbook import _pnl_calendar_monthly_values
+
+                    expected_months = _pnl_calendar_monthly_values(snapshot)
                     missing_calendar_cells = _calendar_missing_expected_pl_cells(
-                        cal,
-                        expected_year_months,
+                        cal, set(expected_months), expected_values=expected_months,
                     )
                     if missing_calendar_cells:
                         raise RuntimeError(
-                            "Trading Journal validation failed: P&L Calendar missing "
-                            "expected dated P/L cells: "
+                            "Trading Journal validation failed: P&L Calendar mismatch in "
                             + ", ".join(
                                 f"{year:04d}-{month:02d}"
                                 for year, month in missing_calendar_cells[:20]
