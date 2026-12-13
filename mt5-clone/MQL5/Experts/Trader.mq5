@@ -1,6 +1,6 @@
 #property strict
 #property description "Trader EA: trendline/standard limits, EMA bounce, and token-gated one-shot standard market execution. SL/TP accept legacy MT5 points or validated portable price distances, with optional AutoTP NetRR."
-#property version   "2.59"
+#property version   "2.60"
 
 #include <Trade/Trade.mqh>
 CTrade trade;
@@ -114,6 +114,112 @@ input int    PepperstoneSpreadExportIntervalSeconds = 30;
 input string PepperstoneSpreadExportSymbols = "";
 input string PepperstoneSpreadExportPath = "C:\\GPT\\CODEX-master\\mt5-clone\\pepperstone_spreads_latest.json";
 
+// Runtime values start from Inputs. Only a consumed, explicitly clicked plan may replace them.
+struct DesktopPlanSettings
+{
+   StrategyMode vStrategy;
+   string vTrendlineObjectName;
+   long vTrendlineArmGeneration;
+   bool vRequireNamedTrendline;
+   TL_Direction vDirection;
+   bool vUseDualEMA;
+   int vTrendEMAPeriod;
+   double vEmaEntryOffsetPoints;
+   double vRiskAUD_Target;
+   double vRiskAUD_Min;
+   double vRiskAUD_Max;
+   bool vIncludeCommissionInRisk;
+   double vCommissionPerLotPerSide;
+   int vRiskSlippageBufferPoints;
+   int vSlippagePoints;
+   bool vAutoFitRiskSlippageBuffer;
+   bool vUsePriceDistanceInputs;
+   string vPresetAccountType;
+   string vDistanceSymbol;
+   double vSL_PriceDistance;
+   double vTP_PriceDistance;
+   int vSL_DistancePoints;
+   bool vAutoTP_NetRR_Enabled;
+   int vAutoTP_SafetyPoints;
+   double vNetRR_Target;
+   int vTP_DistancePoints;
+   StandardLimitDirection vStandardLimitSide;
+   double vStandardLimitEntryPrice;
+   StandardMarketDirection vStandardMarketSide;
+   string vStandardMarketExecutionToken;
+   bool vEnforceOneTradeAtATime;
+};
+DesktopPlanSettings activeSettings, offeredSettings;
+void LoadManualInputs(DesktopPlanSettings &s)
+{
+   s.vStrategy = Strategy;
+   s.vTrendlineObjectName = TrendlineObjectName;
+   s.vTrendlineArmGeneration = TrendlineArmGeneration;
+   s.vRequireNamedTrendline = RequireNamedTrendline;
+   s.vDirection = Direction;
+   s.vUseDualEMA = UseDualEMA;
+   s.vTrendEMAPeriod = TrendEMAPeriod;
+   s.vEmaEntryOffsetPoints = EmaEntryOffsetPoints;
+   s.vRiskAUD_Target = RiskAUD_Target;
+   s.vRiskAUD_Min = RiskAUD_Min;
+   s.vRiskAUD_Max = RiskAUD_Max;
+   s.vIncludeCommissionInRisk = IncludeCommissionInRisk;
+   s.vCommissionPerLotPerSide = CommissionPerLotPerSide;
+   s.vRiskSlippageBufferPoints = RiskSlippageBufferPoints;
+   s.vSlippagePoints = SlippagePoints;
+   s.vAutoFitRiskSlippageBuffer = AutoFitRiskSlippageBuffer;
+   s.vUsePriceDistanceInputs = UsePriceDistanceInputs;
+   s.vPresetAccountType = PresetAccountType;
+   s.vDistanceSymbol = DistanceSymbol;
+   s.vSL_PriceDistance = SL_PriceDistance;
+   s.vTP_PriceDistance = TP_PriceDistance;
+   s.vSL_DistancePoints = SL_DistancePoints;
+   s.vAutoTP_NetRR_Enabled = AutoTP_NetRR_Enabled;
+   s.vAutoTP_SafetyPoints = AutoTP_SafetyPoints;
+   s.vNetRR_Target = NetRR_Target;
+   s.vTP_DistancePoints = TP_DistancePoints;
+   s.vStandardLimitSide = StandardLimitSide;
+   s.vStandardLimitEntryPrice = StandardLimitEntryPrice;
+   s.vStandardMarketSide = StandardMarketSide;
+   s.vStandardMarketExecutionToken = StandardMarketExecutionToken;
+   s.vEnforceOneTradeAtATime = EnforceOneTradeAtATime;
+}
+#define Strategy activeSettings.vStrategy
+#define TrendlineObjectName activeSettings.vTrendlineObjectName
+#define TrendlineArmGeneration activeSettings.vTrendlineArmGeneration
+#define RequireNamedTrendline activeSettings.vRequireNamedTrendline
+#define Direction activeSettings.vDirection
+#define UseDualEMA activeSettings.vUseDualEMA
+#define TrendEMAPeriod activeSettings.vTrendEMAPeriod
+#define EmaEntryOffsetPoints activeSettings.vEmaEntryOffsetPoints
+#define RiskAUD_Target activeSettings.vRiskAUD_Target
+#define RiskAUD_Min activeSettings.vRiskAUD_Min
+#define RiskAUD_Max activeSettings.vRiskAUD_Max
+#define IncludeCommissionInRisk activeSettings.vIncludeCommissionInRisk
+#define CommissionPerLotPerSide activeSettings.vCommissionPerLotPerSide
+#define RiskSlippageBufferPoints activeSettings.vRiskSlippageBufferPoints
+#define SlippagePoints activeSettings.vSlippagePoints
+#define AutoFitRiskSlippageBuffer activeSettings.vAutoFitRiskSlippageBuffer
+#define UsePriceDistanceInputs activeSettings.vUsePriceDistanceInputs
+#define PresetAccountType activeSettings.vPresetAccountType
+#define DistanceSymbol activeSettings.vDistanceSymbol
+#define SL_PriceDistance activeSettings.vSL_PriceDistance
+#define TP_PriceDistance activeSettings.vTP_PriceDistance
+#define SL_DistancePoints activeSettings.vSL_DistancePoints
+#define AutoTP_NetRR_Enabled activeSettings.vAutoTP_NetRR_Enabled
+#define AutoTP_SafetyPoints activeSettings.vAutoTP_SafetyPoints
+#define NetRR_Target activeSettings.vNetRR_Target
+#define TP_DistancePoints activeSettings.vTP_DistancePoints
+#define StandardLimitSide activeSettings.vStandardLimitSide
+#define StandardLimitEntryPrice activeSettings.vStandardLimitEntryPrice
+#define StandardMarketSide activeSettings.vStandardMarketSide
+#define StandardMarketExecutionToken activeSettings.vStandardMarketExecutionToken
+#define EnforceOneTradeAtATime activeSettings.vEnforceOneTradeAtATime
+
+string offeredId="", offeredAction="", offeredContext="", offeredReason="", offeredHash="";
+string activePlanId="", activePlanHash="";
+bool handoffSeen=false;
+
 // -------------------- Internals --------------------
 string   g_trendName    = "";
 ulong    g_ticket       = 0;
@@ -182,7 +288,7 @@ int hSlow  = INVALID_HANDLE;
 int hTrend = INVALID_HANDLE;
 
 string EA_COMMENT = "Trader";
-string EA_VERSION = "2.59";
+string EA_VERSION = "2.60";
 
 void Dbg(const string msg){ if(Debug) Print(EA_COMMENT, ": ", msg); }
 bool PlaceOrReplacePendingLimitAtEntry(const bool isBuyLimit,
@@ -3007,6 +3113,11 @@ bool WriteDesktopTraderStatus()
    payload += "\"chart_id\":" + (string)ChartID() + ",";
    payload += "\"connected\":" + (TerminalInfoInteger(TERMINAL_CONNECTED) ? "true" : "false") + ",";
    payload += "\"control_ready\":" + (g_traderControlReady && TraderControlAccountMatches() ? "true" : "false") + ",";
+   payload += "\"plan_protocol\":1,\"plan_id\":\""+JsonEscape(offeredId)+"\",\"plan_action\":\""+JsonEscape(offeredAction)+"\",";
+   string reason=FileIsExist(TraderControlNamespace()+".in-flight",FILE_COMMON) ?
+                 "A previous Trader action needs its broker outcome reconciled." : offeredReason;
+   payload += "\"plan_context\":\""+JsonEscape(offeredContext)+"\",\"plan_hash\":\""+offeredHash+"\",\"plan_reason\":\""+JsonEscape(reason)+"\",";
+   payload += "\"terminal_data_path\":\""+JsonEscape(TerminalInfoString(TERMINAL_DATA_PATH))+"\",\"account_mode\":\""+PlanAccountMode()+"\",";
    payload += "\"ea_version\":\"" + EA_VERSION + "\",";
    payload += "\"fresh_for_seconds\":" + IntegerToString(TRADER_CONTROL_STATUS_FRESH_SECONDS) + ",";
    payload += "\"instance_id\":\"" + g_traderControlInstanceId + "\",";
@@ -3149,6 +3260,13 @@ bool ReadDesktopTraderCommand(DesktopTraderCommand &command, string &why)
                       command.commandId + "\",\"created_at\":" + (string)created +
                       ",\"instance_id\":\"" + command.instanceId +
                       "\",\"protocol_version\":" + (string)protocol + "}";
+   if(handoffSeen)
+   {
+      string hash="";
+      if(!ReadDesktopJsonString(payload,"plan_hash",hash) || hash!=offeredHash || StringLen(hash)!=64)
+      { why="The clicked plan has changed."; return false; }
+      StringReplace(canonical,",\"protocol_version\":",",\"plan_hash\":\""+hash+"\",\"protocol_version\":");
+   }
    if(payload != canonical)
    { why = "Desktop command is non-canonical or contains unsupported fields."; return false; }
    command.protocolVersion = (int)protocol;
@@ -3161,6 +3279,11 @@ bool ReadDesktopTraderCommand(DesktopTraderCommand &command, string &why)
    { why = "Desktop command instance identity mismatch."; return false; }
    if(!IsDesktopCommandIdValid(command.commandId))
    { why = "Desktop command ID is not a valid UUIDv4."; return false; }
+   // Polling a consumed command must leave its original result visible.
+   if(handoffSeen && FileIsExist(TraderControlConsumedFile(command.commandId),FILE_COMMON))
+   { why=""; return false; }
+   if(handoffSeen && (offeredReason!="" || command.commandId!=offeredId || command.action!=offeredAction))
+   { why=offeredReason!=""?offeredReason:"Command does not match the current calculated plan."; return false; }
    if(!IsDesktopActionAllowed(command.action))
    { why = "Desktop command action is unknown."; return false; }
    datetime now = TimeGMT();
@@ -3361,6 +3484,7 @@ void SaveEmaReconnectHandoff()
                 DoubleToString(emaOrder.entry,_Digits)+"|"+DoubleToString(emaOrder.sl,_Digits)+"|"+
                 DoubleToString(emaOrder.tp,_Digits)+"|"+(emaOrder.paused?"1":"0")+"|"+
                 IntegerToString((long)GlobalVariableGet("TCA."+emaOrder.owner)+1);
+   if(activePlanId!="") terms+="|"+activePlanId+"|"+activePlanHash;
    string why="";
    if(!PublishVerifiedCommonSnapshot(EmaHandoffFile(),terms+"|"+ShortStableFingerprint(terms),why))
       Print(EA_COMMENT,": EMA reconnect handoff failed: ",why);
@@ -3379,10 +3503,11 @@ bool RestoreEmaReconnectHandoff(const long generation)
    FileClose(handle);
    if(!FileDelete(path,FILE_COMMON) || !complete) return false;
    string fields[];
-   if(StringSplit(line,'|',fields)!=15 || fields[0]!=g_traderControlOwnerId ||
+   int count=StringSplit(line,'|',fields);
+   if((count!=15 && count!=17) || fields[0]!=g_traderControlOwnerId ||
       fields[1]!=_Symbol || fields[2]!=IntegerToString((int)_Period) ||
-      fields[13]!=IntegerToString(generation) || StringLen(fields[14])!=16 ||
-      ShortStableFingerprint(StringSubstr(line,0,StringLen(line)-17))!=fields[14]) return false;
+      fields[13]!=IntegerToString(generation) || StringLen(fields[count-1])!=16 ||
+      ShortStableFingerprint(StringSubstr(line,0,StringLen(line)-17))!=fields[count-1]) return false;
    long ticket=0,expiration=0,bar=0;
    if(!ParseNonnegativeLongStrict(fields[3],ticket) || ticket==0 ||
       !ParseNonnegativeLongStrict(fields[7],expiration) || !ParseNonnegativeLongStrict(fields[8],bar) ||
@@ -3392,6 +3517,7 @@ bool RestoreEmaReconnectHandoff(const long generation)
    emaOrder.expiration=(datetime)expiration; emaOrder.bar=(datetime)bar;
    emaOrder.entry=StringToDouble(fields[9]); emaOrder.sl=StringToDouble(fields[10]);
    emaOrder.tp=StringToDouble(fields[11]); emaOrder.paused=fields[12]=="1";
+   if(count==17 && !RestoreTrackedPlan(fields[14],fields[15],"ema_bounce")) emaOrder.paused=true;
    return true;
 }
 
@@ -3601,13 +3727,15 @@ bool SaveDesktopActiveTrendline(const string name, string &why)
 {
    if(name == "" || StringFind(name, "\r") >= 0 || StringFind(name, "\n") >= 0)
    { why = "Resolved trendline name cannot be persisted safely."; return false; }
-   return WriteVerifiedCommonText(TraderControlActiveTrendlineFile(), name, why);
+   string saved=name;
+   if(activePlanId!="" && RequireNamedTrendline)
+      saved="LTTPLAN "+activePlanId+" "+activePlanHash;
+   return WriteVerifiedCommonText(TraderControlActiveTrendlineFile(), saved, why);
 }
 
 void LoadDesktopActiveTrendline()
 {
    g_trendName = "";
-   if(UsePriceDistanceInputs) return;
    int handle = FileOpen(TraderControlActiveTrendlineFile(),
                          FILE_READ | FILE_TXT | FILE_ANSI | FILE_COMMON | FILE_SHARE_READ);
    if(handle != INVALID_HANDLE)
@@ -3616,8 +3744,27 @@ void LoadDesktopActiveTrendline()
       g_trendName = size > 0 ? FileReadString(handle, size) : "";
       FileClose(handle);
    }
-   if(g_trendName == "" && TrendlineObjectName != "")
-      g_trendName = TrendlineObjectName;
+   string fields[];
+   if(StringSplit(g_trendName,' ',fields)==3 && fields[0]=="LTTPLAN" &&
+      IsDesktopCommandIdValid(fields[1]) && StringLen(fields[2])==64)
+   {
+      g_trendName="";
+      if(activePlanId!="") return;
+      DesktopPlanSettings saved=activeSettings;
+      if(!RestoreTrackedPlan(fields[1],fields[2],"trendline")) return;
+      g_trendName=TrendlineObjectName;
+      TrendlineLifecycleRecord record; string why="";
+      if(LoadTrendlineLifecycleRecord(record,why) && record.exists && record.working && record.ticket>0)
+      {
+         g_portablePresetActionActivated=true;
+         return;
+      }
+      activeSettings=saved; activePlanId=""; activePlanHash=""; g_trendName="";
+      trade.SetDeviationInPoints(SlippagePoints);
+      return;
+   }
+   if(UsePriceDistanceInputs) g_trendName="";
+   else if(g_trendName == "" && TrendlineObjectName != "") g_trendName = TrendlineObjectName;
 }
 
 void MaintainDesktopTrendlineLifecycle(const string source)
@@ -3720,6 +3867,244 @@ void ExecuteDesktopTrendline(DesktopTraderResult &result)
       SetDesktopResult(result, "uncertain", "Trendline request was not accepted; generation is consumed and no retry will occur.", retcode, 0);
 }
 
+string PlanAccountMode()
+{
+   long mode=AccountInfoInteger(ACCOUNT_TRADE_MODE);
+   if(mode==ACCOUNT_TRADE_MODE_DEMO) return "demo";
+   if(mode==ACCOUNT_TRADE_MODE_REAL) return "live";
+   return "";
+}
+
+bool PlanNumber(const string text)
+{
+   bool digit=false, dot=false;
+   for(int i=0;i<StringLen(text);i++)
+   {
+      ushort c=StringGetCharacter(text,i);
+      if(c>=48 && c<=57) digit=true;
+      else if(c==46 && !dot) dot=true;
+      else return false;
+   }
+   return digit && MathIsValidNumber(StringToDouble(text));
+}
+
+bool NextSetting(string &lines[],int &i,const string key,string &value)
+{
+   if(i>=ArraySize(lines) || StringFind(lines[i],key+"=")!=0) return false;
+   value=StringSubstr(lines[i++],StringLen(key)+1);
+   return true;
+}
+
+bool DecodePlanSettings(string &lines[],int i,DesktopPlanSettings &s,const string offeredActionForDecode)
+{
+   LoadManualInputs(s);
+   string v="";
+   long number=0;
+   string strategyCode=offeredActionForDecode=="trendline"?"0":offeredActionForDecode=="ema_bounce"?"1":offeredActionForDecode=="limit"?"2":"3";
+   if(!NextSetting(lines,i,"Strategy",v) || v!=strategyCode) return false;
+   s.vStrategy=(StrategyMode)StringToInteger(v);
+   if(!NextSetting(lines,i,"OrdersEnabled",v) || v!="true") return false;
+   if(!NextSetting(lines,i,"UseDesktopTraderControls",v) || v!="true") return false;
+   if(!NextSetting(lines,i,"TrendlineObjectName",v) || (offeredActionForDecode=="trendline" && v=="")) return false;
+   s.vTrendlineObjectName=v;
+   if(!NextSetting(lines,i,"TrendlineArmGeneration",v) || v!="0") return false;
+   s.vTrendlineArmGeneration=(long)StringToInteger(v);
+   if(!NextSetting(lines,i,"RequireNamedTrendline",v) || v!=(offeredActionForDecode=="trendline"?"true":"false")) return false;
+   s.vRequireNamedTrendline=(v=="true");
+   if(offeredActionForDecode=="trendline")
+   {
+      if(!NextSetting(lines,i,"Direction",v) || (v!="0" && v!="1")) return false;
+      s.vDirection=(TL_Direction)StringToInteger(v);
+   }
+   if(offeredActionForDecode=="ema_bounce")
+   {
+      if(!NextSetting(lines,i,"UseDualEMA",v) || v!="false") return false;
+      s.vUseDualEMA=(v=="true");
+   }
+   if(offeredActionForDecode=="ema_bounce")
+   {
+      if(!NextSetting(lines,i,"TrendEMAPeriod",v) || !ParseNonnegativeLongStrict(v,number) || number>2147483647) return false;
+      s.vTrendEMAPeriod=(int)StringToInteger(v);
+   }
+   if(offeredActionForDecode=="ema_bounce")
+   {
+      if(!NextSetting(lines,i,"EmaEntryOffsetPoints",v) || !PlanNumber(v)) return false;
+      s.vEmaEntryOffsetPoints=StringToDouble(v);
+   }
+   if(!NextSetting(lines,i,"RiskAUD_Target",v) || !PlanNumber(v)) return false;
+   s.vRiskAUD_Target=StringToDouble(v);
+   if(!NextSetting(lines,i,"RiskAUD_Min",v) || !PlanNumber(v)) return false;
+   s.vRiskAUD_Min=StringToDouble(v);
+   if(!NextSetting(lines,i,"RiskAUD_Max",v) || !PlanNumber(v)) return false;
+   s.vRiskAUD_Max=StringToDouble(v);
+   if(!NextSetting(lines,i,"IncludeCommissionInRisk",v) || v!="true") return false;
+   s.vIncludeCommissionInRisk=(v=="true");
+   if(!NextSetting(lines,i,"CommissionPerLotPerSide",v) || !PlanNumber(v)) return false;
+   s.vCommissionPerLotPerSide=StringToDouble(v);
+   if(!NextSetting(lines,i,"RiskSlippageBufferPoints",v) || !ParseNonnegativeLongStrict(v,number) || number>2147483647) return false;
+   s.vRiskSlippageBufferPoints=(int)StringToInteger(v);
+   if(!NextSetting(lines,i,"SlippagePoints",v) || !ParseNonnegativeLongStrict(v,number) || number>2147483647) return false;
+   s.vSlippagePoints=(int)StringToInteger(v);
+   if(!NextSetting(lines,i,"AutoFitRiskSlippageBuffer",v) || v!="true") return false;
+   s.vAutoFitRiskSlippageBuffer=(v=="true");
+   if(!NextSetting(lines,i,"UsePriceDistanceInputs",v) || v!="true") return false;
+   s.vUsePriceDistanceInputs=(v=="true");
+   if(!NextSetting(lines,i,"PresetAccountType",v) || (v!="standard" && v!="razor")) return false;
+   s.vPresetAccountType=v;
+   if(!NextSetting(lines,i,"DistanceSymbol",v) || v=="") return false;
+   s.vDistanceSymbol=v;
+   if(!NextSetting(lines,i,"SL_PriceDistance",v) || !PlanNumber(v)) return false;
+   s.vSL_PriceDistance=StringToDouble(v);
+   if(!NextSetting(lines,i,"TP_PriceDistance",v) || !PlanNumber(v)) return false;
+   s.vTP_PriceDistance=StringToDouble(v);
+   if(!NextSetting(lines,i,"SL_DistancePoints",v) || v!="0") return false;
+   s.vSL_DistancePoints=(int)StringToInteger(v);
+   if(!NextSetting(lines,i,"AutoTP_NetRR_Enabled",v) || (v!="true" && v!="false")) return false;
+   s.vAutoTP_NetRR_Enabled=(v=="true");
+   if(!NextSetting(lines,i,"AutoTP_SafetyPoints",v) || v!="0") return false;
+   s.vAutoTP_SafetyPoints=(int)StringToInteger(v);
+   if(s.vAutoTP_NetRR_Enabled)
+   {
+      if(!NextSetting(lines,i,"NetRR_Target",v) || !PlanNumber(v)) return false;
+      s.vNetRR_Target=StringToDouble(v);
+   }
+   if(!NextSetting(lines,i,"TP_DistancePoints",v) || v!="0") return false;
+   s.vTP_DistancePoints=(int)StringToInteger(v);
+   if(offeredActionForDecode=="limit")
+   {
+      if(!NextSetting(lines,i,"StandardLimitSide",v) || (v!="0" && v!="1")) return false;
+      s.vStandardLimitSide=(StandardLimitDirection)StringToInteger(v);
+   }
+   if(offeredActionForDecode=="limit")
+   {
+      if(!NextSetting(lines,i,"StandardLimitEntryPrice",v) || !PlanNumber(v)) return false;
+      s.vStandardLimitEntryPrice=StringToDouble(v);
+   }
+   if(offeredActionForDecode=="market")
+   {
+      if(!NextSetting(lines,i,"StandardMarketSide",v) || (v!="0" && v!="1")) return false;
+      s.vStandardMarketSide=(StandardMarketDirection)StringToInteger(v);
+   }
+   if(offeredActionForDecode=="market")
+   {
+      if(!NextSetting(lines,i,"StandardMarketExecutionToken",v) || v=="") return false;
+      s.vStandardMarketExecutionToken=v;
+   }
+   if(!NextSetting(lines,i,"MagicNumber",v) || v!=IntegerToString(MagicNumber)) return false;
+   if(!NextSetting(lines,i,"EnforceOneTradeAtATime",v) || v!="true") return false;
+   s.vEnforceOneTradeAtATime=(v=="true");
+   return i==ArraySize(lines) && s.vRiskAUD_Target>0 && s.vRiskAUD_Min==s.vRiskAUD_Target &&
+          s.vRiskAUD_Max>=s.vRiskAUD_Target && s.vSL_PriceDistance>0 && s.vTP_PriceDistance>0 &&
+          (s.vPresetAccountType!="standard" || s.vCommissionPerLotPerSide==0) &&
+          (!s.vAutoTP_NetRR_Enabled || s.vNetRR_Target>0) &&
+          (offeredActionForDecode!="ema_bounce" || s.vTrendEMAPeriod>0);
+}
+
+// Hold the current file open without delete sharing through command dispatch.
+// A replacement can run either before this read or after this click completes.
+int ReadOfferedPlan(int &generationHandle)
+{
+   string path=TraderControlNamespace()+"."+g_traderControlAttachment+".plan";
+   int h=FileOpen(path,FILE_READ|FILE_BIN|FILE_COMMON|FILE_SHARE_READ);
+   if(h==INVALID_HANDLE)
+   {
+      if(handoffSeen || FileIsExist(path,FILE_COMMON)) { handoffSeen=true; offeredReason="Handoff plan unavailable."; }
+      return INVALID_HANDLE;
+   }
+   handoffSeen=true;
+   offeredReason="Malformed Trader plan."; offeredId=""; offeredAction=""; offeredContext=""; offeredHash="";
+   ulong size=FileSize(h);
+   if(size==0 || size>16384) return h;
+   uchar bytes[],key[],digest[];
+   if(FileReadArray(h,bytes,0,(int)size)!=size || CryptEncode(CRYPT_HASH_SHA256,bytes,key,digest)!=32) return h;
+   for(int n=0;n<32;n++) offeredHash+=StringFormat("%02x",digest[n]);
+   string content=CharArrayToString(bytes,0,(int)size,CP_UTF8);
+   StringReplace(content,"\r\n","\n");
+   if(StringSubstr(content,StringLen(content)-1)!="\n") return h;
+   string lines[];
+   if(StringSplit(StringSubstr(content,0,StringLen(content)-1),'\n',lines)<16) return h;
+   offeredId=lines[1]; offeredContext=lines[2]; offeredAction=lines[3];
+   string latest="LTT.Trader."+FileNameOnly(TerminalInfoString(TERMINAL_DATA_PATH))+".latest";
+   generationHandle=FileOpen(latest,FILE_READ|FILE_TXT|FILE_ANSI|FILE_COMMON|FILE_SHARE_READ);
+   if(generationHandle==INVALID_HANDLE || FileSize(generationHandle)>24 || FileReadString(generationHandle)!=lines[0])
+   { offeredReason="Calculation superseded or unavailable."; return h; }
+   long expires=0;
+   if(!IsDesktopCommandIdValid(offeredId) || !IsDesktopActionAllowed(offeredAction) ||
+      !ParseNonnegativeLongStrict(lines[14],expires) || offeredContext=="") return h;
+   if(lines[4]!=g_traderControlInstanceId || lines[5]!=g_traderControlAttachment || lines[6]!=g_traderControlOwnerId ||
+      lines[7]!=(string)AccountInfoInteger(ACCOUNT_LOGIN) || lines[8]!=AccountInfoString(ACCOUNT_SERVER) ||
+      lines[9]!=PlanAccountMode() || lines[10]!=(string)ChartID() || lines[11]!=_Symbol ||
+      lines[12]!=(string)g_traderControlTerminalPid || lines[13]!=(string)g_traderControlTerminalCreationTime)
+   { offeredReason="Trader attachment or account changed."; return h; }
+   if(TimeGMT()>=expires) { offeredReason="Plan expired. Calculate again."; return h; }
+   if(!DecodePlanSettings(lines,15,offeredSettings,offeredAction)) return h;
+   if(FileIsExist(TraderControlNamespace()+".in-flight",FILE_COMMON))
+   { offeredReason="A previous Trader action needs its broker outcome reconciled."; return h; }
+   if(FileIsExist(TraderControlConsumedFile(offeredId),FILE_COMMON))
+   { offeredReason="This plan has already been used."; return h; }
+   ulong ticket=0; string why="";
+   if(emaOrder.ticket!=0 || PositionSelect(_Symbol) || HasBlockingPendingOrderForMarket(ticket))
+   { offeredReason="Existing position or pending ticket must finish first."; return h; }
+   if(g_trendName!="")
+   {
+      TrendlineLifecycleRecord record;
+      if(!LoadTrendlineLifecycleRecord(record,why) || (record.exists && record.working))
+      { offeredReason="Existing trendline lifecycle is active or unresolved."; return h; }
+   }
+   offeredReason="";
+   return h;
+}
+
+string TrackedPlanFile(const string id) { return TraderControlNamespace()+".accepted."+id+".plan"; }
+
+bool RestoreTrackedPlan(const string id,const string expectedHash,const string action)
+{
+   if(!IsDesktopCommandIdValid(id) || StringLen(expectedHash)!=64) return false;
+   int h=FileOpen(TrackedPlanFile(id),FILE_READ|FILE_BIN|FILE_COMMON|FILE_SHARE_READ);
+   if(h==INVALID_HANDLE) return false;
+   ulong size=FileSize(h);
+   uchar bytes[],key[],digest[];
+   bool complete=size>0 && size<=16384 && FileReadArray(h,bytes,0,(int)size)==size;
+   FileClose(h);
+   if(!complete || CryptEncode(CRYPT_HASH_SHA256,bytes,key,digest)!=32) return false;
+   string hash="";
+   for(int n=0;n<32;n++) hash+=StringFormat("%02x",digest[n]);
+   if(hash!=expectedHash) return false;
+   string content=CharArrayToString(bytes,0,(int)size,CP_UTF8), lines[];
+   StringReplace(content,"\r\n","\n");
+   if(StringSplit(StringSubstr(content,0,StringLen(content)-1),'\n',lines)<16 || lines[1]!=id ||
+      lines[3]!=action || lines[6]!=g_traderControlOwnerId || lines[11]!=_Symbol) return false;
+   DesktopPlanSettings restored;
+   if(!DecodePlanSettings(lines,15,restored,action)) return false;
+   activeSettings=restored; activePlanId=id; activePlanHash=hash;
+   trade.SetDeviationInPoints(SlippagePoints);
+   return true;
+}
+
+bool ActivateOfferedPlan(string &why)
+{
+   if(!handoffSeen) return true;
+   if(offeredReason!="") { why=offeredReason; return false; }
+   if(offeredAction=="ema_bounce" || offeredAction=="trendline")
+   {
+      string pending=TraderControlNamespace()+"."+g_traderControlAttachment+".plan";
+      if(!FileCopy(pending,FILE_COMMON,TrackedPlanFile(offeredId),FILE_COMMON))
+      { why="Cannot preserve the exact working plan for reconnect."; return false; }
+   }
+   if(offeredAction=="ema_bounce")
+   {
+      int handle=iMA(_Symbol,_Period,offeredSettings.vTrendEMAPeriod,0,MODE_EMA,PRICE_CLOSE);
+      if(handle==INVALID_HANDLE) { why="EMA indicator is unavailable."; return false; }
+      if(hTrend!=INVALID_HANDLE) IndicatorRelease(hTrend);
+      hTrend=handle;
+   }
+   activeSettings=offeredSettings;
+   activePlanId=offeredId; activePlanHash=offeredHash;
+   g_expireAt=0; g_trendName=""; g_portablePresetActionActivated=false;
+   trade.SetDeviationInPoints(SlippagePoints);
+   return true;
+}
+
 void HandleDesktopTraderCommand()
 {
    if(!UseDesktopTraderControls || !g_traderControlReady) return;
@@ -3759,6 +4144,11 @@ void HandleDesktopTraderCommand()
    // The durable per-command marker above is verified before any broker request.
    if(!OrdersEnabled)
       SetDesktopResult(result, "blocked", "OrdersEnabled is false; command consumed without submission.");
+   else if(FileIsExist(TraderControlNamespace()+".in-flight",FILE_COMMON))
+      SetDesktopResult(result,"blocked","A previous Trader action needs its broker outcome reconciled.");
+   else if(!ActivateOfferedPlan(why)) SetDesktopResult(result,"blocked",why);
+   else if(handoffSeen && !WriteVerifiedCommonText(TraderControlNamespace()+".in-flight",command.commandId,why))
+      SetDesktopResult(result,"blocked","Cannot persist the pending action: "+why);
    else if(command.action == "market") ExecuteDesktopMarket(command.commandId, result);
    else if(command.action == "limit") ExecuteDesktopLimit(result);
    else if(command.action == "trendline") ExecuteDesktopTrendline(result);
@@ -3767,7 +4157,9 @@ void HandleDesktopTraderCommand()
    if(UsePriceDistanceInputs &&
       (result.outcome == "accepted" || result.outcome == "uncertain"))
       g_portablePresetActionActivated = true;
-   WriteDesktopTraderResult(result);
+   if(WriteDesktopTraderResult(result) && handoffSeen && result.outcome!="uncertain" &&
+      VerifyCommonText(TraderControlNamespace()+".in-flight",command.commandId,why))
+      FileDelete(TraderControlNamespace()+".in-flight",FILE_COMMON);
 }
 
 string IsoTimeUTC(datetime value)
@@ -4029,6 +4421,7 @@ int InitializeEmaBounce()
 
 int OnInit()
 {
+   LoadManualInputs(activeSettings);
    trade.SetDeviationInPoints(SlippagePoints);
    trade.SetExpertMagicNumber(MagicNumber);
    g_traderControlAccountObserved = GetTickCount64();
@@ -4065,6 +4458,7 @@ int OnInit()
    MaybeExportPepperstoneSpreads(true);
    if(UsePriceDistanceInputs) g_trendName = "";
    else RefreshTrendlineNameFromInputs();
+   if(UseDesktopTraderControls) LoadDesktopActiveTrendline();
 
    // Desktop mode exposes EMA Bounce regardless of the legacy Strategy selector.
    if(UseDesktopTraderControls || Strategy == STRAT_EMA_BOUNCE)
@@ -4088,7 +4482,6 @@ int OnInit()
          Print(EA_COMMENT, ": portable price-distance preset loaded inactive; review, enable OrdersEnabled, then use a fresh Trader Controls command.");
          return INIT_SUCCEEDED;
       }
-      LoadDesktopActiveTrendline();
       MaintainDesktopTrendlineLifecycle("OnInit desktop maintenance");
       WriteDesktopTraderStatus();
       Print(EA_COMMENT, ": desktop_control ready=", (g_traderControlReady ? "true" : "false"),
@@ -4241,9 +4634,13 @@ void OnTimer()
    {
       if(!UsePriceDistanceInputs || g_portablePresetActionActivated)
          MaintainDesktopTrendlineLifecycle("OnTimer desktop maintenance");
+      int generationHandle=INVALID_HANDLE;
+      int planHandle=ReadOfferedPlan(generationHandle);
       WriteDesktopTraderStatus();
       if(!UsePriceDistanceInputs || OrdersEnabled)
          HandleDesktopTraderCommand();
+      if(planHandle!=INVALID_HANDLE) FileClose(planHandle);
+      if(generationHandle!=INVALID_HANDLE) FileClose(generationHandle);
       if(UsePriceDistanceInputs && OrdersEnabled && g_portablePresetActionActivated)
          MaintainDesktopTrendlineLifecycle("OnTimer portable command maintenance");
       WriteDesktopTraderStatus();

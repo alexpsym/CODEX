@@ -48,6 +48,7 @@
   };
 
   const $ = (id) => document.getElementById(id);
+  const traderHandoffAvailable = document.currentScript?.dataset.traderHandoff === '1';
   const pepperstonePresetsFolder = document.currentScript?.dataset.pepperstonePresets || '';
   const razorEstimateEnabled=()=>isPepperstoneFx() && state.pepperstone_account_type==='razor';
   const escapeHtml = (value) => String(value ?? '')
@@ -2011,6 +2012,7 @@
         pending_webhook_id: state.webhook_mode === 'yes' ? (state.pendingWebhookId || undefined) : undefined,
         previous_pending_webhook_id: state.webhook_mode === 'yes' ? undefined : (state.pendingWebhookId || undefined),
       };
+      if (isPepperstoneFx() && traderHandoffAvailable) payload.request_trader_handoff = true;
       if (!isPepperstoneFx()) delete payload.pepperstone_account_type;
       delete payload.chartTickOverrides;
       delete payload.activeChartTickSymbol;
@@ -2044,6 +2046,7 @@
         const exportStatus = quote.pepperstone_mt5_export_status;
         const preflightPassed = exportStatus?.file_ready === true || exportStatus?.ready === true;
         state.pepperstoneSetPayload = preflightPassed ? buildPepperstoneSetPayload(quote) : null;
+        if (state.pepperstoneSetPayload && quote.trader_handoff) handoffTraderPlan(state.pepperstoneSetPayload);
         const exportReason = String(exportStatus?.reason || 'quote is not ready for export');
         setPepperstoneSetButton({
           visible: true,
@@ -2105,6 +2108,31 @@
       }
     }
   });
+
+  async function handoffTraderPlan(preset) {
+    const endpoint = '/api/calculator/pepperstone-set/local';
+    const current = () => state.pepperstoneSetPayload === preset;
+    try {
+      const prepared = await post(endpoint, preset);
+      for (let attempt = 0; current() && attempt < 12; attempt++) {
+        const status = await post(endpoint, {
+          calculation_context_id: preset.calculation_context_id, publication_id: prepared.publication_id,
+          handoff: attempt ? 'status' : 'publish',
+        });
+        if (!current()) return;
+        if (status.reason) throw new Error(status.reason);
+        if (status.acknowledged) {
+          setQuoteStatus(status.target + ' - Ready in Trader Controls');
+          return;
+        }
+        setQuoteStatus(status.target + ' - Waiting for Trader');
+        await new Promise(resolve => setTimeout(resolve, 500));
+      }
+      if (current()) throw new Error('Trader did not acknowledge the plan.');
+    } catch (err) {
+      if (current()) setQuoteStatus('Trader handoff: ' + err.message);
+    }
+  }
 
   if (pepperstoneSetBtn) pepperstoneSetBtn.addEventListener('click', async () => {
     clearMessages();

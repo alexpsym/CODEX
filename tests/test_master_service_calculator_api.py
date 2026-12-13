@@ -161,7 +161,7 @@ def test_pepperstone_commission_preview_native_tab(monkeypatch, tmp_path, pepper
     _exercise_pepperstone_calculator_page(tmp_path, pepperstone_weekend_reference, limit_fill=False, commission_preview=True)
 
 
-def _exercise_pepperstone_calculator_page(tmp_path, pepperstone_weekend_reference, *, limit_fill, market_downloads=None, local_preset_save=None, commission_preview=False):
+def _exercise_pepperstone_calculator_page(tmp_path, pepperstone_weekend_reference, *, limit_fill, market_downloads=None, local_preset_save=None, commission_preview=False, trader_handoff=False):
     """Actual isolated pages/HTTP/production handlers; no production service or broker."""
     import http.server
     import threading
@@ -197,6 +197,7 @@ def _exercise_pepperstone_calculator_page(tmp_path, pepperstone_weekend_referenc
                 if path=='/calculator':
                     value=service.CALCULATOR_TEMPLATE.replace('{{CALCULATOR_JS_URL}}','/static/calculator.js')
                     value=value.replace('{{PEPPERSTONE_PRESETS_FOLDER}}', str(service._PEPPERSTONE_PRESETS_FOLDER) if local_preset_save else '')
+                    value=value.replace('{{TRADER_HANDOFF}}','1' if trader_handoff else '')
                     mime='text/html'
                 elif path=='/orders':
                     value=service.OPEN_ORDERS_TEMPLATE.replace('{{OPEN_ORDERS_JS_URL}}','/static/open_orders.js');mime='text/html'
@@ -212,7 +213,10 @@ def _exercise_pepperstone_calculator_page(tmp_path, pepperstone_weekend_referenc
                     import faulthandler
                     started=time.monotonic();print('FIXTURE_QUOTE_START',json.dumps(payload))
                     watchdog=threading.Timer(8,lambda:faulthandler.dump_traceback(file=sys.stdout,all_threads=True));watchdog.start()
-                    try:value=json.loads(asyncio.run(service.calculator_quote(payload)).body)
+                    request=service.Request(dict(type='http',scheme='http',path=path,headers=[
+                        (k.lower().encode(),v.encode()) for k,v in self.headers.items()],
+                        client=self.client_address,server=self.server.server_address))
+                    try:value=json.loads(asyncio.run(service.calculator_quote(request,payload)).body)
                     finally:watchdog.cancel();watchdog.join(timeout=2)
                     print('FIXTURE_QUOTE_DONE',time.monotonic()-started,value.get('timings_ms'))
                 elif path=='/api/calculator/pepperstone-set/local' and local_preset_save:
@@ -6320,6 +6324,13 @@ bool WriteVerifiedCommonText(string path,string,string&why){if(!persistence){why
 bool ReadDesktopTraderCommand(DesktopTraderCommand &out,string&){out=incoming;return !out.commandId.empty();}
 bool IsDesktopCommandIdValid(string id){return !id.empty();}bool IsDesktopActionAllowed(string action){return action=="limit"||action=="market"||action=="trendline"||action=="ema_bounce";}
 bool WriteDesktopTraderResult(const DesktopTraderResult &r){lastResult=r;return true;}
+// Legacy manual presets in this host never receive a calculated-plan file.
+bool handoffSeen=false;string activePlanId="",activePlanHash="";
+bool ActivateOfferedPlan(string &){return true;}
+string TraderControlNamespace(){return "offline";}
+bool VerifyCommonText(string path,string,string&){return markers.count(path)>0;}
+bool FileDelete(string path,int){return markers.erase(path)>0;}
+
 string ShortStableFingerprint(string s){return s;}
 
 void ExecuteDesktopTrendline(DesktopTraderResult&){throw std::runtime_error("wrong action");}
@@ -6805,6 +6816,183 @@ def _market_controls_cases(cases, numeric, booleans):
         if(lastResult.outcome!="blocked" || requests.size()!=1)throw std::runtime_error("invalid stop sent");
         """)
     return 'int main(){try{linearValuation=true;'+''.join(body)+'return 0;}catch(const std::exception&e){std::cerr<<e.what();return 1;}}'
+
+
+def test_trader_handoff_selects_one_fresh_attachment(monkeypatch, tmp_path):
+    service = master_service
+    presets = tmp_path/"terminal"/"MQL5"/"Presets"
+    channel = tmp_path/"common"
+    channel.mkdir()
+    monkeypatch.setattr(service, "_TRADER_COMMON", channel)
+    monkeypatch.setattr(service, "_PEPPERSTONE_PRESETS_FOLDER", presets)
+    snapshot = dict(account="demo", mt5_symbol="USDJPY.a", pepperstone_strategy="none", order_type="limit",
+                    handoff_started_ns=1, stored_at=time.time())
+    status = dict(instance_id="A"*16, attachment_id="123-1", owner_id="B"*16, account_login=123,
+                  account_server="Fixture Demo", account_mode="demo", chart_id=2, symbol="USDJPY.a",
+                  terminal_pid=42, terminal_creation_time=43, terminal_data_path=str(presets.parents[1]),
+                  updated_at=int(time.time()), fresh_for_seconds=5, plan_protocol=1,
+                  connected=True, control_ready=True, orders_enabled=True)
+    snapshot["attachment"] = service._select_trader([status],snapshot)
+    for records,reason in [([], "No compatible"), ([dict(status,account_mode="live")],"No compatible"),
+                           ([dict(status,updated_at=0)],"stale"), ([dict(status,plan_protocol=0)],"incompatible"),
+                           ([status,dict(status,chart_id=3)],"Multiple matching")]:
+        with pytest.raises(ValueError,match=reason):
+            service._select_trader(records,snapshot)
+    monkeypatch.setattr(service,"_trader_statuses",lambda:[status])
+    from uuid import uuid4
+    prepared=dict(id=uuid4().hex,content=b"Strategy=2\n")
+    service._start_trader_calculation(1)
+    first=service._handoff_preset(snapshot,prepared,"context1",False)
+    assert not first["acknowledged"]
+    path,=channel.glob("*.plan")
+    original=path.read_bytes()
+    service._start_trader_calculation(2)
+    with pytest.raises(ValueError,match="superseded"):
+        service._handoff_preset(snapshot,prepared,"context1",False)
+    assert path.read_bytes()==original
+    status["attachment_id"]="124-2"
+    with pytest.raises(ValueError,match="attachment changed"):
+        service._handoff_preset(snapshot,prepared,"context1",True)
+    assert path.read_bytes()==original
+
+
+def test_calculate_hands_one_plan_to_attached_trader(monkeypatch, tmp_path, pepperstone_weekend_reference):
+    from pepperstone_handoff_terminal import offline_trader, wait_until
+    import tkinter as tk
+    monkeypatch.syspath_prepend(str(ROOT/"mt5-clone"))
+    import trader_control_window as controls
+    # MT5 uses MAX_PATH for its sandbox files; leave room for UUID-based receipts.
+    terminal = tmp_path.parent/"mt"
+    with offline_trader(terminal, ROOT) as (channel, initial):
+        presets = terminal/"MQL5/Presets"
+        presets.mkdir(exist_ok=True)
+        monkeypatch.setattr(master_service, "_PEPPERSTONE_PRESETS_FOLDER", presets)
+        monkeypatch.setattr(master_service, "_TRADER_COMMON", channel)
+        ident = controls.InstanceIdentity(**{key:initial[key] for key in controls.InstanceIdentity.__dataclass_fields__
+                                            if key in initial})
+        protocol = controls.TraderControlProtocol(channel, ident)
+        root = tk.Tk()
+        root.withdraw()
+        panel = controls.TraderControlWindow(root, protocol, 100, lambda: None)
+
+        def trace():
+            path = channel/"trace.txt"
+            return path.read_text().splitlines() if path.exists() else []
+
+        def exercise(evaluate, click, wait_for, downloads):
+            def select(group, value):
+                evaluate(f"document.querySelector('#{group} [data-v={json.dumps(value)}]').click()")
+
+            def change(field, value, event="input"):
+                evaluate(f"(()=>{{const e=document.getElementById('{field}');e.value={json.dumps(value)};"
+                         f"e.dispatchEvent(new Event('{event}',{{bubbles:true}}));}})()")
+
+            def calculate():
+                click("calc-quote")
+                wait_for("document.getElementById('calc-quote-status').textContent.includes('Ready in Trader Controls')")
+                panel._refresh()
+                snapshot = protocol.state().status
+                assert snapshot["plan_id"] == panel.protocol.displayed_plan_id
+                assert snapshot["plan_hash"] == panel.protocol.displayed_plan_hash
+                return snapshot
+
+            def send(action, expected_entry, expected_sl, expected_tp, expected_outcome="accepted"):
+                before = trace()
+                status = calculate()
+                assert trace() == before and status["plan_action"] == action
+                for name, button in zip(controls.ACTIONS, panel.buttons):
+                    assert button.instate(["!disabled"]) == (name == action)
+                wrong = next(name for name in controls.ACTIONS if name != action)
+                with pytest.raises(controls.ProtocolError, match="different action"):
+                    protocol.issue_command(wrong)
+                panel.buttons[controls.ACTIONS.index(action)].invoke()
+                assert json.loads(protocol.command_path.read_bytes())["command_id"] == status["plan_id"], panel.result_var.get()
+                result = wait_until(lambda: (r if (r := protocol.state().result) and
+                                             r.get("command_id") == status["plan_id"] else None))
+                print("PRIVATE_CLICK_RESULT", result, flush=True)
+                assert result["outcome"] == expected_outcome, result
+                record = trace()[-1].split("|")
+                assert len(trace()) == len(before)+1 and float(record[4]) > 0
+                assert [Decimal(x) for x in record[5:]] == list(map(Decimal, [expected_entry,expected_sl,expected_tp]))
+                print("PRIVATE_ACTUAL_REQUEST", action, record, flush=True)
+                panel._refresh()
+                panel.buttons[controls.ACTIONS.index(action)].invoke()
+                assert trace()[-1].split("|") == record
+                return status, record
+
+            def settle():
+                flag=channel/"settle"
+                flag.touch()
+                wait_until(lambda: not flag.exists())
+
+            select("asset-toggle","fx");select("broker-toggle","pepperstone");select("account-toggle","demo")
+            select("risk-toggle","fixed_aud");select("pepperstone-account-type-toggle","standard")
+            for key,value in [("calc-symbol","USD_JPY"),("calc-sl-ticks","60"),("calc-risk","11"),("calc-tp-ticks","150")]:
+                change(key,value)
+            change("calc-target-mode","ticks","change")
+            wait_for("document.getElementById('calc-canonical-symbol').textContent.includes('USD_JPY')")
+            old = calculate()
+            assert not trace()
+            (channel/"switch").touch()
+            wait_until(lambda: not protocol.state().buttons_enabled)
+            with pytest.raises(controls.ProtocolError):
+                protocol.issue_command("market")
+            (channel/"switch").unlink()
+            wait_until(lambda: protocol.state().buttons_enabled)
+            change("calc-risk","11.50")
+            newer=calculate()
+            assert newer["plan_id"]!=old["plan_id"] and not trace()
+            with pytest.raises(controls.ProtocolError, match="displayed plan changed"):
+                protocol.displayed_plan_hash=old["plan_hash"]
+                protocol.issue_command("market")
+            controls.atomic_write_json(protocol.command_path, dict(action="market",attachment_id=ident.attachment_id,
+                command_id=old["plan_id"],created_at=int(time.time()),instance_id=ident.instance_id,
+                plan_hash=old["plan_hash"],protocol_version=1))
+            wait_until(lambda: (r:=protocol.state().result) and r.get("command_id")==old["plan_id"] and r["outcome"]=="blocked")
+            assert not trace()
+            market,_ = send("market","159.501","159.441","159.651")
+            click("calc-pepperstone-set")
+            wait_for("document.getElementById('calc-success').textContent.includes('Saved Pepperstone_Trader_')")
+            assert len(list(presets.glob("*.set")))==3
+            settle()
+            select("order-toggle","limit");change("calc-limit","159.360")
+            send("limit","159.360","159.300","159.510")
+            settle()
+            change("calc-pepperstone-strategy","ema_bounce","change")
+            change("calc-pepperstone-ema-period","13");change("calc-ema-offset-unit","points","change")
+            change("calc-ema-offset","5");select("pepperstone-account-type-toggle","razor")
+            ema,record = send("ema_bounce","159.306","159.246","159.456")
+            change("calc-pepperstone-strategy","trendline","change")
+            change("calc-pepperstone-trendline-name","Fixture Named Line")
+            click("calc-quote")
+            wait_for("document.getElementById('calc-quote-status').textContent.includes('pending ticket')")
+            flag=channel/"reconnect-ema";flag.touch();wait_until(lambda: not flag.exists())
+            assert trace()[-1].split("|")==record
+            flag=channel/"advance";flag.touch();wait_until(lambda: not flag.exists())
+            moved=trace()[-1].split("|")
+            assert moved[:1]==["MODIFY"] and moved[3:5]==record[3:5] and moved[5:]==["159.316","159.256","159.466"]
+            print("PRIVATE_SAME_TICKET",moved)
+            settle();select("pepperstone-account-type-toggle","standard")
+            (channel/"uncertain").touch()
+            send("trendline","159.320","159.260","159.470",expected_outcome="uncertain")
+            before = trace()
+            (channel/"reattach").touch()
+            wait_until(lambda: not (channel/"reattach").exists())
+            fresh = wait_until(lambda: (s if (s:=protocol.state().status) and s["attachment_id"]=="2345-2" else None))
+            assert not fresh["plan_id"] and "reconciled" in fresh["plan_reason"]
+            from uuid import uuid4
+            manual_id = str(uuid4())
+            controls.atomic_write_json(protocol.command_path,dict(action="market",attachment_id="2345-2",
+                command_id=manual_id,created_at=int(time.time()),instance_id=ident.instance_id,protocol_version=1))
+            blocked=wait_until(lambda: (r if (r:=protocol.state().result) and r["command_id"]==manual_id else None))
+            assert blocked["outcome"]=="blocked" and "reconciled" in blocked["reason"]
+            assert trace()==before and not list(downloads.iterdir())
+
+        try:
+            _exercise_pepperstone_calculator_page(tmp_path,pepperstone_weekend_reference,limit_fill=False,
+                                                  local_preset_save=exercise,trader_handoff=True)
+        finally:
+            root.destroy()
 
 
 def test_pepperstone_strategy_presets_in_edge(monkeypatch, tmp_path, pepperstone_weekend_reference):

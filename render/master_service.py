@@ -41,7 +41,7 @@ from dateutil.relativedelta import relativedelta
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Set, Tuple, Callable
 from urllib.parse import quote, unquote, urlparse
-from uuid import uuid4
+from uuid import UUID, uuid4
 from zoneinfo import ZoneInfo
 from shared import oanda_risk
 
@@ -30131,7 +30131,7 @@ CALCULATOR_TEMPLATE = """<!doctype html>
     </div>
   </div>
   <script src="/static/instrument_lookup.js"></script>
-  <script src="{{CALCULATOR_JS_URL}}" data-pepperstone-presets="{{PEPPERSTONE_PRESETS_FOLDER}}"></script>
+  <script src="{{CALCULATOR_JS_URL}}" data-pepperstone-presets="{{PEPPERSTONE_PRESETS_FOLDER}}" data-trader-handoff="{{TRADER_HANDOFF}}"></script>
 </body>
 </html>"""
 
@@ -30141,7 +30141,7 @@ async def merged_calculator_page() -> HTMLResponse:
     calc_js_version = quote(_calculator_js_fingerprint()["sha12"], safe="")
     page = CALCULATOR_TEMPLATE.replace("{{CALCULATOR_JS_URL}}", f"/static/calculator.js?v={calc_js_version}")
     folder = str(_PEPPERSTONE_PRESETS_FOLDER) if APP_PROFILE == "local" and os.name == "nt" else ""
-    page = page.replace("{{PEPPERSTONE_PRESETS_FOLDER}}", folder)
+    page = page.replace("{{PEPPERSTONE_PRESETS_FOLDER}}", folder).replace("{{TRADER_HANDOFF}}", "1" if folder else "")
     return HTMLResponse(page)
 
 
@@ -32363,6 +32363,128 @@ _PEPPERSTONE_PRESETS_FOLDER = Path(
 )
 
 
+_TRADER_COMMON = _PEPPERSTONE_PRESETS_FOLDER.parents[2] / "Common" / "Files"
+_TRADER_ID_FIELDS = ("instance_id", "attachment_id", "owner_id", "account_login", "account_server",
+                     "account_mode", "chart_id", "symbol", "terminal_pid", "terminal_creation_time")
+
+
+def _trader_generation_path():
+    terminal = _PEPPERSTONE_PRESETS_FOLDER.parents[1].name
+    return _TRADER_COMMON / f"LTT.Trader.{terminal}.latest"
+
+
+def _atomic_trader_file(path, data):
+    temporary = None
+    try:
+        with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as stream:
+            temporary = Path(stream.name)
+            stream.write(data)
+            stream.flush()
+            os.fsync(stream.fileno())
+        deadline = time.monotonic() + 2
+        while True:
+            try:
+                os.replace(temporary, path)
+                break
+            except PermissionError as exc:
+                # Windows can return ACCESS_DENIED while the EA holds its
+                # deny-delete plan or generation handle across dispatch.
+                if getattr(exc, "winerror", None) not in (5, 32, 33) or time.monotonic() >= deadline:
+                    raise
+                time.sleep(0.025)
+    finally:
+        if temporary:
+            temporary.unlink(missing_ok=True)
+
+
+def _start_trader_calculation(generation):
+    path = _trader_generation_path()
+    if path.exists() and int(path.read_bytes()) >= generation:
+        raise ValueError("Calculation already superseded.")
+    _atomic_trader_file(path, str(generation).encode("ascii"))
+
+
+def _trader_statuses():
+    # MT5 publishes status by replacing the previous snapshot. Retry a short
+    # sharing interval without dropping a chart from the ambiguity check.
+    deadline = time.monotonic() + 1
+    while True:
+        statuses = []
+        try:
+            for path in _TRADER_COMMON.glob("TraderControl.v1.*.status.json"):
+                if not re.fullmatch(r"TraderControl\.v1\.[0-9A-F]{16}\.status\.json", path.name):
+                    continue
+                status = json.loads(path.read_bytes())
+                if not isinstance(status, dict) or path.name != f"TraderControl.v1.{status.get('instance_id')}.status.json":
+                    raise ValueError(f"Incompatible Trader status in {path.name}.")
+                statuses.append(status)
+        except (ValueError, OSError) as exc:
+            if time.monotonic() >= deadline:
+                raise ValueError(f"Could not verify Trader attachment status: {exc}") from exc
+        else:
+            if statuses or time.monotonic() >= deadline:
+                return statuses
+        time.sleep(0.025)
+
+
+def _select_trader(statuses, snapshot):
+    symbol = snapshot.get("mt5_symbol")
+    if not symbol:
+        raise ValueError("The Trader export has no mapped MT5 symbol.")
+    root = str(_PEPPERSTONE_PRESETS_FOLDER.parents[1]).casefold()
+    candidates = [s for s in statuses if s.get("symbol") == symbol and s.get("account_mode") == snapshot["account"]
+                  and str(s.get("terminal_data_path", "")).casefold() == root]
+    if not candidates:
+        raise ValueError(f"No compatible {snapshot['account']} Trader attachment for {symbol}.")
+    now = time.time()
+    fresh = [s for s in candidates if type(s.get("updated_at")) is int and type(s.get("fresh_for_seconds")) is int
+             and -2 <= now - s["updated_at"] <= min(30, s["fresh_for_seconds"])
+             and s.get("connected") is True and s.get("control_ready") is True]
+    if len(fresh) != 1:
+        raise ValueError(f"Multiple matching charts for {symbol}." if fresh else f"Trader for {symbol} is stale or disconnected.")
+    status = fresh[0]
+    if (status.get("plan_protocol") != 1 or status.get("orders_enabled") is not True
+            or not all(status.get(k) for k in _TRADER_ID_FIELDS)
+            or not re.fullmatch(r"[0-9]+-[0-9]+", str(status["attachment_id"]))):
+        raise ValueError("Trader is incompatible or OrdersEnabled is off.")
+    return {k: status[k] for k in _TRADER_ID_FIELDS}
+
+
+def _handoff_preset(snapshot, prepared, context_id, poll):
+    if snapshot.get("handoff_error"):
+        raise ValueError(snapshot["handoff_error"])
+    statuses = _trader_statuses()
+    target = _select_trader(statuses, snapshot)
+    if target != snapshot.get("attachment"):
+        raise ValueError("Trader attachment changed. Calculate again.")
+    status = next(s for s in statuses if all(s.get(k) == v for k, v in target.items()))
+    plan_id = str(UUID(prepared["id"]))
+    action = snapshot["pepperstone_strategy"]
+    if action == "none":
+        action = snapshot["order_type"]
+    path = _TRADER_COMMON / f"TraderControl.v1.{target['instance_id']}.{target['attachment_id']}.plan"
+    generation = snapshot["handoff_started_ns"]
+    if int(_trader_generation_path().read_bytes()) != generation:
+        raise ValueError("This calculation has been superseded.")
+    if not re.fullmatch(r"[a-zA-Z0-9_-]{1,128}", context_id):
+        raise ValueError("Invalid calculation ID.")
+    lines = [str(generation), plan_id, context_id, action, *(str(target[k]) for k in _TRADER_ID_FIELDS),
+             str(int(snapshot["stored_at"] + _PEPPERSTONE_QUOTE_SNAPSHOT_TTL_SECONDS))]
+    header = "\r\n".join(lines) + "\r\n"
+    content = header.encode() + prepared["content"].replace(b"\n", b"\r\n")
+    previous = path.read_bytes() if path.exists() else b""
+    if previous != content:
+        if poll or (previous and int(previous.splitlines()[0]) >= generation):
+            raise ValueError("Trader plan was superseded. Calculate again.")
+        _atomic_trader_file(path, content)
+    acknowledged = (status.get("plan_id") == plan_id and status.get("plan_action") == action
+                    and status.get("plan_hash") == hashlib.sha256(content).hexdigest()
+                    and status.get("plan_context") == context_id)
+    reason = status.get("plan_reason") if status.get("plan_id") == plan_id else ""
+    return dict(acknowledged=acknowledged and not reason, reason=reason or "",
+                target=f"{target['account_server']} {target['account_login']} / {target['symbol']} / {action.upper()}")
+
+
 def _publish_pepperstone_preset(folder: Path, filename: str, content: bytes) -> Path:
     # On Windows rename is atomic in the same directory and fails if the target exists.
     temporary = None
@@ -32419,6 +32541,11 @@ def calculator_pepperstone_set_local(request: Request, payload: Dict[str, object
             else:
                 if prepared is None or publication_id != prepared["id"]:
                     raise HTTPException(status_code=409, detail="Prepared preset expired. Calculate again.")
+                if payload.get("handoff") in ("publish", "status"):
+                    if not snapshot.get("handoff_started_ns"):
+                        raise HTTPException(409, "Calculate a local Trader plan first.")
+                    if _trader_generation_path().read_bytes() != str(snapshot["handoff_started_ns"]).encode("ascii"):
+                        raise HTTPException(409, "This calculation has been superseded.")
                 if "saved_filename" not in prepared:
                     path = _publish_pepperstone_preset(folder, prepared["filename"], prepared["content"])
                     prepared["saved_filename"] = path.name
@@ -32428,6 +32555,11 @@ def calculator_pepperstone_set_local(request: Request, payload: Dict[str, object
                         if stream.read(len(prepared["content"]) + 1) != prepared["content"]:
                             raise HTTPException(status_code=409, detail="The saved preset was changed. Calculate again.")
                 result = {"filename": prepared["saved_filename"], "folder": str(folder)}
+                if payload.get("handoff") in ("publish", "status"):
+                    try:
+                        result.update(_handoff_preset(snapshot, prepared, context_id, payload["handoff"] == "status"))
+                    except (ValueError, OSError) as exc:
+                        result.update(acknowledged=False, reason=str(exc))
     except HTTPException as exc:
         raise HTTPException(status_code=exc.status_code, detail=f"{folder}: {exc.detail}") from exc
     except OSError as exc:
@@ -32483,6 +32615,23 @@ async def _calculator_quote_impl(request: Request, payload: Optional[Dict[str, o
                 "server": ("localhost", 80),
             }
         )
+    handoff_started_ns = time.time_ns()
+    handoff_statuses = None
+    if (not _commission_preview and isinstance(payload, dict) and payload.get("request_trader_handoff") is True
+            and APP_PROFILE == "local" and os.name == "nt"
+            and payload.get("asset") == "fx" and payload.get("broker") == "pepperstone"):
+        if (not request.client or request.client.host not in {"127.0.0.1", "::1"}
+                or request.url.hostname not in {"localhost", "127.0.0.1", "::1"}
+                or request.headers.get("origin") != str(request.base_url).rstrip("/")):
+            raise HTTPException(403, "Trader handoff requires the local Windows calculator.")
+        handoff_statuses = []
+        try:
+            with _PEPPERSTONE_QUOTE_SNAPSHOTS_LOCK:
+                _start_trader_calculation(handoff_started_ns)
+            handoff_statuses = _trader_statuses()
+            handoff_start_error = ""
+        except (OSError, ValueError) as exc:
+            handoff_start_error = str(exc)
     quote_started = time.perf_counter()
     timings_ms: Dict[str, Any] = {}
     last_dependency_started: Dict[str, Optional[str]] = {"name": None}
@@ -33683,6 +33832,15 @@ async def _calculator_quote_impl(request: Request, payload: Optional[Dict[str, o
                     quote_snapshot["stop_points"] = int(pepperstone_stop_conversion["points"])
                 if pepperstone_target_conversion is not None:
                     quote_snapshot["take_profit_points"] = int(pepperstone_target_conversion["points"])
+                if handoff_statuses is not None:
+                    quote_snapshot["handoff_started_ns"] = handoff_started_ns
+                    try:
+                        if handoff_start_error:
+                            raise ValueError(handoff_start_error)
+                        quote_snapshot["attachment"] = _select_trader(handoff_statuses, quote_snapshot)
+                    except ValueError as exc:
+                        quote_snapshot["handoff_error"] = str(exc)
+                    response_payload["trader_handoff"] = True
                 _store_pepperstone_quote_snapshot(calculation_context_id, quote_snapshot)
             if _include_trendline_snapshot:
                 response_payload["_trusted_trendline_quote"] = sizing_snapshot

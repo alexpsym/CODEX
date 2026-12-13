@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import time
 import uuid
 from dataclasses import dataclass
@@ -230,6 +231,9 @@ class TraderControlProtocol:
             return ControlState(False, False, "MT5 is not connected.", pending, status, result)
         if not status.get("orders_enabled"):
             return ControlState(True, False, "OrdersEnabled is false.", pending, status, result)
+        plan_reason = status.get("plan_reason")
+        if plan_reason:
+            return ControlState(True, False, str(plan_reason), pending, status, result)
         if pending:
             return ControlState(True, False, "A command is pending; repeated clicks are disabled.", pending, status, result)
         reason = str(status.get("reason") or "")
@@ -242,17 +246,39 @@ class TraderControlProtocol:
         state = self.state(current)
         if not state.buttons_enabled:
             raise ProtocolError(state.reason)
+        plan_id = (state.status or {}).get("plan_id") or None
+        if plan_id and action != state.status.get("plan_action"):
+            raise ProtocolError("The calculated plan requires a different action.")
+        plan_hash = (state.status or {}).get("plan_hash") if plan_id else None
+        if plan_id and (not isinstance(plan_hash, str) or not re.fullmatch(r"[0-9a-f]{64}", plan_hash)):
+            raise ProtocolError("The calculated plan has no valid acknowledgement.")
+        if (getattr(self, "displayed_plan_id", None) != plan_id
+                or getattr(self, "displayed_plan_hash", None) != plan_hash):
+            raise ProtocolError("The displayed plan changed. Review the current plan.")
         command = {
             "protocol_version": PROTOCOL_VERSION,
             "instance_id": self.identity.instance_id,
-            "command_id": str(uuid.uuid4()),
+            "command_id": plan_id or str(uuid.uuid4()),
             "action": action,
             "created_at": int(current),
         }
+        if plan_id:
+            command["plan_hash"] = state.status["plan_hash"]
         if self.identity.attachment_id:
             command["attachment_id"] = self.identity.attachment_id
-        atomic_write_json(self.command_path, command)
-        return command
+        deadline = time.monotonic() + 1
+        while True:
+            try:
+                atomic_write_json(self.command_path, command)
+                return command
+            except PermissionError as exc:
+                if getattr(exc, "winerror", None) not in (5, 32, 33) or time.monotonic() >= deadline:
+                    raise
+                time.sleep(.025)
+                latest = self.state()
+                if (not latest.buttons_enabled or (latest.status or {}).get("plan_id") != state.status.get("plan_id")
+                        or (latest.status or {}).get("plan_hash") != state.status.get("plan_hash")):
+                    raise ProtocolError("Trader status changed before the command could be published.") from exc
 
 
 class InstanceWindowGuard:
@@ -680,8 +706,8 @@ class TraderControlWindow:
             frame.rowconfigure(row, weight=1)
 
         guidance = (
-            "Use: load the calculated .set into Trader and leave the EA attached; enable the required "
-            "EA/MT5 permissions; wait for Connected | Orders enabled | Fresh. Choose only the matching "
+            "Calculate in local LTT or load a manual preset. Wait for a fresh connected status, "
+            "review the account and symbol, then choose the matching "
             "action, click once, then wait for its structured result. Loading or reloading a .set never submits an order.\n"
             "Market uses the configured side and a fresh Bid/Ask. Limit uses the configured standard-limit "
             "side and entry. Trendline uses the selected, configured, or sole valid chart trendline. EMA Bounce "
@@ -762,8 +788,15 @@ class TraderControlWindow:
         else:
             self.connection_var.set(f"{status_text} | Orders {orders} | {freshness} | {state.reason}")
             button_state = ["!disabled"] if state.buttons_enabled else ["disabled"]
-        for button in self.buttons:
-            button.state(button_state)
+        status = state.status or {}
+        plan_id, action = status.get("plan_id") or None, status.get("plan_action")
+        self.protocol.displayed_plan_id = plan_id
+        self.protocol.displayed_plan_hash = status.get("plan_hash") if plan_id else None
+        if plan_id:
+            self.connection_var.set(self.connection_var.get() + " | " + str(status.get("symbol", ""))
+                                    + " " + ACTION_LABELS.get(action, "") + " | " + str(status.get("plan_context", "")))
+        for name, button in zip(ACTIONS, self.buttons):
+            button.state(["disabled"] if plan_id and name != action else button_state)
 
         result = state.result
         if (result and result.get("instance_id") == self.protocol.identity.instance_id

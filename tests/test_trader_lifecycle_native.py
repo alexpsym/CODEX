@@ -60,7 +60,7 @@ void MaintainTrendlineLifecycle(string source,bool allowArm){}
     program += section("bool PersistTrendlineLifecycleRecord(", "bool IsTrendlinePendingIdentity(")
     program += section("bool CanConsumeLegacyPreflight(", "void CancelExactTrendlineLifecyclePending(").replace(
         "TerminalInfoInteger(", "FixtureConnected(").replace("HistorySelect(", "FixtureHistorySelect(").replace("HistoryOrdersTotal()", "FixtureHistoryTotal()")
-    program += section("void ExecuteDesktopTrendline(", "void HandleDesktopTraderCommand(").replace(
+    program += section("void ExecuteDesktopTrendline(", "string PlanAccountMode(").replace(
         "TerminalInfoInteger(", "FixtureConnected(").replace("PositionSelect(", "FixturePosition(").replace(
         "OrderSelect(", "FixtureOrder(").replace("OrderGetInteger(", "FixtureExpiration(")
     program = program.replace("FILE_COMMON", "0")
