@@ -2112,6 +2112,7 @@
   async function handoffTraderPlan(preset) {
     const endpoint = '/api/calculator/pepperstone-set/local';
     const current = () => state.pepperstoneSetPayload === preset;
+    let blockedReason = '';
     try {
       const prepared = await post(endpoint, preset);
       for (let attempt = 0; current() && attempt < 12; attempt++) {
@@ -2120,17 +2121,19 @@
           handoff: attempt ? 'status' : 'publish',
         });
         if (!current()) return;
-        if (status.reason) throw new Error(status.reason);
+        blockedReason = status.reason || '';
+        if (blockedReason && !status.recovering) throw new Error(blockedReason);
         if (status.acknowledged) {
-          setQuoteStatus(status.target + ' - Ready in Trader Controls');
+          setQuoteStatus(status.target + ' - Ready in Trader Controls' +
+            (status.reconciliation_note ? ' · ' + status.reconciliation_note : ''));
           return;
         }
-        setQuoteStatus(status.target + ' - Waiting for Trader');
+        setQuoteStatus(status.target + (status.recovering ? ' - Checking the previous market-closed rejection' : ' - Waiting for Trader'));
         await new Promise(resolve => setTimeout(resolve, 500));
       }
-      if (current()) throw new Error('Trader did not acknowledge the plan.');
+      if (current()) throw new Error(blockedReason || 'Trader did not acknowledge the plan.');
     } catch (err) {
-      if (current()) setQuoteStatus('Trader handoff: ' + err.message);
+      if (current()) setQuoteStatus('Quote calculated. Trader execution unavailable. ' + err.message);
     }
   }
 

@@ -22,31 +22,33 @@ def wait_until(read, seconds=20):
 
 
 @contextmanager
-def offline_trader(root, repo):
+def offline_trader(root, repo, *, source_override=None, nzdusd=False):
     install = Path(r"C:\Program Files\Pepperstone MetaTrader 5")
     files = root / "MQL5/Files"
     scripts = root / "MQL5/Scripts"
     files.mkdir(parents=True)
     scripts.mkdir()
     boundary = Path(__file__).with_name("trader_calculator_handoff_fixture.mqh").read_text()
-    source = (repo / "mt5-clone/MQL5/Experts/Trader.mq5").read_text(encoding="utf-8-sig")
+    source = source_override or (repo / "mt5-clone/MQL5/Experts/Trader.mq5").read_text(encoding="utf-8-sig")
     source = source[source.index("// -------------------- Strategy selection"):]
     # Keep real file serialization, digest, chart objects, lifecycle and order
     # preparation. Substitute the isolated account, broker properties and transport.
     imports = re.findall(r"\b(?:double|long|int|bool|string|ulong|datetime)\s+Fx(\w+)\(", boundary)
     names = {key: "Fx" + key for key in imports}
     names.update({key: "Unused" + key for key in ("OnInit", "OnDeinit", "OnTick", "OnChartEvent", "OnTimer")})
-    names.update({"FILE_COMMON": "0", "_Symbol": "fxSymbol", "_Point": "0.001", "_Digits": "3"})
+    names.update({"FILE_COMMON": "0", "_Symbol": "fxSymbol", "_Point": "fxPoint", "_Digits": "fxDigits"})
     source = re.sub(r"\b(?:" + "|".join(map(re.escape, names)) + r")\b", lambda m: names[m[0]], source)
     assert "#import" not in source and "#include" not in source and "OrderSend(" not in source
     driver = r"""
 void OnStart(){
  LoadManualInputs(activeSettings);
+ CONFIGURE_SYMBOL
  g_traderControlAccountLogin=fxLogin;g_traderControlAccountServer=FxAccountInfoString(ACCOUNT_SERVER);
  g_traderControlInstanceId=TraderControlInstanceId();g_traderControlOwnerId=TraderControlOwnerId();
  g_traderControlAttachment="1234-1";g_traderControlTerminalPid=77;g_traderControlTerminalCreationTime=777;
  g_traderControlReady=true;
  ObjectCreate(0,"Fixture Named Line",OBJ_TREND,0,fxBar-300,159.32,fxBar+300,159.32);
+ ObjectCreate(0,"H1 Trendline 51997",OBJ_TREND,0,fxBar-300,0.53808,fxBar+300,0.53808);
  ObjectCreate(0,"Wrong Line",OBJ_TREND,0,fxBar-300,159.34,fxBar+300,159.34);
  ObjectSetInteger(0,"Wrong Line",OBJPROP_SELECTED,true);
  ulong deadline=GetTickCount64()+180000;
@@ -69,10 +71,13 @@ void OnStart(){
     }
     if(FileIsExist("reattach")){
        LoadManualInputs(activeSettings);handoffSeen=false;offeredReason="";offeredId="";offeredHash="";
-       activePlanId="";activePlanHash="";g_traderControlAttachment="2345-2";
+       offeredContext="";offeredAction="";activePlanId="";activePlanHash="";g_trendName="";
+       g_portablePresetActionActivated=false;
+       g_traderControlAttachment=g_traderControlAttachment=="1234-1"?"2345-2":"3456-3";
        FileDelete("reattach");
     }
     fxLogin=FileIsExist("switch")?333:222;
+    RECONCILE_ACTION
     int guard=INVALID_HANDLE,plan=ReadOfferedPlan(guard);
     WriteDesktopTraderStatus();
     HandleDesktopTraderCommand();
@@ -83,6 +88,12 @@ void OnStart(){
  TerminalClose(1);
 }
 """
+    driver = driver.replace("RECONCILE_ACTION",
+                            "RefreshDesktopReconciliation();" if "void RefreshDesktopReconciliation(" in source else "")
+    driver = driver.replace("CONFIGURE_SYMBOL", (
+        'fxSymbol="NZDUSD.a";fxPoint=0.00001;fxDigits=5;fxBid=0.53818;fxAsk=0.53832;fxTickValue=1.53;'
+        if nzdusd else ""
+    ))
     script = scripts / "Handoff.mq5"
     script.write_text("#property strict\n" + boundary + source + driver, encoding="utf-8")
     compiler = subprocess.run([str(install/"MetaEditor64.exe"), "/compile:"+str(script), "/log"], timeout=90)

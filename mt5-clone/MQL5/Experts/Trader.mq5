@@ -1,6 +1,6 @@
 #property strict
 #property description "Trader EA: trendline/standard limits, EMA bounce, and token-gated one-shot standard market execution. SL/TP accept legacy MT5 points or validated portable price distances, with optional AutoTP NetRR."
-#property version   "2.60"
+#property version   "2.61"
 
 #include <Trade/Trade.mqh>
 CTrade trade;
@@ -288,7 +288,7 @@ int hSlow  = INVALID_HANDLE;
 int hTrend = INVALID_HANDLE;
 
 string EA_COMMENT = "Trader";
-string EA_VERSION = "2.60";
+string EA_VERSION = "2.61";
 
 void Dbg(const string msg){ if(Debug) Print(EA_COMMENT, ": ", msg); }
 bool PlaceOrReplacePendingLimitAtEntry(const bool isBuyLimit,
@@ -2876,7 +2876,11 @@ struct DesktopTraderResult
    string reason;
    uint   retcode;
    ulong  ticket;
+   string orderComment;
 };
+
+string desktopReconciliationNote = "";
+string desktopReconciliationWhy = "";
 
 int SafeTraderControlRefreshMs()
 {
@@ -2895,6 +2899,8 @@ string TraderControlCommandFile(){ return TraderControlNamespace() + ".command.j
 string TraderControlResultFile(){ return TraderControlNamespace() + ".result.json"; }
 string TraderControlGateFile(){ return TraderControlNamespace() + ".command-gate.lck"; }
 string TraderControlActiveTrendlineFile(){ return TraderControlNamespace() + ".active-trendline.txt"; }
+string TraderControlInFlightFile(){ return TraderControlNamespace() + ".in-flight"; }
+string DesktopOutcomeFile(const string id){ return TraderControlNamespace() + ".outcome." + id + ".txt"; }
 string TraderControlConsumedFile(const string commandId)
 {
    return TraderControlNamespace() + ".consumed." + commandId + ".json";
@@ -3114,8 +3120,10 @@ bool WriteDesktopTraderStatus()
    payload += "\"connected\":" + (TerminalInfoInteger(TERMINAL_CONNECTED) ? "true" : "false") + ",";
    payload += "\"control_ready\":" + (g_traderControlReady && TraderControlAccountMatches() ? "true" : "false") + ",";
    payload += "\"plan_protocol\":1,\"plan_id\":\""+JsonEscape(offeredId)+"\",\"plan_action\":\""+JsonEscape(offeredAction)+"\",";
-   string reason=FileIsExist(TraderControlNamespace()+".in-flight",FILE_COMMON) ?
-                 "A previous Trader action needs its broker outcome reconciled." : offeredReason;
+   string reason=FileIsExist(TraderControlInFlightFile(),FILE_COMMON) ? DesktopReconciliationBlock() : offeredReason;
+   payload += "\"reconciliation_note\":\""+JsonEscape(desktopReconciliationNote)+"\",";
+   payload += "\"reconciliation_id\":\""+JsonEscape(ReadDesktopRecord(TraderControlInFlightFile(),64))+"\",";
+   payload += "\"reconciliation_protocol\":1,";
    payload += "\"plan_context\":\""+JsonEscape(offeredContext)+"\",\"plan_hash\":\""+offeredHash+"\",\"plan_reason\":\""+JsonEscape(reason)+"\",";
    payload += "\"terminal_data_path\":\""+JsonEscape(TerminalInfoString(TERMINAL_DATA_PATH))+"\",\"account_mode\":\""+PlanAccountMode()+"\",";
    payload += "\"ea_version\":\"" + EA_VERSION + "\",";
@@ -3256,6 +3264,11 @@ bool ReadDesktopTraderCommand(DesktopTraderCommand &command, string &why)
       !ReadDesktopJsonString(payload, "instance_id", command.instanceId) ||
       !ReadDesktopJsonLong(payload, "protocol_version", protocol))
    { why = "Malformed desktop command JSON."; return false; }
+   // A reattachment must not overwrite the original result with a parser,
+   // stale-attachment or replay rejection for a command already consumed.
+   if(command.instanceId == g_traderControlInstanceId && IsDesktopCommandIdValid(command.commandId) &&
+      FileIsExist(TraderControlConsumedFile(command.commandId),FILE_COMMON))
+   { why=""; return false; }
    string canonical = "{\"action\":\"" + command.action + "\",\"attachment_id\":\"" + attachment + "\",\"command_id\":\"" +
                       command.commandId + "\",\"created_at\":" + (string)created +
                       ",\"instance_id\":\"" + command.instanceId +
@@ -3279,9 +3292,6 @@ bool ReadDesktopTraderCommand(DesktopTraderCommand &command, string &why)
    { why = "Desktop command instance identity mismatch."; return false; }
    if(!IsDesktopCommandIdValid(command.commandId))
    { why = "Desktop command ID is not a valid UUIDv4."; return false; }
-   // Polling a consumed command must leave its original result visible.
-   if(handoffSeen && FileIsExist(TraderControlConsumedFile(command.commandId),FILE_COMMON))
-   { why=""; return false; }
    if(handoffSeen && (offeredReason!="" || command.commandId!=offeredId || command.action!=offeredAction))
    { why=offeredReason!=""?offeredReason:"Command does not match the current calculated plan."; return false; }
    if(!IsDesktopActionAllowed(command.action))
@@ -3314,23 +3324,18 @@ bool ConsumeDesktopTraderCommand(const DesktopTraderCommand &command,
                                  bool &alreadyConsumed, string &why)
 {
    alreadyConsumed = false;
-   int gate = INVALID_HANDLE;
-   if(!AcquireDesktopCommandGate(gate, why)) return false;
    string marker = TraderControlConsumedFile(command.commandId);
    if(FileIsExist(marker, FILE_COMMON))
    {
       alreadyConsumed = true;
       why = "Command ID was already consumed; replay rejected.";
-      FileClose(gate);
       return false;
    }
    string payload = "{\"command_id\":\"" + command.commandId +
                     "\",\"consumed_at\":" + IntegerToString((long)TimeGMT()) +
                     ",\"instance_id\":\"" + g_traderControlInstanceId +
                     "\",\"protocol_version\":" + IntegerToString(TRADER_CONTROL_PROTOCOL_VERSION) + "}";
-   bool stored = WriteVerifiedCommonText(marker, payload, why);
-   FileClose(gate);
-   return stored;
+   return WriteVerifiedCommonText(marker, payload, why);
 }
 
 bool WriteDesktopTraderResult(const DesktopTraderResult &result)
@@ -3347,9 +3352,175 @@ bool WriteDesktopTraderResult(const DesktopTraderResult &result)
    payload += "\"ticket\":" + (string)result.ticket + ",";
    payload += "\"updated_at\":" + IntegerToString((long)TimeGMT()) + "}";
    string why = "";
-   if(WriteVerifiedCommonText(TraderControlResultFile(), payload, why)) return true;
+   if(PublishVerifiedCommonSnapshot(TraderControlResultFile(), payload, why)) return true;
    Print(EA_COMMENT, ": desktop result write failed: ", why);
    return false;
+}
+
+
+string ReadDesktopRecord(const string path, const ulong limit)
+{
+   int file=FileOpen(path,FILE_READ|FILE_TXT|FILE_ANSI|FILE_COMMON|FILE_SHARE_READ);
+   if(file==INVALID_HANDLE) return "";
+   ulong size=FileSize(file);
+   string text=size>0 && size<=limit ? FileReadString(file,(int)size) : "";
+   FileClose(file);
+   return text;
+}
+
+bool ReadConsumedDesktopCommand(const string id, long &when)
+{
+   if(!IsDesktopCommandIdValid(id)) return false;
+   string text=ReadDesktopRecord(TraderControlConsumedFile(id),512);
+   if(!ReadDesktopJsonLong(text,"consumed_at",when) || when<=0) return false;
+   return text=="{\"command_id\":\""+id+"\",\"consumed_at\":"+(string)when+
+                ",\"instance_id\":\""+g_traderControlInstanceId+"\",\"protocol_version\":1}";
+}
+
+// Market closed can be transient for strategy scheduling and still be a
+// conclusive rejection of a single desktop request.
+bool DefiniteDesktopRejection(const uint code)
+{
+   return code==TRADE_RETCODE_MARKET_CLOSED || IsDefinitePendingRejectionRetcode(code);
+}
+
+bool DesktopOrderIdentity(const string symbol,const long magic,const string comment,const string expected)
+{
+   return symbol==_Symbol && magic==MagicNumber && comment==expected;
+}
+
+bool NoDesktopAcceptanceEvidence(const string comment,string &why)
+{
+   if(comment=="" || comment=="-" || !TraderControlAccountMatches() || !TerminalInfoInteger(TERMINAL_CONNECTED))
+   { why="Exact broker identity or connection is unavailable."; return false; }
+   int orders=OrdersTotal(), positions=PositionsTotal();
+   for(int i=orders-1;i>=0;i--)
+   {
+      if(OrderGetTicket(i)==0) { why="Could not read a current order."; return false; }
+      ResetLastError();
+      string symbol=OrderGetString(ORDER_SYMBOL), notes=OrderGetString(ORDER_COMMENT);
+      long magic=OrderGetInteger(ORDER_MAGIC);
+      if(symbol=="" || GetLastError()!=0) { why="Could not read current order identity."; return false; }
+      if(DesktopOrderIdentity(symbol,magic,notes,comment))
+      { why="A matching current order contradicts the rejection."; return false; }
+   }
+   for(int i=positions-1;i>=0;i--)
+   {
+      string symbol=PositionGetSymbol(i);
+      if(symbol=="") { why="Could not read a current position."; return false; }
+      if(symbol!=_Symbol) continue;
+      ResetLastError();
+      long magic=PositionGetInteger(POSITION_MAGIC);
+      string notes=PositionGetString(POSITION_COMMENT);
+      if(GetLastError()!=0) { why="Could not read current position identity."; return false; }
+      if(DesktopOrderIdentity(symbol,magic,notes,comment))
+      { why="A matching current position contradicts the rejection."; return false; }
+   }
+   if(!HistorySelect(0,TimeCurrent()))
+   { why="Could not inspect broker order and deal history."; return false; }
+   for(int i=HistoryOrdersTotal()-1;i>=0;i--)
+   {
+      ulong ticket=HistoryOrderGetTicket(i);
+      if(ticket==0) { why="Could not read a broker history order."; return false; }
+      ResetLastError();
+      string symbol=HistoryOrderGetString(ticket,ORDER_SYMBOL), notes=HistoryOrderGetString(ticket,ORDER_COMMENT);
+      long magic=HistoryOrderGetInteger(ticket,ORDER_MAGIC), state=HistoryOrderGetInteger(ticket,ORDER_STATE);
+      if(symbol=="" || GetLastError()!=0) { why="Could not read broker order history identity."; return false; }
+      if(DesktopOrderIdentity(symbol,magic,notes,comment) && state!=ORDER_STATE_REJECTED)
+      { why="Matching order history contradicts the rejection."; return false; }
+   }
+   for(int i=HistoryDealsTotal()-1;i>=0;i--)
+   {
+      ulong ticket=HistoryDealGetTicket(i);
+      if(ticket==0) { why="Could not read a broker history deal."; return false; }
+      ResetLastError();
+      string symbol=HistoryDealGetString(ticket,DEAL_SYMBOL), notes=HistoryDealGetString(ticket,DEAL_COMMENT);
+      long magic=HistoryDealGetInteger(ticket,DEAL_MAGIC);
+      if(GetLastError()!=0) { why="Could not read broker deal history identity."; return false; }
+      if(DesktopOrderIdentity(symbol,magic,notes,comment))
+      { why="Matching deal history contradicts the rejection."; return false; }
+   }
+   if(orders!=OrdersTotal() || positions!=PositionsTotal() || !TraderControlAccountMatches())
+   { why="Broker account or active orders changed during reconciliation."; return false; }
+   why="";
+   return true;
+}
+
+string DesktopReconciliationBlock()
+{
+   string id=ReadDesktopRecord(TraderControlInFlightFile(),64), command=ReadDesktopRecord(TraderControlCommandFile(),1024);
+   string previous=ReadDesktopRecord(TraderControlResultFile(),2048), action="", found="", outcome="";
+   long code=0,ticket=0;
+   if(!IsDesktopCommandIdValid(id))
+      return "Execution blocked: unreadable Trader reservation. Keep the marker and inspect FILE_COMMON and the MT5 Experts log.";
+   string detail="Trader action "+id;
+   if(ReadDesktopJsonString(command,"command_id",found) && found==id &&
+      ReadDesktopJsonString(command,"action",action) && IsDesktopActionAllowed(action)) detail=action+" "+id;
+   if(ReadDesktopJsonString(previous,"command_id",found) && found==id &&
+      ReadDesktopJsonString(previous,"outcome",outcome) && outcome=="uncertain" &&
+      ReadDesktopJsonLong(previous,"retcode",code) && ReadDesktopJsonLong(previous,"ticket",ticket))
+      detail+=" (retcode "+(string)code+", ticket "+(string)ticket+")";
+   return "Execution blocked: "+detail+" needs its broker outcome reconciled. "+desktopReconciliationWhy+
+          " Check MT5 orders, positions and account history before another click.";
+}
+
+bool PublishDesktopOutcome(const DesktopTraderResult &result)
+{
+   const string stamp="TraderDesktopOutcome1|"+g_traderControlOwnerId+"|"+result.commandId+"|"+
+                      result.action+"|"+result.outcome+"|"+(string)result.retcode+"|"+
+                      (string)result.ticket+"|"+(result.orderComment=="" ? "-" : result.orderComment);
+   string why;
+   if(FileIsExist(DesktopOutcomeFile(result.commandId),FILE_COMMON))
+      return VerifyCommonText(DesktopOutcomeFile(result.commandId),stamp,why);
+   if(PublishVerifiedCommonSnapshot(DesktopOutcomeFile(result.commandId),stamp,why)) return true;
+   Print(EA_COMMENT,": could not durably record desktop outcome ",result.commandId,": ",why);
+   return false;
+}
+
+bool ReconcileLegacyDesktopRejection(const string id,const long consumedAt,string &why);
+bool ConsumeRejectedTrendline(const string id,const string comment,string &why);
+
+// Called under the command gate. The replaceable result.json and absence
+// of a live order by themselves cannot prove the outcome of a submission.
+void ReconcileDesktopAction()
+{
+   if(!TraderControlAccountMatches() || !FileIsExist(TraderControlInFlightFile(),FILE_COMMON)) return;
+   desktopReconciliationWhy="";
+   string id=ReadDesktopRecord(TraderControlInFlightFile(),64), why="";
+   long consumedAt=0;
+   if(!ReadConsumedDesktopCommand(id,consumedAt)) return;
+   string row=ReadDesktopRecord(DesktopOutcomeFile(id),512), fields[];
+   if(row=="")
+   {
+      if(FileIsExist(DesktopOutcomeFile(id),FILE_COMMON) ||
+         !ReconcileLegacyDesktopRejection(id,consumedAt,why))
+      { desktopReconciliationWhy=why; return; }
+      row=ReadDesktopRecord(DesktopOutcomeFile(id),512);
+   }
+   long retcode=0,ticket=0;
+   if(StringSplit(row,'|',fields)!=8 || fields[0]!="TraderDesktopOutcome1" ||
+      fields[1]!=g_traderControlOwnerId || fields[2]!=id || !IsDesktopActionAllowed(fields[3]) ||
+      !ParseNonnegativeLongStrict(fields[5],retcode) || retcode>65535 ||
+      !ParseNonnegativeLongStrict(fields[6],ticket)) return;
+   string outcome=fields[4];
+   if(outcome=="rejected")
+   {
+      if(ticket!=0 || !DefiniteDesktopRejection((uint)retcode) ||
+         !NoDesktopAcceptanceEvidence(fields[7],why))
+      { desktopReconciliationWhy=why; return; }
+      if(fields[3]=="trendline" && !ConsumeRejectedTrendline(id,fields[7],why))
+      { desktopReconciliationWhy=why; return; }
+   }
+   else if(outcome=="accepted")
+   { if(!IsTradePlacementAccepted((uint)retcode) || ticket==0) return; }
+   else if(outcome!="blocked" || retcode!=0) return;
+   if(!VerifyCommonText(TraderControlInFlightFile(),id,why) ||
+      (!FileDelete(TraderControlInFlightFile(),FILE_COMMON) && FileIsExist(TraderControlInFlightFile(),FILE_COMMON)))
+   { desktopReconciliationWhy="The verified disposition is saved, but the reservation file could not be released."; return; }
+   if(outcome=="rejected")
+      desktopReconciliationNote=fields[3]+" rejected"+(retcode==TRADE_RETCODE_MARKET_CLOSED ? " (market closed, 10018)." :
+                               " (retcode "+(string)retcode+").")+" The old action will not retry. Calculate a fresh plan.";
+   Print(EA_COMMENT,": reconciled desktop ",fields[3]," ",id," as ",outcome," retcode=",retcode," ticket=",ticket);
 }
 
 void SetDesktopResult(DesktopTraderResult &result, const string outcome,
@@ -3369,6 +3540,20 @@ bool DesktopOneTradeBlock(string &why, ulong &ticket)
    { ticket = (ulong)PositionGetInteger(POSITION_TICKET); why = "An open position already exists for this symbol."; return true; }
    if(HasBlockingPendingOrderForMarket(ticket))
    { why = "A same-symbol/same-magic pending order already exists."; return true; }
+   return false;
+}
+
+bool ObservableDesktopMarketTicket(const ulong order,const ulong deal,const string comment)
+{
+   if(order>0 && OrderSelect(order))
+      return DesktopOrderIdentity(OrderGetString(ORDER_SYMBOL),OrderGetInteger(ORDER_MAGIC),
+                                  OrderGetString(ORDER_COMMENT),comment);
+   if(deal>0 && HistoryDealSelect(deal) &&
+      DesktopOrderIdentity(HistoryDealGetString(deal,DEAL_SYMBOL),HistoryDealGetInteger(deal,DEAL_MAGIC),
+                           HistoryDealGetString(deal,DEAL_COMMENT),comment)) return true;
+   if(order>0 && HistoryOrderSelect(order) && HistoryOrderGetInteger(order,ORDER_STATE)!=ORDER_STATE_REJECTED)
+      return DesktopOrderIdentity(HistoryOrderGetString(order,ORDER_SYMBOL),HistoryOrderGetInteger(order,ORDER_MAGIC),
+                                  HistoryOrderGetString(order,ORDER_COMMENT),comment);
    return false;
 }
 
@@ -3407,6 +3592,7 @@ void ExecuteDesktopMarket(const string commandId, DesktopTraderResult &result)
       ? "Automatic risk buffer selected " + IntegerToString(chosenRiskBuffer) + " MT5 points. "
       : "";
    string comment = "TDM:" + ShortStableFingerprint(commandId);
+   result.orderComment=comment;
    bool sendOk = isBuy
       ? trade.Buy(volume, _Symbol, 0.0, sl, tp, comment)
       : trade.Sell(volume, _Symbol, 0.0, sl, tp, comment);
@@ -3414,12 +3600,13 @@ void ExecuteDesktopMarket(const string commandId, DesktopTraderResult &result)
    ulong order = (ulong)trade.ResultOrder();
    ulong deal = (ulong)trade.ResultDeal();
    ulong ticket = order > 0 ? order : deal;
-   if(sendOk && IsTradePlacementAccepted(retcode) && ticket > 0)
+   if(sendOk && IsTradePlacementAccepted(retcode) && ticket > 0 && ObservableDesktopMarketTicket(order,deal,comment))
    { SetDesktopResult(result, "accepted", automaticBufferNote + "Broker accepted the one-shot desktop market request.", retcode, ticket); return; }
-   if(IsDefinitePendingRejectionRetcode(retcode) && ticket == 0)
-      SetDesktopResult(result, "rejected", automaticBufferNote + trade.ResultRetcodeDescription(), retcode, 0);
+   if(DefiniteDesktopRejection(retcode) && ticket == 0)
+      SetDesktopResult(result, "rejected", automaticBufferNote + trade.ResultRetcodeDescription()+
+                       ". No order placed. Calculate a fresh plan.", retcode, 0);
    else
-      SetDesktopResult(result, "uncertain", automaticBufferNote + "Market request outcome is not conclusively accepted or rejected; no retry will occur. " + trade.ResultRetcodeDescription(), retcode, ticket);
+      SetDesktopResult(result, "uncertain", automaticBufferNote + "Market request has no confirmed matching broker record; no retry will occur. " + trade.ResultRetcodeDescription(), retcode, ticket);
 }
 
 void ExecuteDesktopPendingAtEntry(const bool isBuyLimit, const double entry,
@@ -3430,16 +3617,19 @@ void ExecuteDesktopPendingAtEntry(const bool isBuyLimit, const double entry,
    if(DesktopOneTradeBlock(why, blocking))
    { SetDesktopResult(result, "blocked", why, 0, blocking); return; }
    ResetTrendlinePlacementMetadata();
+   result.orderComment=comment;
    bool placed = PlaceOrReplacePendingLimitAtEntry(isBuyLimit, entry, false, comment, why);
    uint retcode = g_lastPendingBrokerAttempted ? trade.ResultRetcode() : 0;
    ulong ticket = g_lastPendingBrokerAttempted ? (ulong)trade.ResultOrder() : 0;
+   if(ticket==0 && g_lastPendingBrokerAttempted) ticket=trade.ResultDeal();
    if(placed && g_ticket > 0)
    { SetDesktopResult(result, "accepted", "Broker accepted and exposed the one-shot pending order.", retcode, g_ticket); return; }
    if(!g_lastPendingBrokerAttempted)
    { SetDesktopResult(result, "blocked", why); return; }
-   if(g_lastPendingAcceptanceMismatch || ticket > 0 || !IsDefinitePendingRejectionRetcode(retcode))
+   if(g_lastPendingAcceptanceMismatch || ticket > 0 || !DefiniteDesktopRejection(retcode))
    { SetDesktopResult(result, "uncertain", why + " No retry will occur.", retcode, ticket); return; }
-   SetDesktopResult(result, "rejected", why, retcode, 0);
+   SetDesktopResult(result, "rejected", trade.ResultRetcodeDescription()+
+                    " ("+(string)retcode+"). No order placed. Calculate a fresh plan.", retcode, 0);
 }
 
 void ExecuteDesktopLimit(DesktopTraderResult &result)
@@ -3769,6 +3959,7 @@ void LoadDesktopActiveTrendline()
 
 void MaintainDesktopTrendlineLifecycle(const string source)
 {
+   if(FileIsExist(TraderControlInFlightFile(),FILE_COMMON)) return;
    if(UsePriceDistanceInputs && !g_portablePresetActionActivated) return;
    if(g_trendName == "") return;
    if(!OrdersEnabled || !TrendlineExists(g_trendName))
@@ -3834,13 +4025,15 @@ void ExecuteDesktopTrendline(DesktopTraderResult &result)
    armed.expiration = 0;
    armed.orderType = (Direction == TL_BUY_LIMIT ? ORDER_TYPE_BUY_LIMIT : ORDER_TYPE_SELL_LIMIT);
    armed.orderComment = TrendlineOrderComment(generation);
+   result.orderComment=armed.orderComment;
    if(!PersistTrendlineLifecycleRecord(record, armed, why))
-   { SetDesktopResult(result, "blocked", why); return; }
+   { SetDesktopResult(result, "uncertain", "Could not verify the trendline reservation; no request was sent. "+why); return; }
 
    ResetTrendlinePlacementMetadata();
    bool placed = PlacePendingTrendlineGeneration(generation);
    uint retcode = g_lastPendingBrokerAttempted ? trade.ResultRetcode() : 0;
    ulong resultTicket = g_lastPendingBrokerAttempted ? (ulong)trade.ResultOrder() : 0;
+   if(resultTicket==0 && g_lastPendingBrokerAttempted) resultTicket=trade.ResultDeal();
    if(placed && g_ticket > 0)
    {
       TrendlineLifecycleRecord working = armed;
@@ -3852,19 +4045,22 @@ void ExecuteDesktopTrendline(DesktopTraderResult &result)
       return;
    }
    if(g_lastPendingAcceptanceMismatch || resultTicket > 0 ||
-      (g_lastPendingBrokerAttempted && !IsDefinitePendingRejectionRetcode(retcode)))
-   { SetDesktopResult(result, "uncertain", "Trendline request outcome is ambiguous; lifecycle remains reserved and no retry will occur.", retcode, resultTicket); return; }
+      (g_lastPendingBrokerAttempted && !DefiniteDesktopRejection(retcode)))
+   { SetDesktopResult(result, "uncertain", "Trendline request outcome is ambiguous; lifecycle remains reserved and no retry will occur. "+why, retcode, resultTicket); return; }
+   if(g_lastPendingBrokerAttempted)
+   {
+      // Save the server's negative reply before changing the lifecycle.
+      // Reconciliation consumes this exact generation, including after reattachment.
+      SetDesktopResult(result, "rejected", trade.ResultRetcodeDescription()+
+                       " ("+(string)retcode+"). No order placed. Calculate a fresh plan.", retcode, 0);
+      return;
+   }
 
    TrendlineLifecycleRecord consumed = armed;
    consumed.working = false;
    if(!PersistTrendlineLifecycleRecord(armed, consumed, why))
    { SetDesktopResult(result, "uncertain", "Placement failed and consumed-state persistence also failed: " + why, retcode, 0); return; }
-   if(!g_lastPendingBrokerAttempted)
-      SetDesktopResult(result, "blocked", "Trendline placement preflight failed; this generation is consumed.");
-   else if(IsDefinitePendingRejectionRetcode(retcode))
-      SetDesktopResult(result, "rejected", trade.ResultRetcodeDescription(), retcode, 0);
-   else
-      SetDesktopResult(result, "uncertain", "Trendline request was not accepted; generation is consumed and no retry will occur.", retcode, 0);
+   SetDesktopResult(result, "blocked", "Trendline placement preflight failed; this generation is consumed.");
 }
 
 string PlanAccountMode()
@@ -4038,8 +4234,8 @@ int ReadOfferedPlan(int &generationHandle)
    { offeredReason="Trader attachment or account changed."; return h; }
    if(TimeGMT()>=expires) { offeredReason="Plan expired. Calculate again."; return h; }
    if(!DecodePlanSettings(lines,15,offeredSettings,offeredAction)) return h;
-   if(FileIsExist(TraderControlNamespace()+".in-flight",FILE_COMMON))
-   { offeredReason="A previous Trader action needs its broker outcome reconciled."; return h; }
+   if(FileIsExist(TraderControlInFlightFile(),FILE_COMMON))
+   { offeredReason=DesktopReconciliationBlock(); return h; }
    if(FileIsExist(TraderControlConsumedFile(offeredId),FILE_COMMON))
    { offeredReason="This plan has already been used."; return h; }
    ulong ticket=0; string why="";
@@ -4081,6 +4277,79 @@ bool RestoreTrackedPlan(const string id,const string expectedHash,const string a
    return true;
 }
 
+
+
+bool ConsumeRejectedTrendline(const string id,const string comment,string &why)
+{
+   string origin=ReadDesktopRecord(TraderControlActiveTrendlineFile(),512), fields[];
+   if(origin=="") { why="The rejected trendline has no retained line identity."; return false; }
+   DesktopPlanSettings savedSettings=activeSettings;
+   string savedId=activePlanId,savedHash=activePlanHash,savedLine=g_trendName;
+   if(StringFind(origin,"LTTPLAN ")==0)
+   {
+      if(StringSplit(origin,' ',fields)!=3 || fields[1]!=id || !RestoreTrackedPlan(id,fields[2],"trendline"))
+      { why="The rejected command's accepted trendline plan could not be verified."; return false; }
+      g_trendName=TrendlineObjectName;
+   }
+   else g_trendName=origin;
+   TrendlineLifecycleRecord record;
+   bool verified=LoadTrendlineLifecycleRecord(record,why) && record.exists && !record.legacyPreflight &&
+                 !record.replacing && record.ticket==0 && record.expiration==0 &&
+                 record.generation==record.blockedGeneration && record.orderComment==comment &&
+                 comment==TrendlineOrderComment(record.generation);
+   if(verified && record.working)
+   {
+      TrendlineLifecycleRecord consumed=record;
+      consumed.working=false;
+      verified=PersistTrendlineLifecycleRecord(record,consumed,why);
+   }
+   activeSettings=savedSettings;
+   activePlanId=savedId; activePlanHash=savedHash; g_trendName=savedLine;
+   trade.SetDeviationInPoints(SlippagePoints);
+   if(!verified && why=="") why="The retained trendline generation could not be verified as the rejected reservation.";
+   return verified;
+}
+
+bool ReconcileLegacyDesktopRejection(const string id,const long consumedAt,string &why)
+{
+   string filename=TraderControlNamespace()+".legacy-reject."+id+".txt", f[];
+   string proof=ReadDesktopRecord(filename,512);
+   if(StringSplit(proof,'|',f)!=8 || f[0]!="TraderLegacyMarketClosed1" ||
+      f[1]!=id || f[2]!=g_traderControlOwnerId || StringLen(f[3])!=64 ||
+      f[4]!=(string)consumedAt ||
+      !VerifyCommonText(TraderControlActiveTrendlineFile(),"LTTPLAN "+id+" "+f[3],why)) return false;
+   long generation=0, type=0;
+   if(!ParseNonnegativeLongStrict(f[6],generation) || generation<=0 ||
+      !ParseNonnegativeLongStrict(f[7],type) ||
+      (type!=ORDER_TYPE_BUY_LIMIT && type!=ORDER_TYPE_SELL_LIMIT)) return false;
+
+   // Bind the broker proof to the original plan, not the next offered line
+   // or settings on a reattached chart.
+   DesktopPlanSettings savedSettings=activeSettings;
+   string savedId=activePlanId, savedHash=activePlanHash, savedLine=g_trendName;
+   if(!RestoreTrackedPlan(id,f[3],"trendline")) return false;
+   g_trendName=TrendlineObjectName;
+   TrendlineLifecycleRecord record;
+   bool owned=RequireNamedTrendline && g_trendName!="" && f[5]==TrendlineLifecycleFingerprint() &&
+      LoadTrendlineLifecycleRecord(record,why) && record.exists && !record.legacyPreflight &&
+      !record.replacing && record.ticket==0 && record.expiration==0 && record.generation==generation &&
+      record.blockedGeneration==generation && record.orderType==type &&
+      record.orderComment==TrendlineOrderComment(generation) &&
+      NoDesktopAcceptanceEvidence(record.orderComment,why);
+   activeSettings=savedSettings;
+   activePlanId=savedId; activePlanHash=savedHash; g_trendName=savedLine;
+   trade.SetDeviationInPoints(SlippagePoints);
+   if(!owned) return false;
+
+   DesktopTraderResult result;
+   result.commandId=id; result.action="trendline"; result.orderComment=record.orderComment;
+   SetDesktopResult(result,"rejected","Verified MT5 logs show market closed (10018), without a broker ticket. Calculate a fresh plan.",
+                    TRADE_RETCODE_MARKET_CLOSED);
+   if(!PublishDesktopOutcome(result)) return false;
+   WriteDesktopTraderResult(result);
+   return true;
+}
+
 bool ActivateOfferedPlan(string &why)
 {
    if(!handoffSeen) return true;
@@ -4105,31 +4374,9 @@ bool ActivateOfferedPlan(string &why)
    return true;
 }
 
-void HandleDesktopTraderCommand()
+void DispatchDesktopTraderCommand(const DesktopTraderCommand &command)
 {
-   if(!UseDesktopTraderControls || !g_traderControlReady) return;
-   if(UsePriceDistanceInputs && !OrdersEnabled) return;
-   DesktopTraderCommand command;
    string why = "";
-   if(!ReadDesktopTraderCommand(command, why))
-   {
-      if(why == "") return;
-      static string lastRejected = "";
-      string rejectionKey = command.commandId + "|" + why;
-      if(rejectionKey == lastRejected) return;
-      lastRejected = rejectionKey;
-      DesktopTraderResult rejected;
-      rejected.commandId = IsDesktopCommandIdValid(command.commandId) ? command.commandId : "invalid";
-      rejected.action = IsDesktopActionAllowed(command.action) ? command.action : "unknown";
-      SetDesktopResult(rejected, "blocked", why);
-      WriteDesktopTraderResult(rejected);
-      Print(EA_COMMENT, ": desktop command rejected before consumption: ", why);
-      return;
-   }
-   static string lastObserved = "";
-   if(command.commandId == lastObserved) return;
-   lastObserved = command.commandId;
-
    DesktopTraderResult result;
    result.commandId = command.commandId;
    result.action = command.action;
@@ -4137,17 +4384,17 @@ void HandleDesktopTraderCommand()
    bool alreadyConsumed = false;
    if(!ConsumeDesktopTraderCommand(command, alreadyConsumed, why))
    {
-      SetDesktopResult(result, "blocked", alreadyConsumed ? "Command replay rejected." : why);
-      WriteDesktopTraderResult(result);
+      if(!alreadyConsumed)
+      { SetDesktopResult(result, "blocked", why); WriteDesktopTraderResult(result); }
       return;
    }
    // The durable per-command marker above is verified before any broker request.
    if(!OrdersEnabled)
       SetDesktopResult(result, "blocked", "OrdersEnabled is false; command consumed without submission.");
-   else if(FileIsExist(TraderControlNamespace()+".in-flight",FILE_COMMON))
-      SetDesktopResult(result,"blocked","A previous Trader action needs its broker outcome reconciled.");
+   else if(FileIsExist(TraderControlInFlightFile(),FILE_COMMON))
+      SetDesktopResult(result,"blocked",DesktopReconciliationBlock());
    else if(!ActivateOfferedPlan(why)) SetDesktopResult(result,"blocked",why);
-   else if(handoffSeen && !WriteVerifiedCommonText(TraderControlNamespace()+".in-flight",command.commandId,why))
+   else if(!PublishVerifiedCommonSnapshot(TraderControlInFlightFile(),command.commandId,why))
       SetDesktopResult(result,"blocked","Cannot persist the pending action: "+why);
    else if(command.action == "market") ExecuteDesktopMarket(command.commandId, result);
    else if(command.action == "limit") ExecuteDesktopLimit(result);
@@ -4157,9 +4404,51 @@ void HandleDesktopTraderCommand()
    if(UsePriceDistanceInputs &&
       (result.outcome == "accepted" || result.outcome == "uncertain"))
       g_portablePresetActionActivated = true;
-   if(WriteDesktopTraderResult(result) && handoffSeen && result.outcome!="uncertain" &&
-      VerifyCommonText(TraderControlNamespace()+".in-flight",command.commandId,why))
-      FileDelete(TraderControlNamespace()+".in-flight",FILE_COMMON);
+   if(VerifyCommonText(TraderControlInFlightFile(),command.commandId,why))
+   {
+      bool outcomeStored=PublishDesktopOutcome(result);
+      ReconcileDesktopAction();
+      if(result.outcome=="rejected" && FileIsExist(TraderControlInFlightFile(),FILE_COMMON))
+         SetDesktopResult(result,"uncertain","Broker reported rejection. Execution remains blocked until its exact outcome can be saved and checked. "+
+                          (outcomeStored ? desktopReconciliationWhy : "Could not save the command outcome."),result.retcode,result.ticket);
+   }
+   WriteDesktopTraderResult(result);
+}
+
+void RefreshDesktopReconciliation()
+{
+   if(!FileIsExist(TraderControlInFlightFile(),FILE_COMMON)) return;
+   string why;
+   int gate=INVALID_HANDLE;
+   if(!AcquireDesktopCommandGate(gate,why)) return;
+   ReconcileDesktopAction();
+   FileClose(gate);
+}
+
+void HandleDesktopTraderCommand()
+{
+   if(!UseDesktopTraderControls || !g_traderControlReady) return;
+   if(UsePriceDistanceInputs && !OrdersEnabled) return;
+   DesktopTraderCommand command;
+   string why;
+   if(!ReadDesktopTraderCommand(command,why))
+   {
+      if(why=="") return;
+      static string lastRejected="";
+      string key=command.commandId+"|"+why;
+      if(key==lastRejected) return;
+      lastRejected=key;
+      DesktopTraderResult rejected;
+      rejected.commandId=IsDesktopCommandIdValid(command.commandId) ? command.commandId : "invalid";
+      rejected.action=IsDesktopActionAllowed(command.action) ? command.action : "unknown";
+      SetDesktopResult(rejected,"blocked",why);
+      WriteDesktopTraderResult(rejected);
+      return;
+   }
+   int gate=INVALID_HANDLE;
+   if(!AcquireDesktopCommandGate(gate,why)) return;
+   if(TraderControlAccountMatches()) DispatchDesktopTraderCommand(command);
+   FileClose(gate);
 }
 
 string IsoTimeUTC(datetime value)
@@ -4632,6 +4921,7 @@ void OnTimer()
 
    if(UseDesktopTraderControls)
    {
+      RefreshDesktopReconciliation();
       if(!UsePriceDistanceInputs || g_portablePresetActionActivated)
          MaintainDesktopTrendlineLifecycle("OnTimer desktop maintenance");
       int generationHandle=INVALID_HANDLE;

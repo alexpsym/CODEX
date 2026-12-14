@@ -29,7 +29,7 @@ string TrendlineLifecycleFingerprint(){return "OfflineFixture";}
 string TrendlineLifecycleStateFile(){return "native-record.txt";}
 string TrendlineOrderComment(long gen){return "TLOfflineFixture:"+(string)gen;}
 string TrendlineLifecycleGlobalKey(){return "OfflineFixtureGeneration";}
-struct DesktopTraderResult{string outcome,reason;uint retcode;ulong ticket;};
+struct DesktopTraderResult{string outcome,reason,orderComment;uint retcode;ulong ticket;};
 void SetDesktopResult(DesktopTraderResult &r,string o,string why,uint rc=0,ulong t=0)
 {r.outcome=o;r.reason=why;r.ticket=t;r.retcode=rc;}
 bool ResolveDesktopTrendline(string &n,string &why){n="M5 Trendline 58619";return true;}
@@ -41,13 +41,14 @@ bool FixturePosition(string symbol){return false;}
 int CountTrendlinePendingIdentity(const TrendlineLifecycleRecord &r,ulong &t){t=g_ticket;return g_ticket>0?1:0;}
 bool FixtureHistorySelect(datetime start,datetime end){return true;}
 int FixtureHistoryTotal(){return 0;}
-bool IsDefinitePendingRejectionRetcode(uint rc){return false;}
+bool DefiniteDesktopRejection(uint rc){return rc==TRADE_RETCODE_MARKET_CLOSED;}
 void ResetTrendlinePlacementMetadata(){g_lastPendingBrokerAttempted=false;}
 bool PlacePendingTrendlineGeneration(long gen){++sends;g_lastPendingBrokerAttempted=true;g_ticket=123;return true;}
 class FakeTrade{
 public:
  uint ResultRetcode(){return TRADE_RETCODE_PLACED;}
  ulong ResultOrder(){return g_ticket;}
+ ulong ResultDeal(){return 0;}
  string ResultRetcodeDescription(){return "intercepted";}
 };
 FakeTrade trade;

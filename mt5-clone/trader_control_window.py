@@ -237,7 +237,10 @@ class TraderControlProtocol:
         if pending:
             return ControlState(True, False, "A command is pending; repeated clicks are disabled.", pending, status, result)
         reason = str(status.get("reason") or "")
-        return ControlState(True, True, reason if reason.startswith("EMA ") else "Ready for one explicit command.", None, status, result)
+        ready = reason if reason.startswith("EMA ") else "Ready for one explicit command."
+        if note := status.get("reconciliation_note"):
+            ready += " " + str(note)
+        return ControlState(True, True, ready, None, status, result)
 
     def issue_command(self, action: str, now: float | None = None) -> dict[str, Any]:
         if action not in ACTIONS:

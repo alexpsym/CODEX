@@ -185,7 +185,7 @@ def test_mql5_trader_standard_market_is_live_quote_anchored_and_terminal_token_g
     market = trader.split("bool ExecuteStandardMarketOnce()", 1)[1].split("void CancelAllPendingByMagic()", 1)[0]
     consume = trader.split("bool ConsumeStandardMarketToken", 1)[1].split("bool ExecuteStandardMarketOnce()", 1)[0]
     desktop_market = trader.split("void ExecuteDesktopMarket", 1)[1].split("void ExecuteDesktopPendingAtEntry", 1)[0]
-    desktop_dispatch = trader.split("void HandleDesktopTraderCommand", 1)[1].split("string IsoTimeUTC", 1)[0]
+    desktop_dispatch = trader.split("void DispatchDesktopTraderCommand", 1)[1].split("void RefreshDesktopReconciliation", 1)[0]
     on_init = trader.split("int OnInit()", 1)[1].split("void OnDeinit", 1)[0]
     chart_event = trader.split("void OnChartEvent", 1)[1].split("void OnTick", 1)[0]
 
@@ -284,7 +284,7 @@ def test_mql5_trader_standard_market_is_live_quote_anchored_and_terminal_token_g
     assert 'while(!portableAutoFit && riskWorst > riskMax' in sizing
     assert 'CalcBufferedRiskForVolume' in sizing and 'candidateRisk <= riskMax' in sizing
     assert 'MathLog10(step)' not in sizing
-    assert '#property version   "2.60"' in trader and 'EA_VERSION = "2.60"' in trader
+    assert '#property version   "2.61"' in trader and 'EA_VERSION = "2.61"' in trader
 
     auto=trader.split('bool ComputeAutoTP_NetRR(',1)[1].split('bool IsLimitPriceValid(',1)[0]
     standard=auto.split('if(standardFx)',1)[1].split('double commissionRT =',1)[0]

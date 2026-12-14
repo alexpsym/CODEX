@@ -194,7 +194,7 @@ def test_auto_start_preserves_focus_and_reinitialization_keeps_one_current_windo
         launch = _function(trader, "bool LaunchDesktopTraderControls")
         owner = _function(trader, "string TraderControlOwnerId")
         executable = _function(trader, "string TraderControlLaunchExecutable")
-        assert '#property version   "2.60"' in trader and 'EA_VERSION = "2.60"' in trader
+        assert '#property version   "2.61"' in trader and 'EA_VERSION = "2.61"' in trader
         assert 'const int  TRADER_CONTROL_SW_SHOWMINNOACTIVE = 7;' in trader
         assert '" --owner-id " + TraderControlQuoteArg(g_traderControlOwnerId)' in launch
         assert "TRADER_CONTROL_SW_SHOWMINNOACTIVE" in launch
@@ -478,7 +478,7 @@ def test_controls_close_only_when_verified_owning_terminal_exits(
     process_identity = _function(trader, "bool TraderControlTerminalProcessIdentity")
     launch = _function(trader, "bool LaunchDesktopTraderControls")
     status = _function(trader, "bool WriteDesktopTraderStatus")
-    assert '#property version   "2.60"' in trader and 'EA_VERSION = "2.60"' in trader
+    assert '#property version   "2.61"' in trader and 'EA_VERSION = "2.61"' in trader
     assert "GetCurrentProcessId()" in process_identity
     assert "GetCurrentProcess()" in process_identity
     assert "GetProcessTimes(processHandle" in process_identity
@@ -695,7 +695,8 @@ def test_ea_validates_scope_freshness_consumes_before_dispatch_and_reports_struc
     trader = _source()
     read = _function(trader, "bool ReadDesktopTraderCommand")
     consume = _function(trader, "bool ConsumeDesktopTraderCommand")
-    handle = _function(trader, "void HandleDesktopTraderCommand")
+    handle = _function(trader, "void DispatchDesktopTraderCommand")
+    gate = _function(trader, "void HandleDesktopTraderCommand")
     result = _function(trader, "bool WriteDesktopTraderResult")
     status = _function(trader, "bool WriteDesktopTraderStatus")
 
@@ -714,7 +715,9 @@ def test_ea_validates_scope_freshness_consumes_before_dispatch_and_reports_struc
     assert "alreadyConsumed = true" in consume
     assert "WriteVerifiedCommonText(marker, payload, why)" in consume
     assert handle.index("ConsumeDesktopTraderCommand(command") < handle.index('command.action == "market"')
-    assert "Command replay rejected" in handle
+    assert "Command ID was already consumed; replay rejected." in consume
+    assert gate.index("AcquireDesktopCommandGate") < gate.index("DispatchDesktopTraderCommand") < gate.index("FileClose(gate)")
+    assert handle.index("PublishVerifiedCommonSnapshot(TraderControlInFlightFile()") < handle.index("ExecuteDesktopMarket(")
     assert handle.count("ExecuteDesktopMarket(") == 1
     assert handle.count("ExecuteDesktopLimit(") == 1
     assert handle.count("ExecuteDesktopTrendline(") == 1
@@ -862,7 +865,7 @@ def test_four_actions_reuse_current_inputs_and_one_attempt_trading_protections()
     assert tick.index("if(UseDesktopTraderControls)") < tick.index("if(!OrdersEnabled)")
     assert timer.index("if(UseDesktopTraderControls)") < timer.index("if(Strategy == STRAT_STANDARD_LIMIT)")
     assert "HandleDesktopTraderCommand()" in timer
-    assert '#property version   "2.60"' in trader and 'EA_VERSION = "2.60"' in trader
+    assert '#property version   "2.61"' in trader and 'EA_VERSION = "2.61"' in trader
 
 
 def test_price_distance_mode_reuses_shared_builders_and_fails_before_market_token() -> None:
@@ -900,12 +903,12 @@ def test_price_distance_mode_reuses_shared_builders_and_fails_before_market_toke
     assert "Broker suffixes are accepted only after an exact canonical pair" in symbol_match
     assert "StringFind" not in symbol_match
     assert market.index("BuildSLFromDistance") < market.index("ConsumeStandardMarketToken") < market.index("trade.Buy(")
-    assert "g_portablePresetActionActivated = false;" in init
+    assert "g_portablePresetActionActivated = RestoreEmaReconnectHandoff((long)generation);" in init
     assert "g_portablePresetInitializedAt = TimeGMT();" in init
     launch = init.index("g_traderControlReady = LaunchDesktopTraderControls(launchReason)")
     portable_panel_guard = init.index("if(UsePriceDistanceInputs)", launch)
     panel_return = init.index("return INIT_SUCCEEDED;", portable_panel_guard)
-    assert launch < portable_panel_guard < panel_return < init.index("LoadDesktopActiveTrendline();")
+    assert init.index("LoadDesktopActiveTrendline();") < launch < portable_panel_guard < panel_return
     assert "WriteDesktopTraderStatus();" in init[portable_panel_guard:panel_return]
     assert "LoadDesktopActiveTrendline" not in init[portable_panel_guard:panel_return]
     assert "MaintainDesktopTrendlineLifecycle" not in init[portable_panel_guard:panel_return]
@@ -924,12 +927,13 @@ def test_price_distance_mode_reuses_shared_builders_and_fails_before_market_toke
     assert timer.index("if(UsePriceDistanceInputs) return;") < timer.index("if(Strategy == STRAT_STANDARD_LIMIT)")
     assert timer.index("if(UsePriceDistanceInputs && OrdersEnabled && g_portablePresetActionActivated)") < timer.index("if(Strategy == STRAT_STANDARD_LIMIT)")
 
-    assert "if(UsePriceDistanceInputs) return;" in load_desktop_trendline
+    assert 'if(UsePriceDistanceInputs) g_trendName="";' in load_desktop_trendline
+    assert "record.exists && record.working && record.ticket>0" in load_desktop_trendline
     assert desktop_maintenance.index("if(UsePriceDistanceInputs && !g_portablePresetActionActivated) return;") < desktop_maintenance.index("CancelExactTrendlineLifecyclePending")
     read_checks = [
         read_command.index("command.protocolVersion != TRADER_CONTROL_PROTOCOL_VERSION"),
         read_command.index("command.instanceId != g_traderControlInstanceId"),
-        read_command.index("IsDesktopCommandIdValid(command.commandId)"),
+        read_command.index("if(!IsDesktopCommandIdValid(command.commandId))"),
         read_command.index("IsDesktopActionAllowed(command.action)"),
         read_command.index("command.createdAt > now + 5"),
         read_command.index("if(UsePriceDistanceInputs &&"),
@@ -941,17 +945,19 @@ def test_price_distance_mode_reuses_shared_builders_and_fails_before_market_toke
     assert freshness_check < success_start < success_return
     for identity_part in ("ACCOUNT_SERVER", "ACCOUNT_LOGIN", "ChartID()", "_Symbol", "MagicNumber"):
         assert identity_part in control_identity
-    assert command_handler.index("if(UsePriceDistanceInputs && !OrdersEnabled) return;") < command_handler.index("ReadDesktopTraderCommand(command, why)")
-    assert command_handler.index("ReadDesktopTraderCommand(command, why)") < command_handler.index("ConsumeDesktopTraderCommand") < command_handler.index('else if(command.action == "market")')
-    assert command_handler.index('if(command.commandId == lastObserved) return;') < command_handler.index("ConsumeDesktopTraderCommand")
-    assert command_handler.index('else if(command.action == "ema_bounce")') < command_handler.index("g_portablePresetActionActivated = true;")
+    assert command_handler.index("if(UsePriceDistanceInputs && !OrdersEnabled) return;") < command_handler.index("ReadDesktopTraderCommand(command,why)")
+    dispatch = _function(trader, "void DispatchDesktopTraderCommand")
+    assert command_handler.index("ReadDesktopTraderCommand(command,why)") < command_handler.index("DispatchDesktopTraderCommand")
+    assert dispatch.index("ConsumeDesktopTraderCommand") < dispatch.index('else if(command.action == "market")')
+    assert "!alreadyConsumed" in dispatch
+    assert dispatch.index('else if(command.action == "ema_bounce")') < dispatch.index("g_portablePresetActionActivated = true;")
     assert consume_command.index("FileIsExist(marker, FILE_COMMON)") < consume_command.index("WriteVerifiedCommonText(marker, payload, why)")
-    assert consume_command.index("FileIsExist(marker, FILE_COMMON)") < consume_command.index("alreadyConsumed = true;") < consume_command.index("return stored;")
-    assert 'result.outcome == "accepted"' in command_handler and 'result.outcome == "uncertain"' in command_handler
+    assert consume_command.index("FileIsExist(marker, FILE_COMMON)") < consume_command.index("alreadyConsumed = true;") < consume_command.index("return WriteVerifiedCommonText")
+    assert 'result.outcome == "accepted"' in dispatch and 'result.outcome == "uncertain"' in dispatch
     assert standard_limit_maintenance.index("if(UsePriceDistanceInputs) return;") < standard_limit_maintenance.index("StandardLimitShouldBeActive")
     assert r'\"orders_enabled\":' in status
     assert "UseDesktopTraderControls" in trader and "if(!OrdersEnabled) return false;" in trader
-    assert '#property version   "2.49"' in trader and 'EA_VERSION = "2.49"' in trader
+    assert '#property version   "2.61"' in trader and 'EA_VERSION = "2.61"' in trader
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="uses native Windows taskbar windows")

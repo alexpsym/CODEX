@@ -270,7 +270,8 @@ def _exercise_pepperstone_calculator_page(tmp_path, pepperstone_weekend_referenc
     server=http.server.ThreadingHTTPServer(('127.0.0.1',0),Handler)
     worker=threading.Thread(target=server.serve_forever,daemon=True);worker.start()
     process=None;ws=None
-    profile=tmp_path/'edge-profile';profile.mkdir();download_dir=tmp_path/'downloads';download_dir.mkdir()
+    profile=(tmp_path.parent/'edge') if trader_handoff else tmp_path/'edge-profile'
+    profile.mkdir();download_dir=tmp_path/'downloads';download_dir.mkdir()
     binary=Path(r'C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe');assert binary.is_file()
     with (tmp_path/'edge.log').open('wb') as log:
         try:
@@ -410,9 +411,18 @@ def _exercise_pepperstone_calculator_page(tmp_path, pepperstone_weekend_referenc
             if ws is not None:
                 try:ws.send(json.dumps(dict(id=999999,method='Browser.close')))
                 finally:ws.close()
-            if process is not None:
-                code=process.wait(timeout=20);print('PRIVATE_EDGE_ACTUAL_EXIT',code);assert code==0
-            server.shutdown();server.server_close();worker.join(timeout=10);assert not worker.is_alive()
+            try:
+                if process is not None:
+                    try:
+                        code=process.wait(timeout=20)
+                    except subprocess.TimeoutExpired:
+                        # Only this fixture's child, never an existing Edge process.
+                        process.terminate()
+                        print("PRIVATE_EDGE_TERMINATED_EXIT", process.wait(timeout=10))
+                        raise
+                    print('PRIVATE_EDGE_ACTUAL_EXIT',code);assert code==0
+            finally:
+                server.shutdown();server.server_close();worker.join(timeout=10);assert not worker.is_alive()
 
 
 def test_calculator_downloads_the_instrument_lookup_png_in_edge(tmp_path):
@@ -6212,7 +6222,8 @@ def _run_trader_controls_host(tmp_path, preset, market_cases=(), *, limit_cases=
         'BuildSLFromDistance','BuildTPManualFromDistance','IsPortableFXDistanceSymbol','ResolveStandardFXPreset','AutoTPDecimalParts','AutoTPAUDCents','ComputeAutoTP_NetRR',
         'IsLimitPriceValid','CalcBufferedRiskForVolume','ComputeVolumeFromRisk','ValidateVolumeForBroker',
         'PlaceOrReplacePendingLimitAtEntry','ConsumeDesktopTraderCommand','SetDesktopResult','ExecuteDesktopPendingAtEntry',
-        'ExecuteDesktopLimit','ValidateMarketStopsAtLiveQuote','ExecuteDesktopMarket','HandleDesktopTraderCommand']
+        'ExecuteDesktopLimit','ValidateMarketStopsAtLiveQuote','ExecuteDesktopMarket',
+        'DispatchDesktopTraderCommand','HandleDesktopTraderCommand']
     if strategy_cases:
         names.extend(["TrendlineExists", "GetTrendlinePriceAtTime", "IsValidDesktopTrendline",
                       "ResolveDesktopTrendline", "SaveDesktopActiveTrendline", "ExecuteDesktopTrendline",
@@ -6261,7 +6272,7 @@ bool g_traderControlReady=true,g_portablePresetActionActivated=false;
 int PendingCancelAfterMinutes=0;
 struct MqlTick{double bid,ask;};
 struct DesktopTraderCommand{string commandId,action;};
-struct DesktopTraderResult{string commandId,action,outcome,reason;uint32_t retcode=0;uint64_t ticket=0;};
+struct DesktopTraderResult{string commandId,action,outcome,reason,orderComment;uint32_t retcode=0;uint64_t ticket=0;};
 DesktopTraderCommand incoming;DesktopTraderResult lastResult;std::set<string> markers;
 struct Request{double volume,entry,sl,tp;string symbol;};std::vector<Request> requests;
 string pendingComment; bool pendingBuy=true, pendingActive=false, historyVisible=false, fillDuringModify=false;
@@ -6316,6 +6327,7 @@ int64_t TimeCurrent(){return 1;}int64_t TimeGMT(){return 1;}int64_t ComputeExpir
 const int TIME_DATE=1,TIME_SECONDS=2;string TimeToString(int64_t,int){return "offline";}
 bool IsTradePlacementAccepted(uint32_t code){return code==10009;}bool IsTransientPendingRetcode(uint32_t){return false;}
 bool IsDefinitePendingRejectionRetcode(uint32_t){return true;}
+bool DefiniteDesktopRejection(uint32_t){return true;}
 bool IsPendingLimitTicketMatching(uint64_t ticket,bool,double entry,string){return ticket==100&&!requests.empty()&&std::abs(requests.back().entry-entry)<1e-8;}
 void FindMatchingPendingLimit(bool,double,string,uint64_t&t){t=requests.empty()?0:100;}
 bool AcquireDesktopCommandGate(int &gate,string&){gate=1;return true;}void FileClose(int){}
@@ -6328,6 +6340,14 @@ bool WriteDesktopTraderResult(const DesktopTraderResult &r){lastResult=r;return 
 bool handoffSeen=false;string activePlanId="",activePlanHash="";
 bool ActivateOfferedPlan(string &){return true;}
 string TraderControlNamespace(){return "offline";}
+string TraderControlInFlightFile(){return "offline.in-flight";}
+string DesktopReconciliationBlock(){return "offline reservation";}
+string desktopReconciliationWhy="";
+bool TraderControlAccountMatches(){return true;}
+bool ObservableDesktopMarketTicket(uint64_t order,uint64_t deal,string){return (order>0||deal>0)&&!requests.empty();}
+bool PublishVerifiedCommonSnapshot(string path,string text,string &why){return WriteVerifiedCommonText(path,text,why);}
+bool PublishDesktopOutcome(const DesktopTraderResult &){return true;}
+void ReconcileDesktopAction(){markers.erase(TraderControlInFlightFile());}
 bool VerifyCommonText(string path,string,string&){return markers.count(path)>0;}
 bool FileDelete(string path,int){return markers.erase(path)>0;}
 
@@ -6933,6 +6953,18 @@ def test_calculate_hands_one_plan_to_attached_trader(monkeypatch, tmp_path, pepp
             wait_for("document.getElementById('calc-canonical-symbol').textContent.includes('USD_JPY')")
             old = calculate()
             assert not trace()
+            select("order-toggle","limit");change("calc-limit","159.360")
+            assert calculate()["plan_action"]=="limit"
+            change("calc-pepperstone-strategy","trendline","change")
+            change("calc-pepperstone-trendline-name","Fixture Named Line")
+            assert calculate()["plan_action"]=="trendline"
+            change("calc-pepperstone-strategy","ema_bounce","change")
+            change("calc-pepperstone-ema-period","13")
+            assert calculate()["plan_action"]=="ema_bounce"
+            assert not trace() and not list(channel.glob("*.in-flight")) and not list(channel.glob("*.consumed.*"))
+            change("calc-pepperstone-strategy","none","change")
+            select("order-toggle","market")
+            old=calculate()
             (channel/"switch").touch()
             wait_until(lambda: not protocol.state().buttons_enabled)
             with pytest.raises(controls.ProtocolError):
@@ -6953,7 +6985,28 @@ def test_calculate_hands_one_plan_to_attached_trader(monkeypatch, tmp_path, pepp
             market,_ = send("market","159.501","159.441","159.651")
             click("calc-pepperstone-set")
             wait_for("document.getElementById('calc-success').textContent.includes('Saved Pepperstone_Trader_')")
-            assert len(list(presets.glob("*.set")))==3
+            assert len(list(presets.glob("*.set")))==7
+            settle()
+            select("order-toggle","limit");change("calc-limit","159.360")
+            barrier=channel/"market-closed";barrier.touch()
+            rejected,_=send("limit","159.360","159.300","159.510",expected_outcome="rejected")
+            assert not list(channel.glob("*.in-flight"))
+            assert (channel/f"TraderControl.v1.{ident.instance_id}.outcome.{rejected['plan_id']}.txt").is_file()
+            change("calc-pepperstone-strategy","trendline","change")
+            change("calc-pepperstone-trendline-name","Fixture Named Line")
+            rejected,_=send("trendline","159.320","159.260","159.470",expected_outcome="rejected")
+            assert not list(channel.glob("*.in-flight"))
+            state_file,=channel.glob("TraderTL.*.state")
+            assert state_file.read_text().split("|")[4:8]==["0","0","0","0"]
+            before=trace(); barrier.unlink()
+            (channel/"reattach").touch()
+            fresh=wait_until(lambda: (s if (s:=json.loads(protocol.status_path.read_bytes()))["attachment_id"]=="2345-2" else None))
+            from dataclasses import replace
+            protocol.identity=replace(protocol.identity, attachment_id=fresh["attachment_id"])
+            assert trace()==before and not list(channel.glob("*.in-flight"))
+            change("calc-pepperstone-strategy","none","change")
+            select("order-toggle","market")
+            send("market","159.501","159.441","159.651")
             settle()
             select("order-toggle","limit");change("calc-limit","159.360")
             send("limit","159.360","159.300","159.510")
@@ -6970,7 +7023,7 @@ def test_calculate_hands_one_plan_to_attached_trader(monkeypatch, tmp_path, pepp
             assert trace()[-1].split("|")==record
             flag=channel/"advance";flag.touch();wait_until(lambda: not flag.exists())
             moved=trace()[-1].split("|")
-            assert moved[:1]==["MODIFY"] and moved[3:5]==record[3:5] and moved[5:]==["159.316","159.256","159.466"]
+            assert moved[:1]==["MODIFY"] and moved[3:5]==record[3:5] and list(map(Decimal,moved[5:]))==list(map(Decimal,["159.316","159.256","159.466"]))
             print("PRIVATE_SAME_TICKET",moved)
             settle();select("pepperstone-account-type-toggle","standard")
             (channel/"uncertain").touch()
@@ -6978,11 +7031,11 @@ def test_calculate_hands_one_plan_to_attached_trader(monkeypatch, tmp_path, pepp
             before = trace()
             (channel/"reattach").touch()
             wait_until(lambda: not (channel/"reattach").exists())
-            fresh = wait_until(lambda: (s if (s:=protocol.state().status) and s["attachment_id"]=="2345-2" else None))
+            fresh = wait_until(lambda: (s if (s:=protocol.state().status) and s["attachment_id"]=="3456-3" else None))
             assert not fresh["plan_id"] and "reconciled" in fresh["plan_reason"]
             from uuid import uuid4
             manual_id = str(uuid4())
-            controls.atomic_write_json(protocol.command_path,dict(action="market",attachment_id="2345-2",
+            controls.atomic_write_json(protocol.command_path,dict(action="market",attachment_id="3456-3",
                 command_id=manual_id,created_at=int(time.time()),instance_id=ident.instance_id,protocol_version=1))
             blocked=wait_until(lambda: (r if (r:=protocol.state().result) and r["command_id"]==manual_id else None))
             assert blocked["outcome"]=="blocked" and "reconciled" in blocked["reason"]
@@ -6993,6 +7046,267 @@ def test_calculate_hands_one_plan_to_attached_trader(monkeypatch, tmp_path, pepp
                                                   local_preset_save=exercise,trader_handoff=True)
         finally:
             root.destroy()
+
+
+
+
+def test_legacy_market_closed_proof_requires_exact_logs(tmp_path, monkeypatch):
+    import hashlib
+    from uuid import uuid4
+    service = master_service
+    terminal = tmp_path/"mt5"
+    common = tmp_path/"channel"
+    common.mkdir()
+    expert_dir = terminal/"MQL5/Logs"
+    expert_dir.mkdir(parents=True)
+    journal_dir = terminal/"logs"
+    journal_dir.mkdir()
+    monkeypatch.setattr(service, "_TRADER_COMMON", common)
+    monkeypatch.setattr(service, "_PEPPERSTONE_PRESETS_FOLDER", terminal/"MQL5/Presets")
+    now = int(time.time())
+    when = datetime.fromtimestamp(now)
+    prefix = "TraderControl.v1.0000000000000001"
+    command_id = str(uuid4())
+    owner = "0000000000000002"
+    account = 222
+    symbol = "NZDUSD.a"
+    line = "M5 Trendline test"
+    fingerprint = service._trader_fingerprint(f"Pepperstone-Fixture|{account}|{symbol}|91001|trendline|{line}")
+    plan = [
+        str(now * 10**9), command_id, "context", "trendline", "0000000000000001", "1234-1", owner, str(account),
+        "Pepperstone-Fixture", "demo", "789", symbol, "77", "777", str(now + 300),
+        f"TrendlineObjectName={line}", "Direction=0", "RequireNamedTrendline=true", "UsePriceDistanceInputs=true",
+        "MagicNumber=91001", "SL_PriceDistance=0.0005",
+    ]
+    content = ("\r\n".join(plan) + "\r\n").encode()
+    digest = hashlib.sha256(content).hexdigest()
+    (common/f"{prefix}.accepted.{command_id}.plan").write_bytes(content)
+    (common/f"{prefix}.command.json").write_text(json.dumps(dict(action="trendline", attachment_id="1234-1",
+        command_id=command_id, created_at=now, instance_id="0000000000000001", plan_hash=digest, protocol_version=1)))
+    (common/f"{prefix}.consumed.{command_id}.json").write_text(json.dumps(dict(command_id=command_id,
+        consumed_at=now, instance_id="0000000000000001", protocol_version=1)))
+    marker = common/f"{prefix}.in-flight"
+    marker.write_text(command_id)
+    (common/f"{prefix}.active-trendline.txt").write_text(f"LTTPLAN {command_id} {digest}")
+    state_path = common/f"TraderTL.{fingerprint}.state"
+    original=f"TraderTLV3|{fingerprint}|1|1|1|0|0|0|2|TL{fingerprint}:1"
+    state_path.write_text(original)
+    volatile = common/f"{prefix}.result.json"
+    volatile.write_text(json.dumps(dict(command_id=command_id, outcome="blocked", retcode=0, ticket=0)))
+    status = dict(instance_id="0000000000000001", owner_id=owner, account_login=account,
+                  account_server="Pepperstone-Fixture", account_mode="demo", chart_id=789, symbol=symbol,
+                  magic_number=91001, reconciliation_id=command_id, reconciliation_protocol=1)
+    stamp = when.strftime("%H:%M:%S") + "."
+    prepared, sent = stamp+"015", stamp+"243"
+    terms = "buy limit 0.14 NZDUSD.a at 0.53808 sl: 0.53758 tp: 0.53908"
+    chart = "Trader (NZDUSD.a,M5)"
+    expert = [
+        (prepared, chart, "Trader: mode=standard_limit preflight symbol=NZDUSD.a side=buy entry=0.53808 live_bid=0.53818 live_ask=0.53832 sl=0.53758 tp=0.53908 volume=0.14000000 risk=10.73"),
+        (sent, chart, f"CTrade::OrderSend: {terms} [market closed]"),
+        (sent, chart, "Trader: mode=standard_limit broker_result retcode=10018 description=market closed order=0 sendOk=false"),
+        (sent, chart, "Trader: Pending limit placement failed. retcode=10018 (market closed), order=0, sendOk=false"),
+        (sent, chart, f"Trader: mode=trendline state=unresolved source=OnTimer portable command maintenance line={line} generation=0 Reserved generation has no confirmed broker outcome."),
+    ]
+    journal = [(prepared, "Trades", f"'{account}': {terms}"), (sent, "Trades", f"'{account}': failed {terms} [Market closed]")]
+    day=when.strftime("%Y%m%d.log")
+    def write(path, rows):
+        path.write_text("\n".join("x\t0\t"+"\t".join(row) for row in rows),encoding="utf-16")
+    def prove():
+        return service._legacy_trader_market_closed_proof(status)
+    write(expert_dir/day,expert)
+    write(journal_dir/day,journal + [(sent,"Trades",f"'{account}': accepted {terms}")])
+    assert not prove()
+    write(journal_dir/day,journal)
+    write(expert_dir/day,expert + [expert[2]])
+    assert not prove()
+    write(expert_dir/day,expert)
+    volatile.write_text(json.dumps(dict(command_id=command_id,outcome="accepted",retcode=10008,ticket=123)))
+    assert not prove()
+    volatile.write_text(json.dumps(dict(command_id=command_id,outcome="blocked",retcode=0,ticket=0)))
+    assert prove()
+    assert (common/f"{prefix}.legacy-reject.{command_id}.txt").read_text()==(
+        f"TraderLegacyMarketClosed1|{command_id}|{owner}|{digest}|{now}|{fingerprint}|1|2")
+    assert marker.read_text()==command_id and state_path.read_text()==original
+    assert prove()
+
+
+def test_native_nzdusd_market_closed_and_legacy_reconciliation(monkeypatch, tmp_path, pepperstone_weekend_reference):
+    import hashlib
+    import subprocess
+    from uuid import uuid4
+    from pepperstone_handoff_terminal import offline_trader, wait_until
+
+    write, _ = pepperstone_weekend_reference
+    write(symbol="NZDUSD", mt5_symbol="NZDUSD.a", point="0.00001", trade_tick_size="0.00001",
+          bid="0.53818", ask="0.53832", tick_value="1.53")
+    service = master_service
+    req = _pepperstone_quote_payload(symbol="NZD_USD", side="buy", pepperstone_account_type="standard",
+        order_type="market", stop_loss_ticks="61", chart_tick_size="0.00001",
+        pepperstone_strategy="trendline", pepperstone_trendline_name="H1 Trendline 51997", test="yes", timeframe="H1")
+    q = json.loads(asyncio.run(service.calculator_quote(req)).body)
+    assert q["pepperstone_mt5_export_status"]["file_ready"], q
+    export = dict(_pepperstone_set_payload_from_quote(req, q),
+                  pepperstone_strategy="trendline", pepperstone_trendline_name=req["pepperstone_trendline_name"])
+    set_text, _ = service._build_pepperstone_trader_set(export)
+    settings = _parse_set_file(set_text)
+    assert settings["MagicNumber"]=="91001"
+    assert settings["SL_PriceDistance"]=="0.00061" and settings["NetRR_Target"]=="2"
+
+    baseline = subprocess.check_output([r"C:\Program Files\Git\cmd\git.exe","show",
+        "379a328:mt5-clone/MQL5/Experts/Trader.mq5"], cwd=ROOT).decode("utf-8-sig")
+
+    def channel_access(root, channel, initial):
+        presets=root/"MQL5/Presets"
+        presets.mkdir(exist_ok=True)
+        monkeypatch.setattr(service,"_PEPPERSTONE_PRESETS_FOLDER",presets)
+        monkeypatch.setattr(service,"_TRADER_COMMON",channel)
+        prefix=f"TraderControl.v1.{initial['instance_id']}"
+        def path(suffix):return channel/(prefix+suffix)
+        def status():
+            return json.loads(path(".status.json").read_bytes())
+        return path,status
+
+    def publish(channel, status):
+        plan_id=str(uuid4())
+        selected = {k:status[k] for k in service._TRADER_ID_FIELDS}
+        now=time.time_ns()
+        service._start_trader_calculation(now)
+        snapshot=dict(attachment=selected, account="demo", mt5_symbol="NZDUSD.a", pepperstone_strategy="trendline",
+                      handoff_started_ns=now, stored_at=time.time())
+        prepared=dict(id=plan_id, content=set_text.encode())
+        context=q["calculation_context_id"]
+        service._handoff_preset(snapshot,prepared,context,False)
+        path=channel/f"TraderControl.v1.{selected['instance_id']}.{selected['attachment_id']}.plan"
+        digest=hashlib.sha256(path.read_bytes()).hexdigest()
+        return plan_id,digest,snapshot,prepared
+
+    def issue(path,status,plan_id,digest):
+        payload=dict(action="trendline", attachment_id=status["attachment_id"], command_id=plan_id,
+                     created_at=int(time.time()), instance_id=status["instance_id"], plan_hash=digest, protocol_version=1)
+        service._atomic_trader_file(path(".command.json"),json.dumps(payload,sort_keys=True,separators=(",",":")).encode())
+
+    def clicked(path,status,plan_id,digest):
+        issue(path,status,plan_id,digest)
+        return wait_until(lambda: (value if (value:=json.loads(path(".result.json").read_bytes()))["command_id"]==plan_id else None))
+
+    old_terminal=tmp_path.parent/"oldmt"
+    with offline_trader(old_terminal,ROOT,source_override=baseline,nzdusd=True) as (channel,initial):
+        path,status=channel_access(old_terminal,channel,initial)
+        plan_id,digest,_,_=publish(channel,status())
+        wait_until(lambda: status().get("plan_id")==plan_id and not status()["plan_reason"])
+        assert not path(".in-flight").exists() and not (channel/"trace.txt").exists()
+        (channel/"market-closed").touch()
+        result=clicked(path,status(),plan_id,digest)
+        assert (result["retcode"],result["ticket"],result["outcome"])==(10018,0,"uncertain"),result
+        assert path(".in-flight").read_text()==plan_id
+        original_record,=channel.glob("TraderTL.*.state")
+        assert original_record.read_text().split("|")[4]=="1"
+        # Copy the legacy bytes while the original native fixture is stopped safely.
+        old_files={p.name:p.read_bytes() for p in (
+            path(".in-flight"),path(".command.json"),path(".result.json"),path(".active-trendline.txt"),
+            path(f".accepted.{plan_id}.plan"),path(f".consumed.{plan_id}.json"),original_record)}
+        old_status=status()
+        print("PRIVATE_BASELINE_260",result["retcode"],result["ticket"],result["outcome"], flush=True)
+
+    new_terminal=tmp_path.parent/"newmt"
+    with offline_trader(new_terminal,ROOT,nzdusd=True) as (channel,initial):
+        path,status=channel_access(new_terminal,channel,initial)
+        # The native fixture uses another terminal path, so its owner hash is
+        # distinct. Rebind the synthetic copied plan as the same owner's reattach.
+        for filename, data in old_files.items():
+            if filename.endswith(".plan"):
+                data=data.replace(old_status["owner_id"].encode(),initial["owner_id"].encode())
+                new_hash=hashlib.sha256(data).hexdigest()
+                (channel/filename).write_bytes(data)
+        for filename,data in old_files.items():
+            if not filename.endswith((".plan",".in-flight")):
+                (channel/filename).write_bytes(data.replace(digest.encode(),new_hash.encode()))
+        path(".in-flight").write_text(plan_id,encoding="ascii")
+        rejected=wait_until(lambda: status().get("reconciliation_id")==plan_id and status())
+        assert "reconciled" in rejected["plan_reason"] and not (channel/"trace.txt").exists()
+        consumed=json.loads(path(f".consumed.{plan_id}.json").read_bytes())["consumed_at"]
+        fingerprint=original_record.name.split(".")[1]
+        legacy_proof=f"TraderLegacyMarketClosed1|{plan_id}|{initial['owner_id']}|{new_hash}|{consumed}|{fingerprint}|1|2"
+        (channel/"history-unreadable").touch()
+        service._atomic_trader_file(path(f".legacy-reject.{plan_id}.txt"),legacy_proof.encode("ascii"))
+        wait_until(lambda: "Could not read a broker history order" in status()["plan_reason"])
+        assert path(".in-flight").exists() and (channel/original_record.name).read_text().split("|")[4]=="1"
+        (channel/"history-unreadable").unlink()
+        wait_until(lambda: not path(".in-flight").exists())
+        assert (channel/original_record.name).read_text().split("|")[4]=="0"
+        assert path(f".consumed.{plan_id}.json").exists() and not (channel/"trace.txt").exists()
+        next_id,next_digest,_,_=publish(channel,status())
+        wait_until(lambda: status().get("plan_id")==next_id and not status()["plan_reason"])
+        assert status()["plan_action"]=="trendline" and not (channel/"trace.txt").exists()
+        import tkinter as tk
+        monkeypatch.syspath_prepend(str(ROOT/"mt5-clone"))
+        import trader_control_window as controls
+        current = status()
+        identity = controls.InstanceIdentity(**{key:current[key] for key in controls.InstanceIdentity.__dataclass_fields__
+                                                if key in current})
+        protocol = controls.TraderControlProtocol(channel, identity)
+        window=tk.Tk()
+        window.withdraw()
+        try:
+            panel=controls.TraderControlWindow(window,protocol,100,lambda:None)
+            panel._refresh()
+            assert protocol.displayed_plan_hash==next_digest
+            assert [name for name,button in zip(controls.ACTIONS,panel.buttons) if button.instate(["!disabled"])]==["trendline"]
+            panel.buttons[controls.ACTIONS.index("trendline")].invoke()
+            result=wait_until(lambda: (value if (value:=protocol.state().result)
+                                      and value.get("command_id")==next_id else None))
+        finally:
+            window.destroy()
+        assert result["outcome"]=="accepted",result
+        item,=(channel/"trace.txt").read_text().splitlines()
+        fields=item.split("|")
+        assert fields[0]=="ORDER_TYPE_BUY_LIMIT"
+        assert tuple(Decimal(value) for value in fields[4:])==tuple(map(Decimal,(".11",".53808",".53747",".53930")))
+        assert not path(".in-flight").exists()
+        assert path(f".consumed.{next_id}.json").exists()
+        print("PRIVATE_NZDUSD_61_POINT_EXPLICIT_CLICK",item,flush=True)
+
+    faults = [
+        (("market-closed","contradict"), True, False),
+        (("accepted-unobservable",), True, False),
+        (("market-closed","outcome-write-fails"), True, False),
+        (("market-closed","release-fails"), True, True),
+        (("market-closed","result-write-fails"), False, True),
+    ]
+    for index,(fault_flags,held,released) in enumerate(faults):
+        terminal=tmp_path.parent/f"f{index}"
+        with offline_trader(terminal,ROOT,nzdusd=True) as (channel, initial):
+            path,status=channel_access(terminal,channel,initial)
+            failed_id,failed_digest,_,_=publish(channel,status())
+            wait_until(lambda: status().get("plan_id")==failed_id and not status()["plan_reason"])
+            for flag in fault_flags:
+                (channel/flag).touch()
+            issue(path,status(),failed_id,failed_digest)
+            prior=wait_until(lambda: (channel/"trace.txt").read_text().splitlines())
+            if "result-write-fails" not in fault_flags:
+                reply=wait_until(lambda: json.loads(path(".result.json").read_bytes()))
+                assert reply["outcome"]=="uncertain",reply
+            else:
+                stamp=wait_until(lambda: path(f".outcome.{failed_id}.txt").read_text())
+                assert stamp.split("|")[4:7]==["rejected","10018","0"]
+                wait_until(lambda: not path(".in-flight").exists())
+                assert not path(".result.json").exists()
+            wait_until(lambda: bool(status().get("reconciliation_id"))==held)
+            if "contradict" in fault_flags:
+                assert "contradicts the rejection" in status()["plan_reason"]
+            assert len(prior)==1 and path(f".consumed.{failed_id}.json").exists()
+            # A terminal restart can lose the result or the handle operation,
+            # while the consumed identity and exact on-disk proof survive.
+            if released:
+                for flag in fault_flags[1:]:
+                    (channel/flag).unlink()
+            (channel/"reattach").touch()
+            wait_until(lambda: status()["attachment_id"]=="2345-2")
+            wait_until(lambda: bool(status().get("reconciliation_id"))==(not released))
+            assert (channel/"trace.txt").read_text().splitlines()==prior
+            assert path(".in-flight").exists()==(not released)
+            assert path(f".consumed.{failed_id}.json").exists()
+            print("PRIVATE_RECONCILIATION_FAULT",fault_flags,"held",held,"released",released,flush=True)
 
 
 def test_pepperstone_strategy_presets_in_edge(monkeypatch, tmp_path, pepperstone_weekend_reference):

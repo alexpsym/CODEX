@@ -32450,6 +32450,165 @@ def _select_trader(statuses, snapshot):
     return {k: status[k] for k in _TRADER_ID_FIELDS}
 
 
+def _trader_file_bytes(path, limit):
+    with path.open("rb") as stream:
+        content = stream.read(limit + 1)
+    if not content or len(content) > limit:
+        raise ValueError(f"Invalid size for {path.name}.")
+    return content
+
+
+def _trader_fingerprint(text):
+    first, second = 5381, 52711
+    encoded = text.encode("utf-16-le")
+    for index in range(0, len(encoded), 2):
+        unit = int.from_bytes(encoded[index:index + 2], "little")
+        first = (first * 33 + unit) % 2147483647
+        second = (second * 131 + unit) % 2147483629
+    return f"{first:08X}{second:08X}"
+
+
+def _trader_log_window(path, when):
+    content = _trader_file_bytes(path, 16 * 1024 * 1024)
+    if not content.startswith((b"\xff\xfe", b"\xfe\xff")):
+        raise ValueError("Unrecognised MT5 log encoding.")
+    for line in content.decode("utf-16").splitlines():
+        fields = line.split("\t", 4)
+        if len(fields) != 5 or not re.fullmatch(r"\d\d:\d\d:\d\d\.\d{3}", fields[2]):
+            continue
+        observed = datetime.strptime(fields[2], "%H:%M:%S.%f").time()
+        seconds = (datetime.combine(when.date(), observed) - when).total_seconds()
+        if -1 <= seconds <= 4:
+            yield fields[2], fields[3], fields[4]
+
+
+def _legacy_trader_market_closed_proof(status):
+    """Authenticate the 2.60 named-line reservation against two native logs.
+
+    A rejected replacement or another chart's rejection cannot prove this
+    command failed. Lack of matching evidence leaves the original fence alone.
+    """
+    id_text = status.get("reconciliation_id")
+    if status.get("reconciliation_protocol") != 1 or not isinstance(id_text, str) or not id_text:
+        return False
+    try:
+        command_id = UUID(id_text)
+        if command_id.version != 4 or str(command_id) != id_text:
+            return False
+        instance = status["instance_id"]
+        if not re.fullmatch(r"[0-9A-F]{16}", instance):
+            return False
+        prefix = _TRADER_COMMON / f"TraderControl.v1.{instance}"
+        filename = lambda suffix: prefix.with_name(prefix.name + suffix)
+        marker = filename(".in-flight")
+        proof = filename(f".legacy-reject.{id_text}.txt")
+        if (filename(f".outcome.{id_text}.txt").exists() or
+                _trader_file_bytes(marker, 64) != id_text.encode("ascii")):
+            return False
+        raw = _trader_file_bytes(filename(".command.json"), 1024)
+        command = json.loads(raw)
+        plan_hash = command["plan_hash"]
+        created = command["created_at"]
+        attachment = command["attachment_id"]
+        if (command != dict(action="trendline", attachment_id=attachment, command_id=id_text,
+                            created_at=created, instance_id=instance, plan_hash=plan_hash, protocol_version=1)
+                or type(created) is not int or not re.fullmatch(r"[0-9a-f]{64}", plan_hash)
+                or not re.fullmatch(r"[0-9]+-[0-9]+", attachment)):
+            return False
+        raw = _trader_file_bytes(filename(f".consumed.{id_text}.json"), 512)
+        consumption = json.loads(raw)
+        consumed = consumption["consumed_at"]
+        if (consumption != dict(command_id=id_text, consumed_at=consumed, instance_id=instance, protocol_version=1)
+                or type(consumed) is not int or not 0 <= consumed - created <= 15):
+            return False
+        prior_result = filename(".result.json")
+        if prior_result.exists():
+            result = json.loads(_trader_file_bytes(prior_result, 2048))
+            if result.get("command_id") == id_text and (result.get("outcome") == "accepted" or
+                    result.get("ticket") != 0 or result.get("retcode") not in (0, 10018)):
+                return False
+        tracked = filename(f".accepted.{id_text}.plan")
+        plan = _trader_file_bytes(tracked, 16384)
+        if hashlib.sha256(plan).hexdigest() != plan_hash:
+            return False
+        lines = plan.decode("utf-8").splitlines()
+        login, symbol = status["account_login"], status["symbol"]
+        owner, server = status["owner_id"], status["account_server"]
+        if (lines[1] != id_text or lines[3:12] != ["trendline", instance, attachment, owner, str(login),
+                server, status["account_mode"], str(status["chart_id"]), symbol]
+                or not int(lines[0]) // 10**9 <= created < int(lines[14])):
+            return False
+        settings = dict(line.split("=", 1) for line in lines[15:] if line and not line.startswith(";"))
+        name, magic, direction = settings["TrendlineObjectName"], status["magic_number"], settings["Direction"]
+        side = {"0": "buy", "1": "sell"}[direction]
+        order_type = {"buy": 2, "sell": 3}[side]
+        if (not name or settings["RequireNamedTrendline"] != "true" or settings["UsePriceDistanceInputs"] != "true"
+                or settings["MagicNumber"] != str(magic)):
+            return False
+        active = filename(".active-trendline.txt")
+        fingerprint = _trader_fingerprint(f"{server}|{login}|{symbol}|{magic}|trendline|{name}")
+        state_path = _TRADER_COMMON / f"TraderTL.{fingerprint}.state"
+        if _trader_file_bytes(active, 256) != f"LTTPLAN {id_text} {plan_hash}".encode("ascii"):
+            return False
+        fields = _trader_file_bytes(state_path, 512).decode("ascii").split("|")
+        generation = int(fields[2])
+        if (not 0 < generation <= 999999999 or fields not in (
+                ["TraderTLV3", fingerprint, str(generation), str(generation), working, "0", "0", "0",
+                 str(order_type), f"TL{fingerprint}:{generation}"] for working in ("1", "0"))):
+            return False
+
+        evidence = (f"TraderLegacyMarketClosed1|{id_text}|{owner}|{plan_hash}|{consumed}|"
+                    f"{fingerprint}|{generation}|{order_type}").encode("ascii")
+        if proof.exists():
+            return _trader_file_bytes(proof, 512) == evidence
+        tracked_stat = tracked.stat()
+        tracked_created = getattr(tracked_stat, "st_birthtime", tracked_stat.st_ctime)
+        if fields[4] != "1" or any(not consumed - 1 <= stamp <= consumed + 4 for stamp in
+                                  (tracked_created, active.stat().st_mtime, state_path.stat().st_mtime)):
+            return False
+
+        when = datetime.fromtimestamp(consumed)
+        terminal = _PEPPERSTONE_PRESETS_FOLDER.parents[1]
+        day = when.strftime("%Y%m%d.log")
+        expert = _trader_log_window(terminal / "MQL5" / "Logs" / day, when)
+        trader = re.compile(rf"Trader \({re.escape(symbol)},[A-Z0-9]+\)")
+        own_messages = [(stamp, chart, line) for stamp, chart, line in expert if trader.fullmatch(chart)
+                        and (line.startswith(("Trader: mode=standard_limit preflight", "CTrade::OrderSend:",
+                                              "Trader: mode=standard_limit broker_result",
+                                              "Trader: Pending limit placement failed",
+                                              "Trader: mode=trendline state=unresolved"))
+                             or "outcome=confirmed_pending" in line)]
+        if len(own_messages) != 5 or len({chart for _, chart, _ in own_messages}) != 1:
+            return False
+        (prepared_at, _, prepared), (sent_at, _, sent), (reply_at, _, reply), (_, _, failed), (_, _, reserved) = own_messages
+        price = r"(\d+\.\d+)"
+        terms = re.fullmatch(rf"CTrade::OrderSend: {side} limit {price} {re.escape(symbol)} at "
+                             rf"{price} sl: {price} tp: {price} \[market closed\]", sent)
+        if (not terms or not prepared_at <= sent_at == reply_at
+                or reply != "Trader: mode=standard_limit broker_result retcode=10018 description=market closed order=0 sendOk=false"
+                or failed != "Trader: Pending limit placement failed. retcode=10018 (market closed), order=0, sendOk=false"
+                or not reserved.startswith("Trader: mode=trendline state=unresolved source=OnTimer portable command maintenance ")
+                or not reserved.endswith(f"line={name} generation=0 Reserved generation has no confirmed broker outcome.")):
+            return False
+        volume, entry, sl, tp = terms.groups()
+        if (not prepared.startswith(f"Trader: mode=standard_limit preflight symbol={symbol} side={side} entry={entry} ")
+                or f" sl={sl} tp={tp} volume={Decimal(volume):.8f} " not in prepared
+                or Decimal(entry) - Decimal(sl) != (1 if side == "buy" else -1) * Decimal(settings["SL_PriceDistance"])):
+            return False
+        journal = _trader_log_window(terminal / "logs" / day, when)
+        request_terms = f"{side} limit {volume} {symbol} at {entry} sl: {sl} tp: {tp}"
+        relevant = [(stamp, line) for stamp, source, line in journal
+                    if source == "Trades" and line.startswith(f"'{login}': ") and f" {symbol} " in line]
+        if (relevant != [(prepared_at, f"'{login}': {request_terms}"),
+                         (sent_at, f"'{login}': failed {request_terms} [Market closed]")]
+                or _trader_file_bytes(marker, 64) != id_text.encode("ascii")):
+            return False
+        _atomic_trader_file(proof, evidence)
+        return True
+    except (OSError, ValueError, KeyError, TypeError, IndexError, ArithmeticError):
+        return False
+
+
 def _handoff_preset(snapshot, prepared, context_id, poll):
     if snapshot.get("handoff_error"):
         raise ValueError(snapshot["handoff_error"])
@@ -32481,7 +32640,9 @@ def _handoff_preset(snapshot, prepared, context_id, poll):
                     and status.get("plan_hash") == hashlib.sha256(content).hexdigest()
                     and status.get("plan_context") == context_id)
     reason = status.get("plan_reason") if status.get("plan_id") == plan_id else ""
+    recovering = bool(status.get("reconciliation_id") and _legacy_trader_market_closed_proof(status))
     return dict(acknowledged=acknowledged and not reason, reason=reason or "",
+                recovering=recovering, reconciliation_note=status.get("reconciliation_note") or "",
                 target=f"{target['account_server']} {target['account_login']} / {target['symbol']} / {action.upper()}")
 
 
