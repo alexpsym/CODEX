@@ -22773,7 +22773,8 @@ _counter_update = update_master_journal_workbook_data_only
 def update_master_journal_workbook_data_only(path,snapshot,*args,**kwargs):
     if kwargs.get('preserve_existing_layout'):
         return _saved_journal_update(Path(path), snapshot, incremental=False,
-            statistics_builder=kwargs.get('_statistics_builder'), new_row_ids=kwargs.get('_new_row_ids'))
+            statistics_builder=kwargs.get('_statistics_builder'), new_row_ids=kwargs.get('_new_row_ids'),
+            stop_resync=kwargs.get('_stop_resync', False))
     original_symbols = Path(path).read_bytes()
     result=_counter_update(path,snapshot,*args,**kwargs)
     if result and result.get('ok'):
@@ -23446,6 +23447,8 @@ def verify_saved_journal_workbook(path, *, expected_snapshot=None):
         cells, rows, headers, issues = _saved_journal_map(wb)
         if TRADE_LOG_SHEET not in rows:
             return dict(ok=False, error='saved_journal_identity_mapping', diagnostics={'issues': issues})
+        if corrections := _saved_stop_corrections(cells, rows[TRADE_LOG_SHEET], record):
+            return dict(ok=False, error='stale_saved_stop_metrics', diagnostics={'row_ids': sorted(corrections)})
         calendar_missing_open_time_ids: Set[str] = set()
         if "P&L Calendar" in wb:
             months = _pnl_calendar_month_cells(wb["P&L Calendar"])
@@ -23570,6 +23573,20 @@ def _saved_journal_map(wb):
             # removed sections are left authored, not repaired to a template.
             proposals = defaultdict(list)
             markets = {v: k for k, v in _stats1_market_columns(ws).items()} if ws.title == STATS1_SHEET else {}
+            # These repeated labels have different meanings in the report's
+            # summary, winners and losers sections. Use the existing report
+            # schema only when the saved layout proves the full label order
+            # and has no extra instances of the repeated labels.
+            report_rows = {}
+            if ws.title == REPORT_YEARLY_SHEET or ws.title.isdigit():
+                sectioned = {'R expectancy', 'Avg stop %'}
+                specs = _report_spec_rows(ws)
+                if len(specs) == len(_REPORT_SPECS):
+                    occurrences = Counter(str(ws.cell(row, 1).value or '').strip().casefold()
+                                          for row in range(2, ws.max_row + 1))
+                    expected = Counter(label.strip().casefold() for label, _, _, _ in _REPORT_SPECS)
+                    report_rows = {row: field for row, (label, field, _, _) in specs if label in sectioned
+                                   and occurrences[label.casefold()] == expected[label.casefold()]}
             for (r, c), cell in list(ws._cells.items()):
                 if c < 2 or cell.data_type == 'f':
                     continue
@@ -23581,7 +23598,7 @@ def _saved_journal_map(wb):
                 if not heading:
                     heading = next((str(ws.cell(y, c).value).strip() for y in range(min(5, r - 1), 0, -1)
                                     if isinstance(ws.cell(y, c).value, str) and ws.cell(y, c).value.strip()), '')
-                key = json.dumps([ws.title, label, heading or str(c)])
+                key = json.dumps([ws.title, report_rows.get(r, label), heading or str(c)])
                 proposals[key].append(cell)
             for key, options in proposals.items():
                 if len(options) == 1:
@@ -23601,6 +23618,150 @@ def _saved_journal_map(wb):
                 except (KeyError, ValueError, TypeError):
                     issues.append('STATS2: Account Balances mapping unavailable; saved section retained')
     return cells, rows, headers, issues
+
+
+def _saved_stop_corrections(cells, trade_ids, record):
+    """Find unchanged generated values that still describe the former stop."""
+    ownership = record['cells']
+    authored_metrics = set(record.get('authored_stop_metrics', ()))
+    saved_stop_metrics = set(record.get('saved_stop_metrics', ()))
+    corrected = {}
+
+    def close(a, b):
+        return a is not None and b is not None and math.isclose(a, b, rel_tol=1e-9, abs_tol=1e-13)
+
+    for rid in trade_ids:
+        def cell(header):
+            return cells.get(json.dumps([TRADE_LOG_SHEET, rid, header]))
+
+        def number(item):
+            if item is None or item.data_type != 'n':
+                return None
+            return _decimal_from_value(item.value)
+
+        kind = cell('Row Type')
+        if kind is not None and kind.value not in (None, '', 'trade'):
+            continue
+        side = cell('Side')
+        direction = {'BUY': 1, 'LONG': 1, 'SELL': -1, 'SHORT': -1}.get(
+            str(side.value or '').strip().upper() if side is not None else ''
+        )
+        entry, exit_price, stop = (number(cell(key)) for key in ('Entry Price', 'Exit Price', 'Stop Loss Price'))
+        distance, multiple = (number(cell(key)) for key in ('Stop Loss Distance', 'R-Multiple'))
+        if not direction or entry is None or entry <= 0:
+            continue
+        stop_cell = cell('Stop Loss Price')
+        if stop_cell is None or stop_cell.data_type == 'f':
+            continue
+        new_risk = (entry - stop) * direction if stop is not None and stop > 0 else None
+        new_distance = new_risk / entry if new_risk is not None and new_risk > 0 else None
+        if close(new_distance, distance):
+            continue
+        account, symbol = cell('Account'), cell('Symbol')
+        if new_distance is not None and new_distance > Decimal('0.5') and _trade_row_market({
+            'account': account.value if account is not None else None,
+            'symbol': symbol.value if symbol is not None else None,
+        }) == 'fx':
+            new_distance = None
+
+        move = (exit_price - entry) * direction if exit_price is not None and exit_price > 0 else None
+        distance_key = json.dumps([TRADE_LOG_SHEET, rid, 'Stop Loss Distance'])
+        r_key = json.dumps([TRADE_LOG_SHEET, rid, 'R-Multiple'])
+        if distance is None:
+            # Restore only a blank explicitly generated on an earlier invalid
+            # stop. An authored clear does not grant permission to fill it.
+            saved_distance = cell('Stop Loss Distance')
+            prior_owned = (distance_key in saved_stop_metrics and ownership.get(distance_key) == ['blank']
+                           and new_distance is not None and saved_distance is not None
+                           and _saved_journal_value(saved_distance) == ['blank'])
+            price_r = (prior_owned and move is not None and r_key in saved_stop_metrics
+                       and ownership.get(r_key) == ['blank'])
+            prior_stop = None
+            if not prior_owned:
+                continue
+        else:
+            if distance <= 0:
+                continue
+            prior_stop = entry - direction * entry * distance
+            stop_key = json.dumps([TRADE_LOG_SHEET, rid, 'Stop Loss Price'])
+            recorded_stop = ownership.get(stop_key)
+            prior_owned = bool(recorded_stop and recorded_stop[0] == 'number' and close(Decimal(recorded_stop[1]), prior_stop))
+            # The two legacy outputs must independently encode the same old risk.
+            price_r = move is not None and move != 0 and close(move / (entry * distance), multiple)
+            if prior_stop <= 0 or not (prior_owned or (price_r and new_distance is not None)):
+                continue
+        changes = {}
+        for header, field, after, proven in (
+            ('Stop Loss Distance', 'stop_loss_distance_pct', new_distance, prior_owned or price_r),
+            ('R-Multiple', 'r_multiple', move / new_risk if price_r and new_distance is not None else None, price_r),
+        ):
+            target = cell(header)
+            if target is None or target.data_type != 'n' or not proven:
+                continue
+            key = json.dumps([TRADE_LOG_SHEET, rid, header])
+            if key in authored_metrics or target.comment is not None:
+                continue
+            owned = ownership.get(key)
+            if owned is not None and owned != _saved_journal_value(target):
+                continue
+            if after is None or not close(number(target), after):
+                changes[header] = (key, field, float(after) if after is not None else None)
+        if changes:
+            corrected[rid] = (float(prior_stop) if prior_stop is not None else None, changes)
+    return corrected
+
+
+def _saved_stats1_r_history(cells, saved_rows, corrections):
+    """Recognize a generated R summary saved before later Trade Log imports."""
+    labels = ('Net P/L R multiples', 'Gross IR gain', 'Gross IR loss', 'R expectancy')
+    history = sorted(
+        (row for row in saved_rows.values() if row.get('row_type') == 'trade'
+         and not _target_r_row_is_test_trade(row) and row.get('close_time')
+         and _decimal_from_value(row.get('r_multiple')) is not None),
+        key=lambda row: (str(row['close_time']), str(row['id'])),
+    )
+    verified = set()
+    for market in ('overall', 'fx', 'crypto'):
+        keys = [json.dumps([STATS1_SHEET, label, market]) for label in labels]
+        saved_cells = [cells.get(key) for key in keys]
+        if any(cell is None or cell.data_type != 'n' or cell.comment or cell.hyperlink
+               or _decimal_from_value(cell.value) is None for cell in saved_cells):
+            continue
+        gain = loss = count = 0
+        outcome_sum = defaultdict(float)
+        outcome_count = Counter()
+        corrected_outcomes = set()
+        for row in history:
+            if market != 'overall' and _trade_row_market(row) != market:
+                continue
+            r = float(row['r_multiple'])
+            gain += max(0, r)
+            loss += max(0, -r)
+            count += 1
+            # Legacy R averages split on the sign of recorded R, the
+            # same basis as the saved gross IR gain and loss totals.
+            outcome = -1 if r < 0 else 1 if r > 0 else 0
+            outcome_sum[outcome] += r
+            outcome_count[outcome] += 1
+            repair = corrections.get(str(row['id']))
+            if repair is not None and 'R-Multiple' in repair[1]:
+                corrected_outcomes.add(outcome)
+            net = gain - loss
+            if corrected_outcomes and all(math.isclose(cell.value, value, rel_tol=1e-10, abs_tol=1e-10)
+                                          for cell, value in zip(saved_cells, (net, gain, loss, net / count))):
+                verified.update(keys)
+                for outcome, label in ((-1, 'Avg R loss'), (1, 'Avg R win')):
+                    if outcome not in corrected_outcomes:
+                        continue
+                    key = json.dumps([STATS1_SHEET, label, market])
+                    cell = cells.get(key)
+                    if (cell is not None and cell.data_type == 'n' and not cell.comment and not cell.hyperlink
+                            and _decimal_from_value(cell.value) is not None
+                            and math.isclose(cell.value, outcome_sum[outcome] / outcome_count[outcome],
+                                             rel_tol=1e-10, abs_tol=1e-10)):
+                        verified.add(key)
+                break
+    return verified
 
 
 def _saved_journal_names(payload, record):
@@ -23742,7 +23903,8 @@ def _remove_saved_test_folder_links(candidate, source, ownership, source_rows, t
 
 
 def _saved_journal_update(path, snapshot, *, incremental, account_balance=None,
-                          expected_survivor_row_ids=None, statistics_builder=None, new_row_ids=None):
+                          expected_survivor_row_ids=None, statistics_builder=None, new_row_ids=None,
+                          stop_resync=False):
     """Prepare the canonical generated projection, then permit exact value deltas
     against one saved package. All presentation/unknown parts come from source.
     """
@@ -23787,15 +23949,33 @@ def _saved_journal_update(path, snapshot, *, incremental, account_balance=None,
             'Symbol':'symbol','Side':'side','Qty':'qty','Entry Price':'entry_price',
             'Exit Price':'exit_price','Commission':'commission','Net P/L':'net_profit',
             'Profit %':'result_pct','R-Multiple':'r_multiple','Balance After':'balance_after_trade',
+            'Stop Loss Price':'stop_loss', 'Stop Loss Distance':'stop_loss_distance_pct',
             'Notes':'notes','Currency':'currency', **TRADE_LOG_MANUAL_FIELD_MAP,
             **TRADE_NUMBER_FIELD_MAP}
         preprotected, effective = set(), []
+        recalculated = {}
+        saved_stop_metrics = set(record.get('saved_stop_metrics', ()))
+        authored_stop_metrics = set(record.get('authored_stop_metrics', ()))
+        for row in snapshot.get('items', []):
+            rid = str(row.get('id') or '')
+            if rid not in saved_rows:
+                continue
+            authored = set(row.get('manual_override_fields') or ()) | set(row.get('manual_overrides') or {})
+            for header, field in [('R-Multiple', 'r_multiple'), ('Stop Loss Distance', 'stop_loss_distance_pct')]:
+                if field in authored:
+                    authored_stop_metrics.add(json.dumps([TRADE_LOG_SHEET, rid, header]))
+        corrections = _saved_stop_corrections(old, saved_rows,
+            {**record, 'authored_stop_metrics': authored_stop_metrics})
+        supplied_ids = {str(row.get('id') or '') for row in snapshot.get('items', [])}
+        stop_repair_only = bool(stop_resync and supplied_ids.intersection(corrections) and not new_row_ids)
         for supplied in snapshot.get('items', []):
             row = dict(supplied); identity = str(row.get('id') or '')
             if identity in record['seen_ids'] and identity not in row_index[TRADE_LOG_SHEET]:
                 continue
             saved = saved_rows.get(identity)
             if saved:
+                if stop_repair_only and 'is_test_trade' in saved:
+                    row['is_test_trade'] = saved['is_test_trade']
                 if identity.startswith('pepperstone_mt5:') and saved.get('row_type') == 'trade' and isinstance(saved.get('is_test_trade'), bool):
                     _apply_saved_pepperstone_test(row, saved['is_test_trade'])
                     if saved['is_test_trade'] and saved.get('trade_number'):
@@ -23809,12 +23989,30 @@ def _saved_journal_update(path, snapshot, *, incremental, account_balance=None,
                     previous = record['cells'].get(key)
                     changed = previous is not None and previous != _saved_journal_value(cell)
                     uncertain = previous is None
-                    if changed or uncertain or key in record.get('protected', {}):
-                        row[field] = saved[field]; preprotected.add(key)
-                        if field == 'account': row['account_label'] = saved[field]
+                    protected_input = (changed or uncertain or key in record.get('protected', {})
+                                       or key in saved_stop_metrics or key in authored_stop_metrics)
+                    if stop_repair_only or protected_input:
+                        row[field] = saved[field]
+                        if field == 'account':
+                            row['account_label'] = saved[field]
+                    if protected_input:
+                        preprotected.add(key)
+            if identity in corrections:
+                _, changes = corrections[identity]
+                for header, (key, field, value) in changes.items():
+                    row[field] = value * 100 if value is not None and header == 'Stop Loss Distance' else value
+                    preprotected.discard(key)
+                    recalculated[key] = value
+                    saved_stop_metrics.add(key)
+                saved_stop_metrics.add(json.dumps([TRADE_LOG_SHEET, identity, 'Stop Loss Price']))
+                if 'Stop Loss Distance' in changes and changes['Stop Loss Distance'][2] is None:
+                    # The edited price stays in the workbook, including a clear
+                    # or invalid stop. Derived statistics cannot use that risk.
+                    row['stop_loss'] = None
             effective.append(row)
         effective_changed = effective != snapshot.get('items', [])
         snapshot['items'] = effective
+        snapshot.pop('_report_rows_by_period', None)
         if callable(statistics_builder):
             snapshot['stats'] = statistics_builder(effective, snapshot.get('balances') or [])
         elif effective_changed:
@@ -23829,6 +24027,51 @@ def _saved_journal_update(path, snapshot, *, incremental, account_balance=None,
         os.replace(additive, proposal)
         desired_book = load_workbook(proposal, data_only=False, keep_links=True)
         try:
+            prior_metrics = {}
+            if recalculated and callable(statistics_builder):
+                previous_projection = proposal.with_suffix('.previous.xlsx')
+                try:
+                    previous_rows = []
+                    for row in effective:
+                        rid = str(row.get('id') or '')
+                        if rid not in corrections:
+                            previous_rows.append(row)
+                            continue
+                        old_stop, changes = corrections[rid]
+                        previous_row = dict(row, stop_loss=old_stop)
+                        for _, (_, field, _) in changes.items():
+                            previous_row[field] = saved_rows[rid].get(field)
+                        previous_rows.append(previous_row)
+                    previous_snapshot = dict(snapshot, items=previous_rows,
+                        stats=statistics_builder(previous_rows, snapshot.get('balances') or []))
+                    previous_snapshot.pop('_report_rows_by_period', None)
+                    _counter_build(previous_snapshot, previous_projection, publish_recommendation_assets=False,
+                                   recommendation_workbook_path=path, manual_overrides={})
+                    previous_book = load_workbook(previous_projection, data_only=False)
+                    try:
+                        previous_cells, _, _, _ = _saved_journal_map(previous_book)
+                        prior_metrics = {key: previous.value for key, previous in previous_cells.items()
+                                         if _is_managed_derived_sheet(previous.parent.title)}
+                    finally:
+                        previous_book.close()
+                finally:
+                    previous_projection.unlink(missing_ok=True)
+            saved_links = {}
+            for row in effective if prior_metrics else ():
+                rid = str(row.get('id') or '')
+                number_cell = old.get(json.dumps([TRADE_LOG_SHEET, rid, TRADE_NUMBER_HEADER]))
+                if rid not in saved_rows or number_cell is None or number_cell.hyperlink is None or not number_cell.hyperlink.target:
+                    continue
+                for field, kind in [('r_multiple', 'r'), ('stop_loss', 'pct')]:
+                    before_value = (saved_rows[rid].get('r_multiple') if field == 'r_multiple' else
+                                    saved_rows[rid].get('stop_loss_distance_pct'))
+                    after_value = row.get('r_multiple') if field == 'r_multiple' else _distance_pct_points(row, field)
+                    for value in (before_value, after_value):
+                        label = _format_inline_metric_value(value, kind, row)
+                        saved_links.setdefault(label, set()).add(number_cell.hyperlink.target)
+            statistic_links = {}
+            historical_r_metrics = _saved_stats1_r_history(old, saved_rows, corrections) if prior_metrics else set()
+
             demo_import = snapshot.get('_demo_statement_balance')
             confirmed_balance_cells = set()
             if demo_import:
@@ -23861,6 +24104,8 @@ def _saved_journal_update(path, snapshot, *, incremental, account_balance=None,
             } if "P&L Calendar" in source else set()
             for key, cell in old.items():
                 wanted = desired.get(key)
+                if cell.data_type == 'f' and cell.parent.title == TRADE_LOG_SHEET and key in preprotected:
+                    protected_values[key] = _saved_journal_value(cell)
                 if wanted is None or cell.data_type == 'f':
                     continue
                 if cell.parent.title == "P&L Calendar" and cell.coordinate in generated_month_coordinates:
@@ -23873,6 +24118,34 @@ def _saved_journal_update(path, snapshot, *, incremental, account_balance=None,
                 if effective_changed and not callable(statistics_builder) and cell.parent.title not in (TRADE_LOG_SHEET, SYMBOLS_SHEET):
                     continue
                 previous = owned.get(key)
+                if stop_repair_only and key not in recalculated and key not in historical_r_metrics:
+                    prior_metric = prior_metrics.get(key, wanted.value)
+                    if prior_metric == wanted.value:
+                        if previous is not None and previous != value:
+                            protected_values[key] = value
+                        continue
+                if key in recalculated:
+                    wanted = copy(cell)
+                    wanted.value = recalculated[key]
+                    next_value = _saved_journal_value(wanted)
+                    previous = value
+                elif (key in historical_r_metrics and previous is None
+                      and record.get('protected', {}).get(key, value) == value):
+                    previous = value
+                elif key in prior_metrics and value != next_value and cell.comment is None:
+                    prior = prior_metrics[key]
+                    matches = prior == cell.value or (
+                        isinstance(prior, (int, float)) and isinstance(cell.value, (int, float))
+                        and math.isclose(prior, cell.value, rel_tol=1e-10, abs_tol=1e-12))
+                    if matches:
+                        if cell.hyperlink is None:
+                            previous = value
+                        elif cell.parent.title == STATS1_SHEET:
+                            old_links = saved_links.get(cell.value, set())
+                            new_links = saved_links.get(wanted.value, set())
+                            if old_links == {cell.hyperlink.target} and len(new_links) == 1:
+                                previous = value
+                                statistic_links[cell.coordinate] = (cell.hyperlink.target, next(iter(new_links)))
                 if (previous is None and key in confirmed_balance_cells
                         and record.get('protected', {}).get(key, value) == value):
                     previous = value
@@ -23887,6 +24160,7 @@ def _saved_journal_update(path, snapshot, *, incremental, account_balance=None,
                 if value != next_value:
                     operations.setdefault(cell.parent.title, {})[cell.coordinate] = (wanted, cell)
                     owned[key] = next_value
+                    protected_values.pop(key, None)
                     if cell.parent.title == TRADE_LOG_SHEET:
                         updated.append(json.loads(key)[1])
             # Only genuinely unseen identities append. Seen-but-missing rows
@@ -23961,13 +24235,19 @@ def _saved_journal_update(path, snapshot, *, incremental, account_balance=None,
                                preserved=True, balance_metadata=balance_metadata,
                                ranges=deepcopy(record.get('ranges', {})),
                                legacy=record.get('legacy', not bool(record['cells'])))
+            if saved_stop_metrics:
+                next_record['saved_stop_metrics'] = sorted(saved_stop_metrics)
+            if authored_stop_metrics:
+                next_record['authored_stop_metrics'] = sorted(authored_stop_metrics)
             audit = _saved_journal_patch(original, candidate, source, operations, next_record,
-                append_donor_rows=append_donor_rows, monthly_donor_rows=monthly_donors)
-            _saved_journal_trade_layout(candidate, inserted)
+                append_donor_rows=append_donor_rows, monthly_donor_rows=monthly_donors,
+                stats1_link_updates=statistic_links)
+            if not stop_repair_only:
+                _saved_journal_trade_layout(candidate, inserted)
             test_ids = {rid for rid, row in saved_rows.items()
                         if rid.startswith('pepperstone_mt5:') and row.get('row_type') == 'trade'
                         and row.get('is_test_trade') is True}
-            if test_ids:
+            if test_ids and not stop_repair_only:
                 _remove_saved_test_folder_links(candidate, source, record, row_index[TRADE_LOG_SHEET], test_ids)
                 filled = proposal.with_suffix('.test-fill.xlsx')
                 try:
@@ -23985,6 +24265,7 @@ def _saved_journal_update(path, snapshot, *, incremental, account_balance=None,
                             changed_cells=audit, source_sha256=source_hash,
                             candidate_sha256=hashlib.sha256(candidate.read_bytes()).hexdigest()),
                            trade_numbering=numbering,
+                           recalculated_stop_row_ids=sorted({json.loads(key)[1] for key in recalculated}),
                            calendar_missing_open_time_row_ids=sorted(calendar_missing_open_time_ids),
                            counter_trend='projection completed before final package audit',
                            preservation_contract_verified=True)
@@ -24479,7 +24760,8 @@ def _saved_journal_trade_filter_plan(wb, operations, ownership, workbook_xml):
     return dict(old=ref, new=re.sub(r'\d+$', str(end), ref))
 
 
-def _saved_journal_patch(original, candidate, wb, operations, ownership, *, append_donor_rows=None, monthly_donor_rows=None):
+def _saved_journal_patch(original, candidate, wb, operations, ownership, *, append_donor_rows=None,
+                         monthly_donor_rows=None, stats1_link_updates=None):
     """Copy every original part; change only declared values/affected caches.
     Styles, extensions, relationships, tables and worksheet metadata are never
     round-tripped through openpyxl. Reopen both views AND inverse-audit the ZIP.
@@ -24628,7 +24910,21 @@ def _saved_journal_patch(original, candidate, wb, operations, ownership, *, appe
                     for child in list(item):
                         if child.tag in {ns+'v',ns+'is'}:item.remove(child)
                 if _journal_xml_signature(left)!=_journal_xml_signature(right):raise RuntimeError('Existing cell presentation changed')
-            if added_links:
+            edited_relationships = {}
+            if sheet == STATS1_SHEET and stats1_link_updates:
+                links = list(root.findall(ns + 'hyperlinks/' + ns + 'hyperlink'))
+                relationship_id = '{' + _OFFICE_DOCUMENT_RELATIONSHIP_NAMESPACE + '}id'
+                for coord, (old_target, target) in stats1_link_updates.items():
+                    node, = [link for link in links if link.get('ref') == coord]
+                    rid = node.get(relationship_id)
+                    if not rid or coord not in updates or sum(link.get(relationship_id) == rid for link in links) != 1:
+                        raise ValueError('Ambiguous generated STATS1 trade hyperlink: ' + coord)
+                    relationship, = [rel for rel in rels if rel.get('Id') == rid]
+                    if relationship.get('TargetMode') != 'External' or relationship.get('Target') != old_target:
+                        raise ValueError('Saved STATS1 trade hyperlink changed: ' + coord)
+                    relationship.set('Target', target)
+                    edited_relationships[rid] = old_target
+            if added_links or edited_relationships:
                 links=inverse.find(ns+'hyperlinks')
                 for item in list(links):
                     if item.get('ref') in added_links:links.remove(item)
@@ -24639,6 +24935,7 @@ def _saved_journal_patch(original, candidate, wb, operations, ownership, *, appe
                 old_rels=deepcopy(rels)
                 for item in list(old_rels):
                     if item.get('Id') not in expected:old_rels.remove(item)
+                    elif item.get('Id') in edited_relationships:item.set('Target', edited_relationships[item.get('Id')])
                 if rels_original and _journal_xml_signature(old_rels)!=_journal_xml_signature(ET.fromstring(rels_original)):
                     raise RuntimeError('Existing hyperlink relationships changed')
                 payload=_saved_journal_xml(rels,rels_original) if rels_original else ET.tostring(rels)

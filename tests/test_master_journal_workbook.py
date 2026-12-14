@@ -14361,3 +14361,106 @@ def test_saved_journal_future_trade_order_and_authored_layout(tmp_path, monkeypa
     assert ws.auto_filter.sortState and ws.row_dimensions[4].height==31 and ws.cell(4,h['Notes']).value=='authored note'
     assert ws.cell(5,h['Entry Price']).value is None
     check.close()
+
+
+def test_saved_stop_edits_refresh_owned_r_before_overlapping_import(tmp_path, monkeypatch):
+    import tools.master_journal_workbook as j
+    monkeypatch.setattr(j, 'REPORT_START_YEAR', 2025)
+    monkeypatch.setattr(j, 'REPORT_MIN_END_YEAR', 2026)
+    monkeypatch.setattr(j, 'assign_trade_numbers_and_create_folders', lambda *a, **k: {})
+    monkeypatch.setattr(j, '_load_trade_allocations', lambda: {})
+    base = dict(id='buy', row_type='trade', symbol='EURUSD', asset_class='fx', side='BUY',
+                open_time='2025-12-31T15:00:00Z', close_time='2026-01-01T12:00:00Z',
+                account='OANDA DEMO', entry_price=1.25, exit_price=1.125, stop_loss=1.21875,
+                take_profit=1.5, r_multiple=-4., result_pct=-1.5, qty=1000, net_profit=-25)
+    rows = [base,
+            dict(base, id='sell', side='SELL', symbol='GBPUSD', exit_price=1.375, stop_loss=1.28125, take_profit=1),
+            dict(base, id='manual', symbol='EURCAD', r_multiple=-3.7),
+            dict(base, id='authored-equal', symbol='AUDCAD', manual_override_fields=['r_multiple']),
+            dict(base, id='invalid', symbol='AUDUSD'),
+            dict(base, id='formula', symbol='NZDUSD', is_test_trade=True),
+            dict(base, id='unrelated', symbol='GBPCAD', r_multiple=None)]
+    snapshot = dict(items=rows, balances=[], stats={})
+    path = tmp_path/'trades.xlsx'
+    assert j._counter_build(snapshot, path, publish_recommendation_assets=False)['ok']
+    j._saved_journal_seed(path)
+    wb = load_workbook(path)
+    ws = wb['Trade Log']
+    _, index, maps, _ = j._saved_journal_map(wb)
+    h = maps[ws.title]
+    index = index[ws.title]
+    for rid, val in {'buy': 1.1875, 'sell': 1.375, 'manual': 1.1875, 'authored-equal': 1.1875, 'invalid': 1.25, 'formula': 1.1875}.items():
+        ws.cell(index[rid], h['Stop Loss Price']).value = val
+    formula = ws.cell(index['formula'], h['R-Multiple'])
+    formula.value = '=-4'
+    formula_coordinate = formula.coordinate
+    ws.cell(index['manual'], h['Notes']).value = 'Keep this note'
+    wb.save(path)
+    wb.close()
+    _seed_formula_cached_value(path, 'Trade Log', formula_coordinate, -4)
+
+    # A Resync source may offer unwritten derived values for unrelated rows.
+    # The stop-only projection must use the values actually saved in Excel.
+    offered = [dict(row, r_multiple=-4) if row['id'] == 'unrelated' else row for row in rows]
+    projected = []
+
+    def record_stats(items, balances):
+        projected.append({row['id']: row['r_multiple'] for row in items})
+        return {}
+
+    pure = j.update_master_journal_workbook_data_only(path, dict(snapshot, items=offered),
+        preserve_existing_layout=True, publish_recommendation_assets=False,
+        _statistics_builder=record_stats, _stop_resync=True)
+    assert pure['ok'], pure
+    assert len(projected) == 2 and all(result['unrelated'] is None for result in projected)
+    assert j.verify_saved_journal_workbook(Path(pure['candidate_path']))['ok']
+
+    # Same saved package path as the actual overlapping import: old values for
+    # both matching executions plus one new row. The BUY remains a genuine -2R.
+    new = dict(base, id='new', symbol='USDCAD', open_time='2026-01-02T15:00:00Z',
+               close_time='2026-01-02T16:00:00Z')
+    result = j.update_master_journal_workbook_incremental(path, [*rows, new])
+    assert result['ok'], result
+    for _ in range(2):
+        wb = load_workbook(path)
+        ws = wb['Trade Log']
+        _, mapped, headers, _ = j._saved_journal_map(wb)
+        cols = headers[ws.title]
+        def value(rid, label):
+            return ws.cell(mapped[ws.title][rid], cols[label]).value
+        assert value('buy','Stop Loss Price') == 1.1875
+        assert value('buy','Stop Loss Distance') == .05
+        assert value('buy','R-Multiple') == -2
+        assert value('sell','Stop Loss Distance') == .1
+        assert value('sell','R-Multiple') == -1
+        assert value('manual','R-Multiple') == -3.7
+        assert value('manual','Notes') == 'Keep this note'
+        assert value('authored-equal','Stop Loss Distance') == .05
+        assert value('authored-equal','R-Multiple') == -4
+        assert value('invalid','Stop Loss Price') == 1.25
+        assert value('invalid','Stop Loss Distance') is None
+        assert value('invalid','R-Multiple') is None
+        assert value('formula','R-Multiple') == '=-4'
+        assert value('unrelated','R-Multiple') is None
+        assert set(mapped[ws.title]) == {r['id'] for r in [*rows, new]}
+        wb.close()
+        assert j.update_master_journal_workbook_incremental(path, rows)['ok']
+
+    wb = load_workbook(path)
+    ws = wb['Trade Log']
+    _, mapped, headers, _ = j._saved_journal_map(wb)
+    cols = headers[ws.title]
+    ws.cell(mapped[ws.title]['invalid'], cols['Stop Loss Price']).value = 1.1875
+    formula_coordinate = ws.cell(mapped[ws.title]['formula'], cols['R-Multiple']).coordinate
+    wb.save(path)
+    wb.close()
+    _seed_formula_cached_value(path, 'Trade Log', formula_coordinate, -4)
+    assert j.update_master_journal_workbook_incremental(path, rows)['ok']
+    wb = load_workbook(path, data_only=True)
+    ws = wb['Trade Log']
+    _, mapped, headers, _ = j._saved_journal_map(wb)
+    invalid_row = mapped[ws.title]['invalid']
+    assert ws.cell(invalid_row, headers[ws.title]['Stop Loss Distance']).value == .05
+    assert ws.cell(invalid_row, headers[ws.title]['R-Multiple']).value == -2
+    assert ws[formula_coordinate].value == -4
+    wb.close()

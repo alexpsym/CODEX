@@ -43862,6 +43862,7 @@ def _sync_master_journal_workbook_unlocked(*, defer_github_sync: bool = False, e
                     publish_recommendation_assets=False,
                     _statistics_builder=_compute_journal_stats_with_period_reports,
                     _new_row_ids=new_row_ids | monthly_appends.keys(),
+                    _stop_resync=sync_caller == "resync",
                 )
                 if not bool((update_result or {}).get("ok")):
                     raise RuntimeError(str((update_result or {}).get("error") or "Trading Journal data-only update failed."))
