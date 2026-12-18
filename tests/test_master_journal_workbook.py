@@ -14184,7 +14184,14 @@ def test_saved_journal_trade_log_filter_covers_owned_tail(tmp_path, monkeypatch)
     monkeypatch.setattr(j,'REPORT_START_YEAR',2026);monkeypatch.setattr(j,'REPORT_MIN_END_YEAR',2026)
     monkeypatch.setattr(j,'assign_trade_numbers_and_create_folders',lambda *a,**k:{})
     small=tmp_path/'small.xlsx';snapshot=sample_snapshot();j._counter_build(snapshot,small,publish_recommendation_assets=False)
-    book=load_workbook(small);ws=book['Trade Log'];ws.auto_filter.add_filter_column(3,['Bybit Demo']);ws.auto_filter.add_sort_condition('B4:B4');book.save(small);book.close();j._saved_journal_seed(small)
+    book=load_workbook(small);ws=book['Trade Log']
+    # This filter test needs an unambiguous grid donor. The two-row template
+    # otherwise contains only two different perimeter border variants.
+    for left,right in zip(ws[4],ws[5]):
+        right._style=copy(left._style)
+    ws.auto_filter.add_filter_column(3,['Bybit Demo'])
+    ws.auto_filter.add_sort_condition('B4:B4')
+    book.save(small);book.close();j._saved_journal_seed(small)
     raw=parts(small)
     with zipfile.ZipFile(small) as z:smallpart=j._worksheet_ooxml_part_name(z,'Trade Log')
     old_filter=ET.fromstring(raw[smallpart]).find(ns+'autoFilter');ref=old_filter.get('ref');end=range_boundaries(ref)[3]
@@ -14243,6 +14250,15 @@ def test_saved_journal_legacy_trade_order_and_formats(tmp_path, monkeypatch):
     styles={identity:[original_styles[row].get(c,'0') for c in range(1,52)] for identity,row in indices.items()}
     links={identity:deepcopy(ws.cell(row,1).hyperlink) for identity,row in indices.items()}
     row_settings={identity:dict(ws.row_dimensions[row]) for identity,row in indices.items()}
+    def stamp(identity):
+        row=indices[identity]
+        field='Open Time' if ws.cell(row,headers['Row Type']).value=='trade' else 'Close Time'
+        value=ws.cell(row,headers[field]).value
+        return value if value is not None else datetime.min
+    ordered=sorted(sorted(indices,key=indices.get),key=stamp,reverse=True)
+    positions={identity:row for row,identity in enumerate(ordered,4)}
+    position_by_old={r:positions[identity] for identity,r in indices.items()}
+    original_validation=[[str(ref) for ref in item.sqref.ranges] for item in ws.data_validations.dataValidation]
     old.close();book.close()
     monkeypatch.setattr(j,'REPORT_START_YEAR',2026);monkeypatch.setattr(j,'REPORT_MIN_END_YEAR',2026)
     empty=dict(items=[],balances=[],stats={'totals':{},'groups':{}})
@@ -14254,8 +14270,36 @@ def test_saved_journal_legacy_trade_order_and_formats(tmp_path, monkeypatch):
     candidate_styles=saved_styles(after[trade_part])
     with zipfile.ZipFile(path) as z:
         part=j._worksheet_ooxml_part_name(z,'Trade Log');sim=j._worksheet_ooxml_part_name(z,' SIM')
+        calendar_part=j._worksheet_ooxml_part_name(z,'P&L Calendar')
     for name,raw in before.items():
-        if name not in (part,'xl/styles.xml','xl/workbook.xml'):assert after[name]==raw,name
+        if name not in (part,'xl/styles.xml','xl/workbook.xml',calendar_part):assert after[name]==raw,name
+    # The historical blob pre-dates opening-month attribution. Allow only the
+    # generated Calendar summaries to refresh, with all presentation retained.
+    historical_book=load_workbook(path)
+    final_book=load_workbook(candidate)
+    try:
+        old_months=j._pnl_calendar_month_cells(historical_book['P&L Calendar'])
+        final_months=j._pnl_calendar_month_cells(final_book['P&L Calendar'])
+        assert final_months.keys()==old_months.keys()
+        grouped=j._pnl_calendar_projection(historical_book,headers,indices.values(),path)
+        a,b=(ET.fromstring(parts[calendar_part]) for parts in (before,after))
+        old_cells={cell.get('r'):cell for cell in a.findall('.//'+ns+'c')}
+        final_cells={cell.get('r'):cell for cell in b.findall('.//'+ns+'c')}
+        for month, saved in old_months.items():
+            if not j._pnl_calendar_is_summary(saved):
+                continue
+            shown=final_months[month]
+            assert (shown.value or None)==j._pnl_calendar_expected_text(grouped.get(month))
+            if saved.value!=shown.value:
+                left=old_cells[saved.coordinate]
+                right=final_cells[shown.coordinate]
+                right.attrib.pop('t',None)
+                if left.get('t'):right.set('t',left.get('t'))
+                right[:]=[n for n in right if n.tag not in {ns+'v',ns+'is'}]
+                right.extend(deepcopy(n) for n in left if n.tag in {ns+'v',ns+'is'})
+        assert j._journal_xml_signature(a)==j._journal_xml_signature(b)
+    finally:
+        final_book.close();historical_book.close()
     assert after[sim]==before[sim]
     assert sum(c.find(ns+'f') is not None and c.find(ns+'v') is not None and c.find(ns+'v').text is not None for c in ET.fromstring(after[sim]).findall('.//'+ns+'c'))==511
     for group in ET.fromstring(before['xl/styles.xml']):
@@ -14265,11 +14309,11 @@ def test_saved_journal_legacy_trade_order_and_formats(tmp_path, monkeypatch):
     for mode in (False,True):
         check=load_workbook(candidate,data_only=mode);sheet=check['Trade Log'];actual=j._saved_journal_map(check)[1]['Trade Log']
         assert set(actual)==set(indices) and len(actual)==1581
-        assert {actual[i] for i in tail}==set(range(4,12))
-        assert sheet['A11'].value=='C385'
-        assert sheet.cell(11,headers['Entry Price']).number_format=='0.00000'
+        assert actual==positions
+        assert sheet.cell(actual[elsa],1).value=='C385'
+        assert sheet.cell(actual[elsa],headers['Entry Price']).number_format=='0.00000'
         assert sheet.auto_filter.ref=='A3:AY1584'
-        assert sheet['A11'].fill.fgColor.rgb[-6:]==j.LOSS_FILL
+        assert sheet.cell(actual[elsa],1).fill.fgColor.rgb[-6:]==j.LOSS_FILL
         ake=next(i for i in tail if values[i][0]=='C388')
         assert sheet.cell(actual[ake],1).fill.fgColor.rgb[-6:]==j.PROFIT_FILL
         for identity,row in actual.items():
@@ -14286,17 +14330,28 @@ def test_saved_journal_legacy_trade_order_and_formats(tmp_path, monkeypatch):
                 if links[identity]:assert copy(sheet.cell(row,1).font)==linked_font
                 else:assert copy(sheet.cell(row,1).font)==base_font
             assert dict(sheet.row_dimensions[row])==row_settings[identity]
-        close=[sheet.cell(r,headers['Close Time']).value or sheet.cell(r,headers['Open Time']).value for r in range(4,1585)]
-        assert close==sorted(close,reverse=True)
+        opened=[sheet.cell(r,headers['Open Time']).value for r in sorted(actual.values())
+                if sheet.cell(r,headers['Row Type']).value=='trade']
+        assert opened==sorted(opened,reverse=True)
         cf=sheet.conditional_formatting._cf_rules
-        assert any(str(k.sqref)=='B12:AO12 AQ12:AY12' and any(r.priority==3 for r in rules) for k,rules in cf.items())
-        assert not any(str(k.sqref)=='B4:AO4 AQ4:AY4' for k in cf)
+        new_anchor=position_by_old[4]
+        assert any(str(k.sqref)==f'B{new_anchor}:AO{new_anchor} AQ{new_anchor}:AY{new_anchor}'
+                   and any(r.priority==3 for r in rules) for k,rules in cf.items())
         assert any(str(k.sqref)=='A4:AY1584' for k in cf)
-        assert any('AJ12:AO1556' in str(d.sqref) for d in sheet.data_validations.dataValidation)
+        def validation_members(refs, remap):
+            members=set()
+            for ref in refs:
+                left,top,right,bottom=range_boundaries(ref)
+                members.update((col,remap.get(row,row)) for col in range(left,right+1) for row in range(top,bottom+1))
+            return members
+        actual_validations=sheet.data_validations.dataValidation
+        assert len(actual_validations)==len(original_validation)
+        for rule, initial in zip(actual_validations, original_validation):
+            assert validation_members([str(ref) for ref in rule.sqref.ranges],{})==validation_members(initial,position_by_old)
         assert {values[i][0] for i in tail if links[i]}=={'C389','C388','C386','C385'}
         check.close()
     after_cells={c.get('r'):c for c in ET.fromstring(after[part]).findall('.//'+ns+'c')}
-    assert after_cells[get_column_letter(headers['Entry Price'])+'11'].find(ns+'v').text.encode('ascii')==original_entry
+    assert after_cells[get_column_letter(headers['Entry Price'])+str(positions[elsa])].find(ns+'v').text.encode('ascii')==original_entry
     phase('repeat normal writer for idempotence')
     repeat=j.update_master_journal_workbook_data_only(candidate,empty,preserve_existing_layout=True,publish_recommendation_assets=False,_new_row_ids=set())
     assert repeat['ok'],repeat
@@ -14304,7 +14359,7 @@ def test_saved_journal_legacy_trade_order_and_formats(tmp_path, monkeypatch):
     for name in [part,'xl/styles.xml',sim]:assert repeated[name]==after[name],name
     assert path.read_bytes()==original
     phase('complete')
-    print('ORDER_FORMAT_ACCEPTANCE '+json.dumps(dict(candidate=str(candidate),sha256=hashlib.sha256(candidate.read_bytes()).hexdigest(),ids=1581,caches=511,first_rows='4-11',C385='row11 red',C388='green')),flush=True)
+    print('ORDER_FORMAT_ACCEPTANCE '+json.dumps(dict(candidate=str(candidate),sha256=hashlib.sha256(candidate.read_bytes()).hexdigest(),ids=1581,caches=511,order='Open Time',C385=f'row {positions[elsa]} red',C388='green')),flush=True)
 
 
 def test_saved_journal_future_trade_order_and_authored_layout(tmp_path, monkeypatch):
@@ -14464,3 +14519,196 @@ def test_saved_stop_edits_refresh_owned_r_before_overlapping_import(tmp_path, mo
     assert ws.cell(invalid_row, headers[ws.title]['R-Multiple']).value == -2
     assert ws[formula_coordinate].value == -4
     wb.close()
+
+
+def test_saved_trade_log_open_time_order_keeps_records_and_filter_in_sync(tmp_path, monkeypatch):
+    from openpyxl.comments import Comment
+    from openpyxl.formatting.rule import FormulaRule
+    from openpyxl.worksheet.datavalidation import DataValidation
+    from xml.etree import ElementTree as ET
+    from io import BytesIO
+    from zipfile import ZipFile
+    import tools.master_journal_workbook as journal
+
+    monkeypatch.setattr(journal, 'REPORT_START_YEAR', 2026)
+    monkeypatch.setattr(journal, 'REPORT_MIN_END_YEAR', 2026)
+    monkeypatch.setattr(journal, 'assign_trade_numbers_and_create_folders', lambda *a, **k: {})
+    monkeypatch.setattr(journal, '_load_trade_allocations', lambda: {})
+    seed = sample_snapshot()['items'][0]
+    def trade(identity, opened, closed, **extra):
+        return dict(seed, **dict(extra, id=identity, trade_number=None, raw_refs={},
+                    open_time=f'2026-{opened}T03:00:00Z', close_time=f'2026-{closed}T03:00:00Z'))
+
+    existing = [
+        trade('existing-tie', '04-01', '04-08'),
+        trade('opens-earlier-closes-later', '02-01', '11-01'),
+        dict(id='saved-cashflow', row_type='cashflow', account='BYBIT DEMO',
+             symbol='CASHFLOW', open_time='2026-01-05T03:00:00Z',
+             close_time='2026-01-05T03:00:00Z', net_profit=0, qty=0),
+    ]
+    new = [
+        trade('backfill', '01-01', '12-01', result_pct=-0.1, net_profit=-9),
+        trade('incoming-tie', '04-01', '04-02', is_test_trade=True),
+        trade('newest', '05-01', '05-02', result_pct=0.2, net_profit=12),
+    ]
+    path = tmp_path / 'saved.xlsx'
+    assert journal._counter_build(dict(items=existing, balances=[], stats={}), path,
+                                  publish_recommendation_assets=False)['ok']
+    book = load_workbook(path)
+    ws = book['Trade Log']
+    # Leave one interior vacant slot and a sparse formatting-only tail, much
+    # farther down than the next record. Neither is an additional trade.
+    ws.insert_rows(5)
+    index = journal._saved_journal_map(book)[1][ws.title]
+    headers = journal._trade_log_header_map(ws)
+    end = max(index.values())
+    identity_col = get_column_letter(headers['Row ID'])
+    ws.auto_filter.ref = f'A3:{identity_col}{end}'
+    ws.auto_filter.add_sort_condition(f'B4:B{end}', descending=True)
+    ws.auto_filter.add_filter_column(headers['Account'] - 1, ['BYBIT DEMO'])
+    tracked = index['existing-tie']
+    ws.cell(tracked, headers['Notes'], 'authored note').comment = Comment('identity-bound comment', 'Test')
+    ws.cell(tracked, 1, 'C991').hyperlink = 'https://example.invalid/existing-tie'
+    ws.row_dimensions[tracked].height = 31
+    ws.row_dimensions[tracked].hidden = True
+    ws['A500'].font = Font(italic=True)
+    ws.conditional_formatting.add(f'C{tracked}:D{tracked}', FormulaRule(formula=[f'$B{tracked}>0'], font=Font(bold=True)))
+    dv = DataValidation(type='list', formula1='"Yes,No"')
+    ws.add_data_validation(dv)
+    dv.add(f'A{tracked}')
+    authored = book.create_sheet('Authored links')
+    authored['A1'] = f"='Trade Log'!A{tracked}"
+    authored['A2'] = 'Jump to existing trade'
+    from openpyxl.worksheet.hyperlink import Hyperlink
+    authored['A2'].hyperlink = Hyperlink(ref='A2', location=f"'Trade Log'!A{tracked}")
+    target_formula = ws.cell(tracked, headers['Early Close'])
+    target_formula.value = '=1+1'
+    old_formula = target_formula.coordinate
+    ws.print_title_rows = '1:3'
+    book.save(path)
+    book.close()
+    ns = '{' + journal._SPREADSHEETML_NAMESPACE + '}'
+    template = path.read_bytes()
+    with ZipFile(BytesIO(template)) as before, ZipFile(path, 'w') as after:
+        part = journal._worksheet_ooxml_part_name(before, 'Trade Log')
+        doc = ET.fromstring(before.read(part))
+        fcell = next(cell for cell in doc.findall('.//'+ns+'c') if cell.get('r') == old_formula)
+        fcell.find(ns+'v').text = '2'
+        work_xml = ET.fromstring(before.read('xl/workbook.xml'))
+        tab = next(node for node in work_xml.findall(ns+'sheets/'+ns+'sheet') if node.get('name') == 'Trade Log')
+        chain = ET.Element(ns+'calcChain')
+        ET.SubElement(chain, ns+'c', r=old_formula, i=tab.get('sheetId'))
+        for name in before.namelist():
+            payload = before.read(name)
+            if name == part:
+                payload = journal._saved_journal_xml(doc, payload)
+            elif name == '[Content_Types].xml':
+                types = ET.fromstring(payload)
+                folder = types.tag.rsplit('}', 1)[0] + '}'
+                ET.SubElement(types, folder+'Override', PartName='/xl/calcChain.xml',
+                              ContentType='application/vnd.openxmlformats-officedocument.spreadsheetml.calcChain+xml')
+                payload = journal._saved_journal_xml(types, payload)
+            elif name == 'xl/_rels/workbook.xml.rels':
+                rels = ET.fromstring(payload)
+                folder = rels.tag.rsplit('}', 1)[0] + '}'
+                ET.SubElement(rels, folder+'Relationship', Id='rIdJob12CalcChain', Target='calcChain.xml',
+                              Type=journal._OFFICE_DOCUMENT_RELATIONSHIP_NAMESPACE+'/calcChain')
+                payload = journal._saved_journal_xml(rels, payload)
+            after.writestr(name, payload)
+        after.writestr('xl/calcChain.xml', ET.tostring(chain))
+    journal._saved_journal_seed(path)
+
+    result = journal.update_master_journal_workbook_incremental(path, new)
+    assert result['ok'] and set(result['inserted_row_ids']) == {row['id'] for row in new}
+    assert journal.verify_saved_journal_workbook(path)['ok']
+    reopened = load_workbook(path)
+    sheet = reopened['Trade Log']
+    final = journal._saved_journal_map(reopened)[1][sheet.title]
+    assert list(sorted(final, key=final.get)) == [
+        'newest', 'existing-tie', 'incoming-tie', 'opens-earlier-closes-later', 'saved-cashflow', 'backfill']
+    assert sorted(final.values()) == list(range(4, 10))
+    assert sheet.auto_filter.ref == f'A3:{identity_col}9'
+    assert sheet.auto_filter.sortState.ref == f'A4:{identity_col}9'
+    assert sheet.auto_filter.sortState.sortCondition[0].ref == 'B4:B9'
+    assert list(sheet.auto_filter.filterColumn[0].filters.filter) == ['BYBIT DEMO']
+    at = final['existing-tie']
+    assert sheet.row_dimensions[at].height == 31 and sheet.row_dimensions[at].hidden
+    assert sheet.cell(at, headers['Notes']).comment.text == 'identity-bound comment'
+    assert sheet.cell(at, 1).hyperlink.target == 'https://example.invalid/existing-tie'
+    assert sheet['A500'].font.italic
+    assert any(str(r.sqref) == f'A{at}' and r.formula1 == '"Yes,No"' for r in sheet.data_validations.dataValidation)
+    assert any(str(k.sqref) == f'C{at}:D{at}' and rules[0].formula == [f'$B{at}>0']
+               for k, rules in sheet.conditional_formatting._cf_rules.items())
+    assert reopened['Authored links']['A1'].value == f"='Trade Log'!A{at}"
+    assert reopened['Authored links']['A2'].hyperlink.location == f"'Trade Log'!A{at}"
+    assert sheet.print_title_rows == '$1:$3'
+    moved_formula = sheet.cell(at, headers['Early Close'])
+    assert moved_formula.value == '=1+1'
+    assert sheet.cell(final['newest'], 1).fill.fgColor.rgb[-6:] == journal.PROFIT_FILL
+    assert sheet.cell(final['incoming-tie'], 1).fill.fgColor.rgb[-6:] == journal.TEST_TRADE_FILL
+    assert sheet.cell(final['backfill'], 1).fill.fgColor.rgb[-6:] == journal.LOSS_FILL
+    reopened.close()
+    with ZipFile(path) as package:
+        workbook_xml = ET.fromstring(package.read('xl/workbook.xml'))
+        calc_chain = ET.fromstring(package.read('xl/calcChain.xml'))
+        assert calc_chain.find(ns+'c').get('r') == moved_formula.coordinate
+        raw_sheet = ET.fromstring(package.read(journal._worksheet_ooxml_part_name(package, 'Trade Log')))
+        cached = next(cell for cell in raw_sheet.findall('.//'+ns+'c') if cell.get('r') == moved_formula.coordinate)
+        assert cached.find(ns+'v').text == '2'
+    index_in_book = reopened.sheetnames.index('Trade Log')
+    name, = [n for n in workbook_xml.findall(ns+'definedNames/'+ns+'definedName')
+             if journal._saved_journal_filter_name_matches(n, 'Trade Log', index_in_book, f'A3:{identity_col}9')]
+    assert name.get('hidden') == '1'
+    repeated = journal.update_master_journal_workbook_incremental(path, new)
+    assert repeated['ok'] and not repeated['inserted_row_ids']
+    check = load_workbook(path)
+    assert journal._saved_journal_map(check)[1]['Trade Log'] == final
+    check.close()
+    # A verification refusal can never be an after-the-fact rejection of an
+    # already replaced canonical workbook.
+    later = trade('later', '06-01', '06-02')
+    assert journal.update_master_journal_workbook_incremental(path, [later])['ok']
+    workbook = load_workbook(path)
+    assert journal._saved_journal_map(workbook)[1]['Trade Log']['later'] == 4
+    workbook.close()
+    original = path.read_bytes()
+    with monkeypatch.context() as patch:
+        called = []
+        def reject(candidate, **kwargs):
+            called.append(Path(candidate))
+            return {'ok': False, 'error': 'stale_trade_log_filter_coverage'}
+        patch.setattr(journal, 'verify_saved_journal_workbook', reject)
+        with pytest.raises(ValueError, match='Prepared incremental workbook failed verification'):
+            journal.update_master_journal_workbook_incremental(path, [new[0]])
+        assert len(called) == 1 and called[0] != path
+    assert path.read_bytes() == original
+
+
+def test_saved_trade_log_preserves_a_partial_descending_open_time_sort(tmp_path, monkeypatch):
+    import tools.master_journal_workbook as journal
+    from zipfile import ZipFile
+
+    monkeypatch.setattr(journal, 'REPORT_START_YEAR', 2026)
+    monkeypatch.setattr(journal, 'REPORT_MIN_END_YEAR', 2026)
+    path = tmp_path / 'authored-partial-sort.xlsx'
+    assert journal._counter_build(sample_snapshot(), path, publish_recommendation_assets=False)['ok']
+    book = load_workbook(path)
+    try:
+        ws = book['Trade Log']
+        headers = journal._trade_log_header_map(ws)
+        end = max(journal._saved_journal_map(book)[1]['Trade Log'].values())
+        bottom = get_column_letter(headers['Row ID']) + str(end)
+        sort_col = get_column_letter(headers['Open Time'])
+        ws.auto_filter.ref = 'A3:' + bottom
+        ws.auto_filter.add_sort_condition(f'{sort_col}4:{sort_col}4', descending=True)
+        ws.auto_filter.sortState.ref = 'A4:' + bottom
+        book.save(path)
+        with ZipFile(path) as package:
+            sheet_xml = ET.fromstring(package.read(journal._worksheet_ooxml_part_name(package, ws.title)))
+            assert not journal._saved_journal_normal_trade_order(ws, headers, sheet_xml)
+            sort = journal._saved_journal_open_sort(headers, sheet_xml)
+            assert sort is not None
+            sort[1].set('ref', f'{sort_col}4:{sort_col}{end}')
+            assert journal._saved_journal_normal_trade_order(ws, headers, sheet_xml)
+    finally:
+        book.close()

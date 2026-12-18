@@ -23447,6 +23447,11 @@ def verify_saved_journal_workbook(path, *, expected_snapshot=None):
         cells, rows, headers, issues = _saved_journal_map(wb)
         if TRADE_LOG_SHEET not in rows:
             return dict(ok=False, error='saved_journal_identity_mapping', diagnostics={'issues': issues})
+        with zipfile.ZipFile(path) as package:
+            part = _worksheet_ooxml_part_name(package, TRADE_LOG_SHEET)
+            if coverage := _saved_journal_trade_filter_plan(
+                    wb, {}, record, package.read('xl/workbook.xml'), package.read(part), verify=True):
+                return dict(ok=False, error='stale_trade_log_filter_coverage', diagnostics=coverage)
         if corrections := _saved_stop_corrections(cells, rows[TRADE_LOG_SHEET], record):
             return dict(ok=False, error='stale_saved_stop_metrics', diagnostics={'row_ids': sorted(corrections)})
         calendar_missing_open_time_ids: Set[str] = set()
@@ -23558,8 +23563,9 @@ def _saved_journal_map(wb):
                 hm = _trade_log_header_map(ws)
             headers[ws.title] = hm
             index = {}
-            for r in range(header_end + 1, ws.max_row + 1):
-                identity = str(ws.cell(r, identity_col).value or '').strip()
+            for r, id_cell in sorted((row, cell) for (row, col), cell in ws._cells.items()
+                                     if col == identity_col and row > header_end):
+                identity = str(id_cell.value or '').strip()
                 if not identity:
                     continue
                 if identity in index:
@@ -24178,13 +24184,16 @@ def _saved_journal_update(path, snapshot, *, incremental, account_balance=None,
                 ws = source[sheet]
                 last = max([ws.max_row, *[r.max_row for r in ws.merged_cells.ranges]])
                 template_row = max(row_index[sheet].values(), default=None)
+                if sheet == TRADE_LOG_SHEET:
+                    candidate_rows = _saved_journal_trade_append_rows(ws, template_row)
+
                 for identity, row in projected_rows[sheet].items():
                     if identity in row_index[sheet]:
                         continue
                     if sheet == TRADE_LOG_SHEET and (identity in record['seen_ids'] or
                             (record.get('legacy', not bool(record['cells'])) and identity not in explicit_ids)):
                         continue
-                    last += 1
+                    last = next(candidate_rows) if sheet == TRADE_LOG_SHEET else last + 1
                     if last > 1048576:
                         raise ValueError('No unoccupied append row in ' + sheet)
                     if template_row is not None:
@@ -24241,7 +24250,7 @@ def _saved_journal_update(path, snapshot, *, incremental, account_balance=None,
                 next_record['authored_stop_metrics'] = sorted(authored_stop_metrics)
             audit = _saved_journal_patch(original, candidate, source, operations, next_record,
                 append_donor_rows=append_donor_rows, monthly_donor_rows=monthly_donors,
-                stats1_link_updates=statistic_links)
+                stats1_link_updates=statistic_links, compact_trade_rows=not stop_repair_only)
             if not stop_repair_only:
                 _saved_journal_trade_layout(candidate, inserted)
             test_ids = {rid for rid, row in saved_rows.items()
@@ -24291,6 +24300,10 @@ def _saved_journal_update(path, snapshot, *, incremental, account_balance=None,
             finally:
                 verified.close()
         if incremental:
+            # Reject a coverage or identity failure before replacing the source.
+            verification = verify_saved_journal_workbook(candidate)
+            if not verification or not verification.get('ok'):
+                raise ValueError('Prepared incremental workbook failed verification: ' + str(verification))
             # Established service reservation surrounds this operation. Recheck
             # immediately before the single canonical replacement.
             if _saved_journal_identity(path) != original_identity or path.read_bytes() != original:
@@ -24398,8 +24411,10 @@ def _saved_journal_trade_style_bases(wb, ws, rows, styles, index, headers, exclu
         signatures = {}
         for row in eligible:
             sid = saved[row].get(col,0); xf = xfs[sid]; alignment = xf.find(ns+'alignment')
+            # Omitted and empty alignment elements have the same saved
+            # defaults. Generated rows can use the latter after an import.
             signature = (xf.get('borderId','0'),
-                         _journal_xml_signature(alignment) if alignment is not None else None)
+                         Alignment.from_tree(alignment) if alignment is not None else Alignment())
             signatures[row] = (signature,sid)
         signature = majority([value[0] for value in signatures.values()],label+' border/alignment')
         donors = [row for row,(value,_) in signatures.items() if value==signature]
@@ -24413,10 +24428,83 @@ def _saved_journal_trade_style_bases(wb, ws, rows, styles, index, headers, exclu
     return result
 
 
-def _saved_journal_trade_layout(path, inserted):
-    """Finish saved records, not a rebuilt sheet: audited row permutation and
-    append-only style definitions. A changed/authored layout is never sorted.
+def _saved_journal_plain_trade_rows(ws, rows):
+    """Only vacant rows may be reused or compacted. Body merges, tables, and
+    authored blank cells with comments or hyperlinks also occupy their slots.
     """
+    if not rows:
+        return True
+    first, last = min(rows), max(rows)
+    if any(r.min_row <= last and r.max_row >= first for r in ws.merged_cells.ranges):
+        return False
+    if any(range_boundaries(t.ref)[1] <= last and range_boundaries(t.ref)[3] >= first
+           for t in ws.tables.values()):
+        return False
+    return not any(row in rows and (cell.value not in (None, '') or cell.comment or cell.hyperlink)
+                   for (row, _), cell in ws._cells.items())
+
+
+def _saved_journal_trade_append_rows(ws, last_record):
+    """Start immediately after the last record, ignoring worksheet dimensions."""
+    start = _trade_log_data_start_row(ws)
+    row = (last_record or start - 1) + 1
+    occupied = {r for (r, _), cell in ws._cells.items() if r >= row and
+                (cell.value not in (None, '') or cell.comment or cell.hyperlink)}
+    authored = [(merge.min_row, merge.max_row) for merge in ws.merged_cells.ranges
+                if merge.max_row >= row]
+    authored.extend((bounds[1], bounds[3]) for table in ws.tables.values()
+                    if (bounds := range_boundaries(table.ref))[3] >= row)
+    while True:
+        if row in occupied or any(first <= row <= end for first, end in authored):
+            raise ValueError(f'Authored Trade Log content occupies the next record slot at row {row}')
+        yield row
+        row += 1
+
+
+def _saved_journal_open_sort(headers, root):
+    """Recognize Excel's plain descending Open Time sort, including legacy ranges."""
+    ns = '{' + _SPREADSHEETML_NAMESPACE + '}'
+    states = root.findall(ns+'sortState') + root.findall(ns+'autoFilter/'+ns+'sortState')
+    if len(states) != 1:
+        return None
+    state = states[0]
+    conditions = list(state)
+    if (len(conditions) != 1 or conditions[0].tag != ns+'sortCondition'
+            or any(state.get(key) not in (None, '0', 'false')
+                   for key in ('columnSort', 'caseSensitive'))
+            or state.get('sortMethod') not in (None, 'none')):
+        return None
+    condition = conditions[0]
+    if (condition.get('descending') not in ('1', 'true')
+            or condition.get('sortBy') not in (None, 'value')
+            or set(condition.attrib).difference({'ref', 'descending', 'sortBy'})):
+        return None
+    left, _, right, _ = range_boundaries(condition.get('ref', 'A1'))
+    if left == right == headers.get('Open Time'):
+        return state, condition
+    return None
+
+
+def _saved_journal_normal_trade_order(ws, headers, root):
+    ns = '{' + _SPREADSHEETML_NAMESPACE + '}'
+    ref = ws.auto_filter.ref
+    if not ref or range_boundaries(ref)[:3] != (
+            1, _trade_log_data_start_row(ws) - 1, headers.get('Row ID')):
+        return False
+    if any(r.max_row >= _trade_log_data_start_row(ws) for r in ws.merged_cells.ranges) or ws.tables:
+        return False
+    sort = _saved_journal_open_sort(headers, root)
+    if sort:
+        left, top, right, bottom = range_boundaries(sort[0].get('ref', 'A1'))
+        _, header, end_col, end = range_boundaries(ref)
+        _, condition_top, _, condition_end = range_boundaries(sort[1].get('ref', 'A1'))
+        return ((left, right, bottom) == (1, end_col, end) and top in (header, header + 1)
+                and condition_top in (header, header + 1) and condition_end == end)
+    return root.find(ns+'sortState') is None and root.find(ns+'autoFilter/'+ns+'sortState') is None
+
+
+def _saved_journal_trade_layout(path, inserted):
+    """Finish saved records with audited row moves and append-only styles."""
     from io import BytesIO
     from openpyxl.formula.tokenizer import Tokenizer
     ns = '{' + _SPREADSHEETML_NAMESPACE + '}'
@@ -24457,29 +24545,53 @@ def _saved_journal_trade_layout(path, inserted):
                 and record['cells'].get(json.dumps([TRADE_LOG_SHEET,identity,'Row ID'])) ==
                     _saved_journal_value(ws.cell(index[identity],headers['Row ID']))}
             targets = legacy | (set(inserted) & set(index))
-            if not targets:
+            if not index:
                 return
             physical = sorted(index, key=index.get)
-            prior = [identity for identity in physical if identity not in targets]
-            def stamp(identity):
-                row = index[identity]
-                value = ws.cell(row,headers['Close Time']).value or ws.cell(row,headers['Open Time']).value
-                # Excel's saved dates are naive; normalize aware inputs identically.
-                if isinstance(value, datetime):
-                    return value.replace(tzinfo=None)
-                return _trade_log_datetime_value(value) if value else datetime.min
+            positions = sorted(index.values())
             start = _trade_log_data_start_row(ws)
-            end = max(index.values())
-            default_layout = (
-                sorted(index.values()) == list(range(start,end+1))
-                and ws.auto_filter.ref == f'A{start-1}:{get_column_letter(headers["Row ID"])}{end}'
-                and ws.auto_filter.sortState is None
-                and root.find(ns+'sortState') is None
-                and not any(r.max_row >= start for r in ws.merged_cells.ranges)
-                and prior == sorted(prior,key=stamp,reverse=True))
-            ordered = sorted(physical,key=stamp,reverse=True) if default_layout else physical
-            mapping = {index[identity]: row for row,identity in zip(sorted(index.values()),ordered)}
-            mapping = {a:b for a,b in mapping.items() if a != b}
+            end = positions[-1]
+            ordered = physical
+            owned_filter = record.get('ranges', {}).get(TRADE_LOG_SHEET, {}).get('filter')
+            generated_filter = ws.auto_filter.ref and ws.auto_filter.ref == owned_filter
+            if generated_filter and _saved_journal_normal_trade_order(ws, headers, root):
+                def is_trade(identity):
+                    kind = str(ws.cell(index[identity], headers['Row Type']).value or 'trade').strip().lower()
+                    return kind == 'trade'
+
+                def stamp(identity):
+                    row = index[identity]
+                    # Never derive a trade's position from its closing time.
+                    field = 'Open Time' if is_trade(identity) else 'Close Time'
+                    value = ws.cell(row, headers[field]).value
+                    if not is_trade(identity) and not value:
+                        value = ws.cell(row, headers['Open Time']).value
+                    parsed = _trade_log_datetime_value(value, preserve_invalid=True)
+                    if isinstance(parsed, datetime):
+                        return parsed
+                    return datetime.combine(parsed, datetime.min.time()) if isinstance(parsed, date) else datetime.min
+
+                ordinary = [identity for identity in physical if is_trade(identity)]
+                if targets:
+                    # Stable sort also keeps the relative order of ties.
+                    ordered = sorted(physical, key=stamp, reverse=True)
+                elif ordinary != sorted(ordinary, key=stamp, reverse=True):
+                    trades = iter(sorted(ordinary, key=stamp, reverse=True))
+                    ordered = [next(trades) if is_trade(identity) else identity for identity in physical]
+            slots = positions
+            holes = set(range(start, end + 1)).difference(positions)
+            if generated_filter and holes and _saved_journal_plain_trade_rows(ws, holes):
+                # A vacant slot moves to the tail as part of the inverse-audited
+                # permutation. Any style-only row and its references travel too.
+                slots = list(range(start, start + len(positions)))
+            mapping = {index[identity]: row for row, identity in zip(slots, ordered)}
+            if slots != positions:
+                mapping.update(zip(sorted(holes), sorted(set(range(start, end + 1)).difference(slots))))
+            mapping = {source_row: target_row for source_row, target_row in mapping.items()
+                       if source_row != target_row}
+            if not targets and not mapping:
+                return
+            end = slots[-1]
             # A bounded, reversible reference map. Disjoint formula ranges are
             # refused rather than silently widened to unrelated records.
             def refs(text, multiple=False, rm=None):
@@ -24487,7 +24599,7 @@ def _saved_journal_trade_layout(path, inserted):
                 if not rm or not text:
                     return text
                 return _counter_stats1_ref(text,rm,multiple=multiple)
-            def formula(text, local, rm):
+            def formula(text, local, rm, anchor_delta=None):
                 if not text or not rm:
                     return text
                 prefix = '' if text.startswith('=') else '='
@@ -24496,12 +24608,35 @@ def _saved_journal_trade_layout(path, inserted):
                     if token.type != 'OPERAND' or token.subtype != 'RANGE':
                         continue
                     owner,sep,ref = token.value.rpartition('!')
-                    if (sep and owner.strip("'").replace("''", "'").casefold() == TRADE_LOG_SHEET.casefold()) or (not sep and local):
+                    on_trade_log = (owner.strip("'").replace("''", "'").casefold() == TRADE_LOG_SHEET.casefold()
+                                    if sep else local)
+                    if anchor_delta is not None:
+                        # CF/DV formulas are based at the first cell of sqref.
+                        # Relative rows retain their displacement; absolute
+                        # Trade Log references follow their original records.
+                        def scoped(match):
+                            row = int(match[3])
+                            if match[2]:
+                                row = rm.get(row, row) if on_trade_log else row
+                            else:
+                                row += anchor_delta
+                            if not 1 <= row <= 1048576:
+                                raise ValueError('Trade Log rule reference leaves the worksheet')
+                            return f'{match[1]}{match[2]}{row}'
+                        area = re.fullmatch(r'\$?[A-Z]{1,3}\$?\d+(?::\$?[A-Z]{1,3}\$?\d+)?',
+                                            ref, flags=re.I)
+                        if area and on_trade_log and all(re.search(r'\$\d+$', end) for end in ref.split(':')):
+                            ref = refs(ref, rm=rm)
+                        elif area:
+                            ref = re.sub(r'(\$?[A-Z]{1,3})(\$?)(\d+)', scoped, ref, flags=re.I)
+                        token.value = (owner+'!' if sep else '') + ref
+                    elif on_trade_log:
                         token.value = (owner+'!' if sep else '') + refs(ref,rm=rm)
                 return ('=' if not prefix else '') + ''.join(t.value for t in tokens)
             generated = {str(key.sqref) for key,rules in ws.conditional_formatting._cf_rules.items()
-                if rules and all(_is_generated_trade_log_win_loss_row_rule(rule,str(key.sqref)) for rule in rules)
-                and range_boundaries(str(key.sqref))[2] == headers['Row ID']
+                if len(key.sqref.ranges) == 1 and rules
+                and all(_is_generated_trade_log_win_loss_row_rule(rule,str(key.sqref)) for rule in rules)
+                and range_boundaries(str(key.sqref))[:3] == (1, start, headers['Row ID'])
                 and (range_boundaries(str(key.sqref))[3] == end-len(set(inserted)&set(index))
                      or (legacy and str(key.sqref)=='A4:AY1576'))}
             # New valid definitions are based on the actual saved xf. Never use
@@ -24581,18 +24716,44 @@ def _saved_journal_trade_layout(path, inserted):
                     if rel.get('TargetMode') != 'External':
                         target = rel.get('Target')
                         related.add(target.lstrip('/') if target.startswith('/') else posixpath.normpath(posixpath.join(posixpath.dirname(part),target)))
+            book_xml = ET.fromstring(package.read('xl/workbook.xml'))
+            trade_sheet_id = next(node.get('sheetId') for node in book_xml.findall(ns+'sheets/'+ns+'sheet')
+                                  if node.get('name') == TRADE_LOG_SHEET)
             def transform(payload,name,rm):
                 doc = ET.fromstring(payload)
                 local = name == part
+                if name == 'xl/calcChain.xml':
+                    sheet_id = None
+                    for cell in doc.findall(ns+'c'):
+                        sheet_id = cell.get('i', sheet_id)
+                        if sheet_id == trade_sheet_id:
+                            cell.set('r', refs(cell.get('r'), rm=rm))
+                    return _saved_journal_xml(doc,payload)
+                anchored_rules = set()
+                if local and rm:
+                    for tag in ('conditionalFormatting', 'dataValidation'):
+                        for rule in doc.findall('.//'+ns+tag):
+                            address = rule.get('sqref')
+                            if not address:
+                                continue
+                            before_row = range_boundaries(address.split()[0])[1]
+                            after_row = range_boundaries(refs(address, True, rm).split()[0])[1]
+                            for node in rule.iter():
+                                if node.tag in {ns+'formula', ns+'formula1', ns+'formula2'}:
+                                    node.text = formula(node.text, True, rm, after_row - before_row)
+                                    anchored_rules.add(node)
                 for node in doc.iter():
                     tag = node.tag.rsplit('}',1)[-1]
                     scoped = local or (name=='xl/workbook.xml' and tag=='definedName' and node.get('localSheetId')==str(wb.sheetnames.index(TRADE_LOG_SHEET)))
                     # Canonical range coverage and view position describe the
                     # sheet, not a record. Leave these intact.
-                    if tag in {'autoFilter','dimension','pane','selection','sheetView'} or (tag=='definedName' and node.get('name')=='_xlnm._FilterDatabase'):
+                    if tag in {'autoFilter','sortState','sortCondition','dimension','pane','selection','sheetView'} or (tag=='definedName' and node.get('name') in {'_xlnm._FilterDatabase', '_xlnm.Print_Titles'}):
                         continue
-                    if tag in {'f','formula','formula1','formula2','definedName','calculatedColumnFormula','totalsRowFormula'}:
+                    if (tag in {'f','formula','formula1','formula2','definedName','calculatedColumnFormula','totalsRowFormula'}
+                            and node not in anchored_rules):
                         node.text = formula(node.text,scoped,rm)
+                    if not local and name not in related and tag == 'hyperlink' and node.get('location'):
+                        node.set('location', formula(node.get('location'), False, rm))
                     if local or name in related:
                         for attr in ('r','ref','sqref','location'):
                             value = node.get(attr)
@@ -24611,6 +24772,13 @@ def _saved_journal_trade_layout(path, inserted):
                     data=doc.find(ns+'sheetData');data[:]=sorted(data,key=lambda r:int(r.get('r')))
                 return _saved_journal_xml(doc,payload)
             inverse = {b:a for a,b in mapping.items()}
+            for formula_node in root.findall('.//'+ns+'f'):
+                if formula_node.get('t') not in {'shared', 'array', 'dataTable'} or not formula_node.get('ref'):
+                    continue
+                _, first, _, last = range_boundaries(formula_node.get('ref'))
+                shifts = {mapping.get(row, row) - row for row in range(first, last + 1)}
+                if len(shifts) > 1:
+                    raise ValueError('Cannot move part of a saved Trade Log formula group: ' + formula_node.get('ref'))
             def reference_signature(payload):
                 doc = ET.fromstring(payload)
                 # A reversible row permutation can split one validation/CF
@@ -24639,7 +24807,9 @@ def _saved_journal_trade_layout(path, inserted):
                 return _journal_xml_signature(doc)
             for name in package.namelist():
                 payload=package.read(name)
-                if not name.endswith(('.xml','.vml')) or (name!=part and name not in related and b'Trade Log' not in payload):continue
+                if not name.endswith(('.xml','.vml')) or (
+                        name not in (part, 'xl/calcChain.xml') and name not in related and b'Trade Log' not in payload):
+                    continue
                 moved=transform(payload,name,mapping)
                 restored=transform(moved,name,inverse)
                 if reference_signature(restored) != reference_signature(transform(payload,name,{})):
@@ -24653,10 +24823,12 @@ def _saved_journal_trade_layout(path, inserted):
                         if cf.get('sqref') in {refs(ref, multiple=True) for ref in generated}:
                             # Keep exact rule definitions/priorities; translate
                             # only their relative anchor back to the header end.
-                            old_anchor=mapping.get(start,start)
+                            first = cf.get('sqref').split()[0]
+                            anchor_col, anchor_row, _, _ = range_boundaries(first)
                             from openpyxl.formula.translate import Translator
                             for f in cf.findall('.//'+ns+'formula'):
-                                f.text=Translator('='+f.text,origin='A'+str(old_anchor)).translate_formula('A'+str(start))[1:]
+                                origin = get_column_letter(anchor_col) + str(anchor_row)
+                                f.text = Translator('='+f.text, origin=origin).translate_formula('A'+str(start))[1:]
                             cf.set('sqref',f'A{start}:{get_column_letter(headers["Row ID"])}{end}')
                     moved=_saved_journal_xml(doc,payload)
                 if _journal_xml_signature(ET.fromstring(moved)) != _journal_xml_signature(ET.fromstring(payload)):
@@ -24680,9 +24852,9 @@ def _saved_journal_trade_layout(path, inserted):
                 try:
                     _,actual,_,_=_saved_journal_map(check)
                     assert actual[TRADE_LOG_SHEET]=={identity:mapping.get(row,row) for identity,row in index.items()}
-                    for row in check[TRADE_LOG_SHEET]:
-                        for cell in row:
-                            if cell.has_style:assert cell.style_id < len(check._cell_styles)
+                    for cell in check[TRADE_LOG_SHEET]._cells.values():
+                        if cell.has_style:
+                            assert cell.style_id < len(check._cell_styles)
                 finally:check.close()
             path.write_bytes(result)
     finally:
@@ -24699,7 +24871,8 @@ def _saved_journal_filter_name_matches(node, sheet, index, ref):
     return owner.strip("'").replace("''", "'") == sheet and area.replace('$', '') == ref.replace('$', '')
 
 
-def _saved_journal_trade_filter_plan(wb, operations, ownership, workbook_xml):
+def _saved_journal_trade_filter_plan(wb, operations, ownership, workbook_xml, trade_xml=None, *,
+                                     verify=False, compact=True):
     """Prove a generated, contiguous ID tail before widening the saved filter."""
     if TRADE_LOG_SHEET not in wb.sheetnames:
         return None
@@ -24714,54 +24887,88 @@ def _saved_journal_trade_filter_plan(wb, operations, ownership, workbook_xml):
     a, b, c, d = range_boundaries(ref)
     if None in (a, b, c, d) or not a <= identity_col <= c:
         return None
-    identities = {row: cell for (row, col), cell in ws._cells.items()
-                  if col == identity_col and row > b and cell.value not in (None, '')}
+    start = _trade_log_data_start_row(ws)
+    if a != 1 or b != start - 1 or c != identity_col:
+        return None
+    source_ids = {row: cell for (row, col), cell in ws._cells.items()
+                  if col == identity_col and row >= start and cell.value not in (None, '')}
+    identities = dict(source_ids)
     for wanted, target in operations.get(TRADE_LOG_SHEET, {}).values():
-        if target.column == identity_col and target.row > b:
+        if target.column == identity_col and target.row >= start:
             if wanted.value in (None, ''):
                 identities.pop(target.row, None)
             else:
                 identities[target.row] = wanted
-    values = [str(cell.value) for _, cell in sorted(identities.items())]
-    if not values or len(set(values)) != len(values):
+    values = [cell.value for _, cell in sorted(identities.items())]
+    if (not values or any(not isinstance(value, str) or value != value.strip() for value in values)
+            or len(set(values)) != len(values)):
         return None
     end = max(identities)
-    if end <= d:
-        return None
+    if end < d and not verify:
+        return None  # A deliberately extended range can include blank rows.
+    ns = '{' + _SPREADSHEETML_NAMESPACE + '}'
+    names = ET.fromstring(workbook_xml).findall(ns+'definedNames/'+ns+'definedName')
+    local = [node for node in names if node.get('name') == '_xlnm._FilterDatabase'
+             and node.get('localSheetId') == str(wb.sheetnames.index(TRADE_LOG_SHEET))]
+    root = ET.fromstring(trade_xml) if trade_xml is not None else None
+    owned = ownership.get('ranges', {}).get(TRADE_LOG_SHEET, {}).get('filter')
+    adopted = False
+    if owned != ref:
+        # The original AY layout is still accepted only on its exact lineage.
+        legacy = not owned and ownership.get('legacy') and ownership.get('preserved') and ref == 'A3:AY1576'
+        if legacy and set(n for n in source_ids if n <= d) == set(range(start, d + 1)):
+            prefix = [source_ids[n].value for n in range(start, d + 1)]
+            if hashlib.sha256(json.dumps(prefix, separators=(',', ':')).encode()).hexdigest() == '10cb837a451f4e8ec83552ebab8a645e080b12d0ff572fc25ad556841839f1c4':
+                owned = ref
+        # The delivered 6816271 layout has two generated columns beyond the
+        # recorded AY ownership. Its exact ordered ID body proves the stale
+        # range belongs to this lineage even where old column keys are absent.
+        if (owned and root is not None and d < max(source_ids, default=0)
+                and sorted(source_ids) == list(range(start, max(source_ids) + 1))
+                and (sort := _saved_journal_open_sort(headers, root))):
+            lineage = [owned, ref, *(node.get('ref') for node in sort),
+                       *(cell.value for _, cell in sorted(source_ids.items()))]
+            adopted = hashlib.sha256(json.dumps(lineage, separators=(',', ':')).encode()).hexdigest() == (
+                '5fe803876ca06dc6834f2364073cb34a547b7563d180898cbc06c3e5b485a48e')
+        if owned != ref and not adopted:
+            return None
+    if len(local) != 1 or not _saved_journal_filter_name_matches(
+            local[0], TRADE_LOG_SHEET, wb.sheetnames.index(TRADE_LOG_SHEET), ref):
+        return dict(old=ref, reason='filter_database_does_not_match') if verify else None
+    if verify:
+        # Coverage is a separate invariant from proof that a writer may change
+        # it. An unowned tail never passes on a generated filter.
+        return dict(old=ref, last_record=end) if end > d else None
     seen = set(ownership.get('seen_ids', []))
-    # Every uncovered physical row must be an independently owned Row ID.
-    for row in range(d + 1, end + 1):
-        cell = identities.get(row)
-        if cell is None or not isinstance(cell.value, str) or cell.value != cell.value.strip():
+    tail = set(range(d + 1, end + 1))
+    if not _saved_journal_plain_trade_rows(ws, tail.difference(identities)):
+        return None
+    for row in sorted(tail.intersection(identities)):
+        cell = identities[row]
+        if adopted and row in source_ids and source_ids[row] is cell:
+            continue
+        key = json.dumps([TRADE_LOG_SHEET, cell.value, 'Row ID'])
+        if cell.value not in seen or ownership.get('cells', {}).get(key) != _saved_journal_value(cell):
             return None
-        identity = cell.value
-        key = json.dumps([TRADE_LOG_SHEET, identity, 'Row ID'])
-        if identity not in seen or ownership.get('cells', {}).get(key) != _saved_journal_value(cell):
-            return None
-    ranges = ownership.get('ranges', {})
-    if TRADE_LOG_SHEET in ranges:
-        if ranges[TRADE_LOG_SHEET].get('filter') != ref:
-            return None  # Preserve manually narrowed or otherwise authored ranges.
-    else:
-        # Historical Git blob 8c60557a499da66cf38526173ba74096024c1c88:
-        # exact generated A3:AY1576 plus its ordered 1573-ID body. This is a
-        # one-lineage legacy proof, not a general guess based on range size.
-        if not (ownership.get('legacy') and ownership.get('preserved')
-                and ref == 'A3:AY1576' and identity_col == 51
-                and set(row for row in identities if row <= d) == set(range(4, 1577))):
-            return None
-        prefix = [str(identities[row].value) for row in range(4, 1577)]
-        if hashlib.sha256(json.dumps(prefix, separators=(',', ':')).encode()).hexdigest() != '10cb837a451f4e8ec83552ebab8a645e080b12d0ff572fc25ad556841839f1c4':
-            return None
-        ns = '{' + _SPREADSHEETML_NAMESPACE + '}'
-        names = ET.fromstring(workbook_xml).findall(ns+'definedNames/'+ns+'definedName')
-        if not any(_saved_journal_filter_name_matches(n, TRADE_LOG_SHEET, wb.sheetnames.index(TRADE_LOG_SHEET), ref) for n in names):
-            return None
-    return dict(old=ref, new=re.sub(r'\d+$', str(end), ref))
+    holes = set(range(start, end + 1)).difference(identities)
+    if compact and holes and _saved_journal_plain_trade_rows(ws, holes):
+        end = start + len(identities) - 1
+    new_ref = f'A{b}:{get_column_letter(c)}{end}'
+    if new_ref == ref:
+        return None
+    plan = dict(old=ref, new=new_ref)
+    sort = _saved_journal_open_sort(headers, root) if root is not None else None
+    if sort and (adopted or _saved_journal_normal_trade_order(ws, headers, root)):
+        state, condition = sort
+        column = get_column_letter(headers['Open Time'])
+        plan['sort'] = dict(state=state.get('ref'), condition=condition.get('ref'),
+                            new_state=f'A{start}:{get_column_letter(c)}{end}',
+                            new_condition=f'{column}{start}:{column}{end}')
+    return plan
 
 
 def _saved_journal_patch(original, candidate, wb, operations, ownership, *, append_donor_rows=None,
-                         monthly_donor_rows=None, stats1_link_updates=None):
+                         monthly_donor_rows=None, stats1_link_updates=None, compact_trade_rows=True):
     """Copy every original part; change only declared values/affected caches.
     Styles, extensions, relationships, tables and worksheet metadata are never
     round-tripped through openpyxl. Reopen both views AND inverse-audit the ZIP.
@@ -24770,7 +24977,10 @@ def _saved_journal_patch(original, candidate, wb, operations, ownership, *, appe
     ns = '{' + _SPREADSHEETML_NAMESPACE + '}'
     replacements, changed, extra_parts = {}, set(), {}
     with zipfile.ZipFile(BytesIO(original)) as package:
-        filter_plan = _saved_journal_trade_filter_plan(wb, operations, ownership, package.read('xl/workbook.xml'))
+        trade_part = _worksheet_ooxml_part_name(package, TRADE_LOG_SHEET) if TRADE_LOG_SHEET in wb else None
+        filter_plan = (_saved_journal_trade_filter_plan(
+            wb, operations, ownership, package.read('xl/workbook.xml'), package.read(trade_part),
+            compact=compact_trade_rows) if trade_part else None)
         operations = dict(operations)
         if filter_plan:
             operations.setdefault(TRADE_LOG_SHEET, {})  # Range-only correction is audited too.
@@ -24788,6 +24998,10 @@ def _saved_journal_patch(original, candidate, wb, operations, ownership, *, appe
             if sheet == TRADE_LOG_SHEET and monthly_donor_rows:
                 styles_by_donor = {number: styles_for_row(number) for number in set(monthly_donor_rows.values())}
                 monthly_styles = {row: styles_by_donor[donor] for row, donor in monthly_donor_rows.items()}
+            identity_col = _trade_log_header_map(wb[sheet]).get('Row ID') if sheet == TRADE_LOG_SHEET else None
+            appended = {target.row for wanted, target in updates.values()
+                        if target.column == identity_col
+                        and target.value in (None, '') and wanted.value not in (None, '')}
             added_links = []
             relpart = _worksheet_relationship_part_name(part)
             relns = '{http://schemas.openxmlformats.org/package/2006/relationships}'
@@ -24804,7 +25018,7 @@ def _saved_journal_patch(original, candidate, wb, operations, ownership, *, appe
                 if existing is None:
                     styles = monthly_styles.get(target.row, donor_styles)
                     existing = ET.SubElement(row, ns + 'c', r=coordinate,
-                        s=styles.get(target.column, '0') if target.row not in original_rows else '0')
+                        s=styles.get(target.column, '0') if target.row not in original_rows or target.row in appended else '0')
                 # Existing cell attributes/extensions are presentation, preserved.
                 for child in list(existing):
                     if child.tag in {ns + 'v', ns + 'is'}:
@@ -24822,7 +25036,7 @@ def _saved_journal_patch(original, candidate, wb, operations, ownership, *, appe
                         existing.set('t', 'inlineStr'); text = ET.SubElement(ET.SubElement(existing, ns + 'is'), ns + 't')
                         text.set('{http://www.w3.org/XML/1998/namespace}space', 'preserve'); text.text = str(value)
                 changed.add((sheet, coordinate))
-                if target.row not in original_rows and wanted.hyperlink is not None:
+                if (target.row not in original_rows or target.row in appended) and wanted.hyperlink is not None:
                     link = wanted.hyperlink
                     hyperlinks = root.find(ns+'hyperlinks')
                     if hyperlinks is None:
@@ -24876,6 +25090,19 @@ def _saved_journal_patch(original, candidate, wb, operations, ownership, *, appe
                     assert old_filter == filter_plan['old']
                     range_owner = ownership.setdefault('ranges', {}).setdefault(sheet, {})
                 filter_node.set('ref', new_filter)
+                if sheet == TRADE_LOG_SHEET and (sort_plan := filter_plan.get('sort')):
+                    state, condition = _saved_journal_open_sort(_trade_log_header_map(wb[sheet]), root)
+                    assert state.get('ref') == sort_plan['state'] and condition.get('ref') == sort_plan['condition']
+                    state.set('ref', sort_plan['new_state'])
+                    condition.set('ref', sort_plan['new_condition'])
+                    # The before tree used for the package inverse comparison
+                    # carries the exact, declared sort-coordinate delta.
+                    old_state, old_condition = _saved_journal_open_sort(_trade_log_header_map(wb[sheet]), before)
+                    old_state.set('ref', sort_plan['new_state'])
+                    old_condition.set('ref', sort_plan['new_condition'])
+                    inverse_state, inverse_condition = _saved_journal_open_sort(_trade_log_header_map(wb[sheet]), inverse)
+                    inverse_state.set('ref', sort_plan['new_state'])
+                    inverse_condition.set('ref', sort_plan['new_condition'])
                 restored_filter = deepcopy(filter_node); restored_filter.set('ref', old_filter)
                 if _journal_xml_signature(restored_filter) != _journal_xml_signature(before.find(ns+'autoFilter')):
                     raise RuntimeError('Undeclared filter change')
