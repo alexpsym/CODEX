@@ -43790,7 +43790,12 @@ def _trade_log_filter_coverage(ws) -> Dict[str, object]:
 
 def _sync_master_journal_workbook_unlocked(*, defer_github_sync: bool = False, expected_survivor_row_ids: Optional[List[str]] = None, prebuilt_snapshot: Optional[Dict[str, object]] = None, sync_caller: str = "internal", sync_id: Optional[str] = None, deadline: Optional[float] = None, allow_deferred_live_months: bool = False) -> Dict[str, object]:
     path = _master_journal_path()
-    from tools.master_journal_workbook import _saved_journal_identity, verify_saved_journal_workbook
+    from tools.master_journal_workbook import _forex_reconciliation_guard, _saved_journal_identity, verify_saved_journal_workbook
+    if os.name == "nt" and APP_PROFILE == "local":
+        try:
+            _forex_reconciliation_guard()
+        except RuntimeError as exc:
+            return dict(ok=False, master_journal_ok=False, status_code=409, master_journal_error=str(exc))
     _saved_edits_pin = (_saved_journal_identity(path), hashlib.sha256(path.read_bytes()).hexdigest()) if path.exists() else None
     _saved_edits_audit = {}
     tmp = path.with_suffix('.tmp.xlsx')
@@ -44010,6 +44015,11 @@ def _sync_master_journal_workbook_unlocked(*, defer_github_sync: bool = False, e
             if not _master_journal_single_file_mode():
                 _set_trading_journal_rows(normalized_rows)
         recommendation_row_normalization["trade_numbering"] = trade_numbering
+        forex_reconciliation = None
+        if (sync_caller == 'resync' and path.exists() and APP_PROFILE == "local" and os.name == "nt"
+                and any(edits.get("is_test_trade") is True for edits in manual_overrides.values())):
+            from tools.master_journal_workbook import _plan_forex_test_reconciliation
+            forex_reconciliation = _plan_forex_test_reconciliation(path)
 
         def _update_workbook_data() -> Path:
             nonlocal tmp, created_tmp
@@ -44060,6 +44070,12 @@ def _sync_master_journal_workbook_unlocked(*, defer_github_sync: bool = False, e
                 raise RuntimeError('Workbook changed while preparing saved-edit candidate; latest Excel save retained')
             if hashlib.sha256(validate_path.read_bytes()).hexdigest() != _saved_edits_audit['candidate_sha256']:
                 raise RuntimeError('Final saved-edit package changed after complete delta audit')
+        if forex_reconciliation:
+            # Compose the targeted number/link and fill audits with the
+            # original saved-edit audit, after checking that candidate's pin.
+            from tools.master_journal_workbook import _patch_forex_reconciliation_candidate
+            _patch_forex_reconciliation_candidate(validate_path, forex_reconciliation)
+        if _saved_edits_audit:
             verification = verify_saved_journal_workbook(validate_path, expected_snapshot=snapshot)
             if not verification or not verification.get('ok'):
                 raise RuntimeError('Saved-edit candidate verification failed: ' + str(verification))
@@ -44565,6 +44581,8 @@ def _sync_master_journal_workbook_unlocked(*, defer_github_sync: bool = False, e
                 if recommendation_preflight.get('diagnostics',{}).get('saved_package_projection_verified')
                 else snapshot), payload=prepared_payload,
             bundle=dict(files=recommendation_chart_bundle['files'], links=[[list(k), v] for k, v in recommendation_chart_bundle['links'].items()]))
+        if forex_reconciliation:
+            record['forex_reconciliation'] = forex_reconciliation
         record['candidate_bytes']=tmp.stat().st_size
         record['candidate_identity']=[tmp.stat().st_dev,tmp.stat().st_ino]
         record['source_identity']=list(_saved_edits_pin[0]) if _saved_edits_pin is not None else None
@@ -48865,7 +48883,14 @@ def _run_trading_journal_resync(*, force_full: bool = False, max_seconds: float 
         if pending is not None and not resume_only and _retire_stale_journal_publication(path,pending):
             pending=None
         if pending is not None:
-            result = _publish_verified_journal(path, pending, sync_id=request_id, resumed=True, deadline=deadline)
+            try:
+                result = _publish_verified_journal(path, pending, sync_id=request_id, resumed=True, deadline=deadline)
+            except (OSError, ValueError, RuntimeError) as exc:
+                if not pending.get("forex_reconciliation"):
+                    raise
+                APP_LOGGER.warning("FOREX reconciliation recovery paused: %s", exc)
+                result = dict(ok=False, master_journal_ok=False, status_code=409,
+                              message="FOREX reconciliation paused: " + str(exc))
             result.update(request_id=request_id, button='resync', snapshot_build_ran=False, skipped_snapshot_build=True, resync_timings={'total': time.perf_counter() - started})
             return result
         if resume_only:
@@ -48882,6 +48907,10 @@ def _run_trading_journal_resync(*, force_full: bool = False, max_seconds: float 
 
         fingerprint = _resync_source_fingerprint(path)
         fast_snapshot, fast_path_reason, fast_path_diagnostics = (None, "explicit_full_resync", {}) if force_full else _resync_fast_path_snapshot(path, fingerprint)
+        if isinstance(fast_snapshot, dict) and os.name == "nt" and APP_PROFILE == "local":
+            from tools.master_journal_workbook import _forex_test_reconciliation_due
+            if _forex_test_reconciliation_due(path):
+                fast_snapshot, fast_path_reason = None, "forex_test_reconciliation_due"
         if isinstance(fast_snapshot, dict):
             t0 = time.perf_counter()
             verification = _fast_verify_trading_journal_workbook(path, expected_snapshot=fast_snapshot, preservation_source=path)
@@ -50037,6 +50066,10 @@ def _retire_stale_journal_publication(path: Path, record: Dict[str, object]) -> 
     """Under the existing reservation, retire only pinned old transaction
     artifacts, never the current workbook or independently changed sidecars.
     """
+    if record.get('forex_reconciliation'):
+        from tools.master_journal_workbook import _forex_reconciliation_fence
+        if _forex_reconciliation_fence().exists():
+            return False
     if not path.exists() or _publication_file_hash(path)==record['candidate_sha256']:return False
     problem=_pending_publication_problem(path,record)
     if record.get('phase')=='recovery_conflict' and record.get('origin_caller')=='manual_import':return False
@@ -50090,6 +50123,10 @@ def _read_pending_publication(path: Path) -> Optional[Dict[str, object]]:
     digest = record.pop('digest', None)
     if digest != _stable_json_sha256(record): raise RuntimeError('Pending publication record changed')
     record['digest'] = digest
+    if record.get('forex_reconciliation'):
+        from tools.master_journal_workbook import _forex_reconciliation_fence
+        if _forex_reconciliation_fence().exists() or (record.get('phase') == 'complete' and not record.get('forex_complete')):
+            return record
     if record.get('phase') in ('complete','rolled_back','abandoned'):
         if record.get('recovery_cleanup',{}).get('retained'):
             raise RuntimeError('Publication completed but owned recovery cleanup needs review before another transaction')
@@ -50113,10 +50150,277 @@ def _pending_publication_problem(path: Path, record: Dict[str, object]) -> Optio
     if not record.get('payload', {}).get('master_journal_ok'): return 'prepared_payload_invalid'
     return None
 
-def _publish_verified_journal(path: Path, record: Dict[str, object], *, sync_id: str, resumed: bool, deadline: Optional[float] = None) -> Dict[str, object]:
+def _write_forex_metadata_bytes(path, payload):
+    from tools.master_journal_workbook import _forex_owned_path
+    _forex_owned_path(path)
+    stage = path.with_name(f".{path.name}.forex-{uuid4().hex}.tmp")
+    try:
+        with stage.open("xb") as stream:
+            stream.write(payload)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(stage, path)
+    finally:
+        stage.unlink(missing_ok=True)
+
+
+
+def _finish_forex_reconciliation(plan, *, prepare_only=False):
+    """Idempotent metadata commit after exact workbook/folder publication."""
+    from tools.master_journal_workbook import (
+        _forex_owned_path, _load_trade_allocations, _save_trade_allocations, _trade_allocation_state_path,
+        _trade_folder_identity, _trade_folder_scope,
+    )
+    for path in (_trade_allocation_state_path(), TRADING_JOURNAL_PATH, TRADE_CONTEXTS_PATH, TRADING_JOURNAL_SQLITE_PATH):
+        _forex_owned_path(path)
+    changes = plan["changes"]
+    by_id = {item["after"]["row_id"]: item for item in changes.values()}
+
+    def apply(row, item, *, context=False):
+        old, new = item["before"], item["after"]
+        if not context:
+            scope = _trade_folder_scope(old["scope"])
+            if (str(row.get("account") or "").strip().lower() != scope[1]
+                    or str(row.get("symbol") or "").strip().upper() != scope[4]):
+                raise ValueError("FOREX metadata row conflicts with its saved execution")
+        out = dict(row)
+        test = new["status"] == "retired_test"
+        new_number = "" if test else new["trade_number"]
+        new_folder = "" if test else new["folder"]
+        for field, before, after in (("trade_number", old["trade_number"], new_number),
+                                      ("trade_folder", old["folder"], new_folder)):
+            value = row.get(field)
+            if value not in (None, "", before, after):
+                raise ValueError(f"FOREX metadata has a conflicting {field} for {old['trade_number']}")
+            if not context or field in row:
+                out[field] = after
+        if isinstance(out.get("manual_overrides"), dict):
+            overrides = dict(out["manual_overrides"])
+            for field, before, after in (("trade_number", old["trade_number"], new_number),
+                                          ("trade_folder", old["folder"], new_folder)):
+                if field not in overrides:
+                    continue
+                if overrides[field] not in (None, "", before, after):
+                    raise ValueError(f"FOREX manual metadata conflicts with {old['trade_number']}")
+                overrides[field] = after
+            out["manual_overrides"] = overrides
+        if test and not context:
+            _apply_saved_pepperstone_test(out, True)
+        return out
+
+    def prepared(path, transform):
+        if not path.is_file():
+            return None
+        raw = path.read_bytes()
+        document = json.loads(raw)
+        rows = document if isinstance(document, list) else document["items"]
+        revised = [transform(row) for row in rows]
+        if revised == rows:
+            return None
+        rows[:] = revised
+        return (path, raw, json.dumps(document, indent=2, ensure_ascii=False).encode("utf-8"))
+
+    def context_update(row):
+        if not isinstance(row, dict):
+            return row
+        scope, aliases = _trade_folder_identity(row)
+        matches = [item for item in changes.values()
+                   if _trade_folder_scope(item["before"]["scope"]) == scope
+                   and aliases.intersection(item["before"]["identities"])]
+        if not matches:
+            return row
+        if len(matches) != 1:
+            raise ValueError("FOREX calculator context matches multiple affected claims")
+        return apply(row, matches[0], context=True)
+
+    state = _load_trade_allocations()
+    for key, item in changes.items():
+        if state.get(key) not in (item["before"], item["after"]):
+            raise ValueError("FOREX allocation changed independently during publication")
+    writes = [prepared(TRADING_JOURNAL_PATH, lambda row: apply(row, by_id[row["id"]])
+                      if isinstance(row, dict) and row.get("id") in by_id else row),
+              prepared(TRADE_CONTEXTS_PATH, context_update)]
+    db = TRADING_JOURNAL_SQLITE_PATH
+    mode = "ro" if prepare_only else "rw"
+    conn = sqlite3.connect(db.resolve().as_uri() + "?mode=" + mode, uri=True, timeout=5) if db.is_file() else None
+    try:
+        if conn is not None:
+            conn.execute("BEGIN" if prepare_only else "BEGIN IMMEDIATE")
+            has_metrics = conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='journal_metrics'").fetchone()
+            for rid, item in by_id.items():
+                found = conn.execute("SELECT payload_json FROM journal_trades WHERE id=?", (rid,)).fetchone()
+                if not found:
+                    continue
+                row = json.loads(found[0])
+                if row.get("id") != rid:
+                    raise ValueError("FOREX SQLite row does not match its execution")
+                out = apply(row, item)
+                if out != row and not prepare_only:
+                    conn.execute("UPDATE journal_trades SET payload_json=? WHERE id=?", (json.dumps(out), rid))
+                if has_metrics and item["after"]["status"] == "retired_test":
+                    metrics = conn.execute("SELECT payload_json FROM journal_metrics WHERE id=?", (rid,)).fetchone()
+                    if metrics:
+                        values = json.loads(metrics[0])
+                        if "is_test_trade" in values and values["is_test_trade"] is not True and not prepare_only:
+                            values["is_test_trade"] = True
+                            conn.execute("UPDATE journal_metrics SET payload_json=? WHERE id=?", (json.dumps(values), rid))
+        if prepare_only:
+            return
+        for entry in writes:
+            if entry is not None:
+                path, raw, after = entry
+                if path.read_bytes() != raw:
+                    raise ValueError(f"FOREX metadata changed independently: {path.name}")
+                # The generic byte writer can fall back to truncating an
+                # existing locked file. A pending FOREX phase must never do so.
+                _write_forex_metadata_bytes(path, after)
+                if path == TRADE_CONTEXTS_PATH:
+                    _TRADE_CONTEXTS_CACHE.update(fingerprint=None, items=None)
+        if conn is not None:
+            conn.commit()
+        if any(state[key] != item["after"] for key, item in changes.items()):
+            for key, item in changes.items():
+                state[key] = item["after"]
+            _save_trade_allocations(state)
+    finally:
+        if conn is not None:
+            conn.close()
+    global _TRADING_JOURNAL_CACHE_KEY
+    _TRADING_JOURNAL_CACHE_KEY = None
+    _invalidate_trading_journal_view_snapshot()
+
+
+
+def _publish_verified_journal(path: Path, record: Dict[str, object], *, sync_id: str,
+                              resumed: bool, deadline: Optional[float] = None) -> Dict[str, object]:
+    plan = record.get("forex_reconciliation")
+    if not plan:
+        return _publish_verified_journal_core(path, record, sync_id=sync_id, resumed=resumed, deadline=deadline)
+    from tools.master_journal_workbook import (
+        _trade_allocation_lock, _load_trade_allocations, _forex_reconciliation_fence, _move_forex_folders, _trade_number_ordinal,
+    )
+    fence = _forex_reconciliation_fence()
+    identity = dict(workbook=str(path), transaction=record["request_id"], plan=_stable_json_sha256(plan))
+    with _TRADING_JOURNAL_ROWS_LOCK, _trade_allocation_lock(timeout_seconds=5), _TRADE_CONTEXTS_LOCK:
+        existing = json.loads(fence.read_bytes()) if fence.is_file() else None
+        if existing is not None and existing != identity:
+            raise RuntimeError("Another FOREX publication owns the allocation fence")
+        actual = _publication_file_hash(path)
+        installed = actual == record["candidate_sha256"] and _journal_replacement_outcome(path, record)["outcome"] == "published"
+        source_intact = actual == record["source_sha256"]
+        if record.get("forex_complete"):
+            if existing == identity and installed:
+                fence.unlink()
+            if not installed:
+                raise RuntimeError("FOREX completion has a newer workbook; preserve publication evidence")
+            return dict(ok=True, master_journal_ok=True, message="FOREX reconciliation is already complete.")
+        if not source_intact and not installed:
+            if existing == identity and record["phase"] == "verified":
+                # The durable replace marker was never written. Undo the
+                # verified folder prefix without touching a newer Excel save.
+                _move_forex_folders(plan, forward=False)
+                fence.unlink()
+            raise RuntimeError("FOREX publication cannot identify the workbook revision. Newer save retained.")
+        if installed and existing != identity:
+            raise RuntimeError("Installed FOREX revision has no matching durable allocation fence")
+
+        def restore_if_source():
+            if fence.is_file() and _journal_replacement_outcome(path, record)["outcome"] == "not_published":
+                _move_forex_folders(plan, forward=False)
+                fence.unlink()
+
+        try:
+            if source_intact and not installed:
+                if record["phase"] == "replace_started" and existing == identity:
+                    if _journal_replacement_outcome(path, record)["outcome"] != "not_published":
+                        raise RuntimeError("Interrupted FOREX source or candidate identity cannot be proved")
+                    record["phase"] = "verified"
+                    _save_pending_publication(path, record)
+                problem = _pending_publication_problem(path, record)
+                if problem:
+                    restore_if_source()
+                    return dict(ok=False, master_journal_ok=False, status_code=409,
+                                message="Prepared FOREX reconciliation changed: " + problem)
+                if _master_journal_lock_status(path).get("locked"):
+                    result = _publish_verified_journal_core(path, record, sync_id=sync_id,
+                                                            resumed=resumed, deadline=deadline)
+                    restore_if_source()
+                    return result
+                if deadline is not None and time.monotonic() >= deadline:
+                    raise TimeoutError("Resync deadline before FOREX reconciliation")
+                state = _load_trade_allocations()
+                if any(state.get(key) != item["before"] for key, item in plan["changes"].items()):
+                    raise ValueError("FOREX allocation changed before publication")
+                # No other claim may create a number at the destination after
+                # candidate construction, even if it has no folder yet.
+                destinations = {item["after"]["trade_number"] for item in plan["changes"].values()
+                                if item["after"]["status"] == "ready"}
+                for key, claim in state.items():
+                    if (key not in plan["changes"] and claim.get("status") != "retired_test"
+                            and _trade_number_ordinal(claim.get("trade_number"), "F") in
+                            {_trade_number_ordinal(number, "F") for number in destinations}):
+                        raise ValueError(f"FOREX destination reserved independently: {claim['trade_number']}")
+                _finish_forex_reconciliation(plan, prepare_only=True)
+                _ensure_journal_publication_backups(path, record)
+                if existing is None:
+                    _write_forex_metadata_bytes(fence, json.dumps(identity, sort_keys=True).encode("utf-8"))
+                _move_forex_folders(plan, forward=True)
+
+            # Workbook and recommendation publication keep their existing
+            # verification and rollback. Only an inode/hash-proven installed
+            # package can resume after an interrupted replacement.
+            if record["phase"] == "complete":
+                result = dict(ok=True, master_journal_ok=True, publication_only=True)
+            else:
+                result = _publish_verified_journal_core(path, record, sync_id=sync_id,
+                    resumed=resumed, deadline=deadline, installed=installed)
+            if not result.get("ok"):
+                restore_if_source()
+                return result
+            if _publication_file_hash(path) != record["candidate_sha256"]:
+                raise RuntimeError("FOREX workbook advanced before metadata could commit")
+            _move_forex_folders(plan, forward=True)
+            _finish_forex_reconciliation(plan)
+            record["forex_complete"] = True
+            _save_pending_publication(path, record)
+            fence.unlink()
+            record['recovery_cleanup'] = _finish_journal_publication_backups(path, record)
+            _save_pending_publication(path, record)
+            result["forex_reconciliation"] = {
+                "renumbered": sum(item["after"]["status"] == "ready" for item in plan["changes"].values()),
+                "retired": sum(item["after"]["status"] == "retired_test" for item in plan["changes"].values()),
+            }
+            return result
+        except Exception:
+            restore_if_source()
+            raise
+
+
+
+def _check_forex_publication_assets(path, record, bundle, *, installed):
+    """Do not overwrite sidecars that changed while publication was paused."""
+    from tools.master_journal_workbook import _forex_owned_path
+    directory = path.parent / (path.stem + '.assets') / 'recommendations'
+    _forex_owned_path(directory)
+    originals = {Path(item['path']): item['sha256']
+                 for item in record['recovery']['originals'] if Path(item['path']) != path}
+    proposed = {directory / name: hashlib.sha256(str(text).encode('utf-8')).hexdigest()
+                for name, text in bundle['files'].items()}
+    for sidecar in directory.glob('*.html'):
+        allowed = {originals.get(sidecar), proposed.get(sidecar)} if installed else {originals.get(sidecar)}
+        if _publication_file_hash(sidecar) not in allowed:
+            raise RuntimeError(f"FOREX recommendation changed independently: {sidecar.name}")
+    if not installed and any(not sidecar.is_file() for sidecar in originals):
+        raise RuntimeError("FOREX recommendation disappeared before publication")
+
+
+
+def _publish_verified_journal_core(path: Path, record: Dict[str, object], *, sync_id: str, resumed: bool, deadline: Optional[float] = None, installed: bool = False) -> Dict[str, object]:
     """Called only while the established journal reservation is held."""
     from tools.master_journal_workbook import _publish_recommendation_chart_bundle
     problem = _pending_publication_problem(path, record)
+    if installed:
+        problem = None
     if resumed and record.get('origin_caller')=='manual_import':problem='import_transaction_requires_upload'
     if problem:
         return dict(ok=False, master_journal_ok=False, code='PENDING_PUBLICATION_INVALID', status_code=409, message='Prepared journal cannot be published: ' + problem + '. No rebuild was started.', pending_reason=problem, publication_only=resumed, publication_outcome=_journal_replacement_outcome(path,record))
@@ -50128,33 +50432,38 @@ def _publish_verified_journal(path: Path, record: Dict[str, object], *, sync_id:
         record['last_block'] = dict(stage='final_replace', operation='exclusive_access_probe', status=status, request_id=sync_id)
         _save_pending_publication(path, record)
         return _excel_workbook_open_payload(extra=dict(master_journal_ok=False, master_journal_path=str(path), lock_status=status, blocked_stage='final_replace', blocked_operation='exclusive_access_probe', pending_publication=True, publication_phase='verified', publication_only=resumed, candidate_sha256=record['candidate_sha256'], sync_id=sync_id))
-    # Recheck all source/data/candidate pins after access/owner diagnostics.
-    problem = _pending_publication_problem(path, record)
-    if problem: return dict(ok=False, master_journal_ok=False, code='PENDING_PUBLICATION_INVALID', status_code=409, message='Prepared journal changed: ' + problem, pending_reason=problem)
     try:
-        _ensure_journal_publication_backups(path,record)
-        problem=_pending_publication_problem(path,record)
-        if problem:raise RuntimeError('Publication source changed after backup: '+problem)
-        record['phase'] = 'replace_started'; _save_pending_publication(path, record)
-        try:
-            os.replace(candidate, path)
-        except OSError as exc:
-            status = _workbook_access_failure_status(exc, path, stage='final_replace', operation='replace_candidate')
-            if status is not None:
-                _log_master_journal_access_block(status, sync_id=sync_id, stage='final_replace', operation='replace_candidate', canonical=path, candidate=candidate, deadline=deadline)
-                record['replacement_outcome']=_journal_replacement_outcome(path,record)
-                if record['replacement_outcome'].get('outcome')=='not_published':
-                    record['phase'] = 'verified'
-                record['last_block'] = dict(stage='final_replace', operation='replace_candidate', status=status, request_id=sync_id)
-                _save_pending_publication(path, record)
-                return _excel_workbook_open_payload(extra=dict(master_journal_ok=False, master_journal_path=str(path), lock_status=status, pending_publication=True, publication_phase=record['phase'], blocked_stage='final_replace', blocked_operation='replace_candidate',sync_id=sync_id,candidate_sha256=record['candidate_sha256'],publication_outcome=record.get('replacement_outcome')))
-            raise
-        record['phase'] = 'workbook_published'; _save_pending_publication(path, record)
+        if not installed:
+            # Recheck all source/data/candidate pins after access/owner diagnostics.
+            problem = _pending_publication_problem(path, record)
+            if problem: return dict(ok=False, master_journal_ok=False, code='PENDING_PUBLICATION_INVALID', status_code=409, message='Prepared journal changed: ' + problem, pending_reason=problem)
+            _ensure_journal_publication_backups(path,record)
+            if record.get('forex_reconciliation'):
+                _check_forex_publication_assets(path, record, record['bundle'], installed=False)
+            problem=_pending_publication_problem(path,record)
+            if problem:raise RuntimeError('Publication source changed after backup: '+problem)
+            record['phase'] = 'replace_started'; _save_pending_publication(path, record)
+            try:
+                os.replace(candidate, path)
+            except OSError as exc:
+                status = _workbook_access_failure_status(exc, path, stage='final_replace', operation='replace_candidate')
+                if status is not None:
+                    _log_master_journal_access_block(status, sync_id=sync_id, stage='final_replace', operation='replace_candidate', canonical=path, candidate=candidate, deadline=deadline)
+                    record['replacement_outcome']=_journal_replacement_outcome(path,record)
+                    if record['replacement_outcome'].get('outcome')=='not_published':
+                        record['phase'] = 'verified'
+                    record['last_block'] = dict(stage='final_replace', operation='replace_candidate', status=status, request_id=sync_id)
+                    _save_pending_publication(path, record)
+                    return _excel_workbook_open_payload(extra=dict(master_journal_ok=False, master_journal_path=str(path), lock_status=status, pending_publication=True, publication_phase=record['phase'], blocked_stage='final_replace', blocked_operation='replace_candidate',sync_id=sync_id,candidate_sha256=record['candidate_sha256'],publication_outcome=record.get('replacement_outcome')))
+                raise
+            record['phase'] = 'workbook_published'; _save_pending_publication(path, record)
         if _publication_file_hash(path) != record['candidate_sha256']: raise RuntimeError('Installed journal differs from verified candidate; preserve pending recovery')
         if _master_journal_single_file_mode():
             enforcement = _enforce_single_master_journal_xlsx(TRADING_JOURNAL_LOCAL_DIR, cleanup_known_generated=True)
             if not enforcement.get('ok'): raise RuntimeError('Unexpected extra workbook after publication: ' + str(enforcement))
         bundle = dict(files=record['bundle']['files'], links={tuple(key): value for key, value in record['bundle']['links']}, workbook_path=path)
+        if record.get('forex_reconciliation'):
+            _check_forex_publication_assets(path, record, bundle, installed=True)
         record['phase'] = 'assets_started'; _save_pending_publication(path, record)
         try:
             directory = _publish_recommendation_chart_bundle(bundle)
@@ -50175,11 +50484,15 @@ def _publish_verified_journal(path: Path, record: Dict[str, object], *, sync_id:
         record['phase'] = 'complete'; record['completed_at'] = _utc_now_iso()
         record.pop('snapshot'); record.pop('bundle'); record.pop('payload')
         _save_pending_publication(path, record)
-        record['recovery_cleanup']=_finish_journal_publication_backups(path,record)
-        _save_pending_publication(path,record)
+        if not record.get('forex_reconciliation'):
+            record['recovery_cleanup']=_finish_journal_publication_backups(path,record)
+            _save_pending_publication(path,record)
         return payload
 
-    except Exception as exc:
-        if record.get('recovery',{}).get('ready'):
+    except Exception:
+        # Once the FOREX workbook is installed, the folder paths already
+        # agree with it. Retain originals and finish forward only from the
+        # pinned workbook and fence; a second replace would lose that proof.
+        if not record.get('forex_reconciliation') and record.get('recovery',{}).get('ready'):
             _rollback_journal_publication(path,record)
         raise

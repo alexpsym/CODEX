@@ -5027,6 +5027,8 @@ def _trade_folder_index(root: Path, prefix: str, *, include_files: bool = False)
             re.IGNORECASE,
         )
         for current_root, dir_names, file_names in os.walk(root):
+            if prefix == "F":
+                dir_names[:] = [name for name in dir_names if not re.fullmatch(r"\.ltt-retired-[a-f0-9]{32}", name)]
             names = list(dir_names)
             if include_files:
                 names.extend(file_names)
@@ -5182,7 +5184,7 @@ def _trade_folder_symbol(row: Mapping[str, Any], prefix: str) -> str:
     return symbol
 
 
-def _existing_workbook_trade_numbers(path: Path, *, saved_tests=None) -> Tuple[set[str], Dict[str, str]]:
+def _existing_workbook_trade_numbers(path: Path, *, saved_tests=None, test_row_ids=None) -> Tuple[set[str], Dict[str, str]]:
     values: set[str] = set()
     by_row_id: Dict[str, str] = {}
     if not Path(path).exists():
@@ -5214,10 +5216,11 @@ def _existing_workbook_trade_numbers(path: Path, *, saved_tests=None) -> Tuple[s
             if saved_tests is not None and row_id_col and test_col and type_col:
                 rid = str(row[row_id_col - 1] or "").strip()
                 flag = _saved_test_flag(row[test_col - 1])
-                if (rid.startswith("pepperstone_mt5:") and str(row[type_col - 1]).lower() == "trade"
+                selected = rid in test_row_ids if test_row_ids is not None else rid.startswith("pepperstone_mt5:")
+                if (selected and str(row[type_col - 1]).lower() == "trade"
                         and flag is not None):
                     if rid in saved_tests:
-                        raise ValueError("Duplicate Pepperstone trade Row ID in saved workbook")
+                        raise ValueError("Duplicate trade Row ID in saved workbook")
                     saved_tests[rid] = flag
             number = str(row[number_col - 1] or "").strip().upper()
             if not number:
@@ -5484,6 +5487,7 @@ def assign_trade_numbers_and_create_folders(
     dry_run: bool = False,
 ) -> Dict[str, Any]:
     with _trade_allocation_lock():
+        _forex_reconciliation_guard()
         _TRADE_FOLDER_INDEX_CACHE.clear()
         state = _load_trade_allocations()
         saved_tests = {}
@@ -5530,9 +5534,23 @@ def _assign_trade_numbers_locked(
 ) -> Dict[str, Any]:
     """Assign missing canonical trade numbers only after their chart folder is available."""
     used_numbers, workbook_by_row_id = workbook_numbers
+    corrected = {record["row_id"]: record for record in state.values()
+                 if record.get("status") == "ready" and record.get("forex_previous_numbers")}
+    def current_number(row):
+        number = row.get("trade_number")
+        record = corrected.get(row.get("id"))
+        if record and number in record["forex_previous_numbers"]:
+            scope = _trade_folder_scope(record["scope"])
+            if (scope[1] == str(row.get("account") or "").strip().lower()
+                    and scope[4] == str(row.get("symbol") or "").strip().upper()):
+                return record["trade_number"]
+        return number
+
     used: Dict[str, set[int]] = {"F": set(), "C": set()}
-    for value in [*used_numbers, *(row.get("trade_number") for row in rows),
-                  *(record["trade_number"] for record in state.values())]:
+    for value in [*used_numbers, *(current_number(row) for row in rows),
+                  *(record["trade_number"] for record in state.values()
+                    if not (record["status"] == "retired_test" and record.get("forex_reconciled")
+                            and _trade_number_ordinal(record["trade_number"], "F") is not None))]:
         for prefix in ("F", "C"):
             ordinal = _trade_number_ordinal(value, prefix)
             if ordinal is not None:
@@ -5568,12 +5586,17 @@ def _assign_trade_numbers_locked(
             skipped_test += 1
             continue
         row_id = str(row.get("id") or "").strip()
-        existing = str(row.get("trade_number") or workbook_by_row_id.get(row_id) or "").strip().upper()
+        saved_number = workbook_by_row_id.get(row_id)
+        number = current_number(row)
+        existing = str((saved_number if row_id in corrected else None) or number or saved_number or "").strip().upper()
         scope, identities = _trade_folder_identity(row)
         matches = [(key, record) for key, record in state.items()
                    if (identities and _trade_folder_scope(record["scope"]) == scope
                        and identities.intersection(record["identities"]))
-                   or (not identities and row_id and record.get("row_id") == row_id)]
+                   or (not identities and row_id and record.get("row_id") == row_id)
+                   or (row_id in corrected and record is corrected[row_id]
+                       and _trade_folder_scope(record["scope"])[1] == str(row.get("account") or "").strip().lower()
+                       and _trade_folder_scope(record["scope"])[4] == str(row.get("symbol") or "").strip().upper())]
         if len(matches) > 1:
             # Conflicting provenance must never silently select another entry's folder.
             skipped_root.append(row_id or "<ambiguous-identity>")
@@ -23357,6 +23380,397 @@ def audit_existing_trade_number_package(original,candidate,updates,*,test_update
 # Ownership is workbook metadata, not a second journal. String-valued defined
 # names survive an Excel save, including row/column moves, without cell formulas.
 _SAVED_JOURNAL_PREFIX = '_LTT_JOURNAL_OWNERSHIP_'
+
+
+
+def _forex_reconciliation_fence():
+    return _trade_allocation_state_path().with_suffix(".forex-pending.json")
+
+
+def _forex_reconciliation_guard():
+    if _forex_reconciliation_fence().exists():
+        raise RuntimeError("FOREX numbering publication is pending. Close the journal in Excel and run Resync to recover it.")
+
+
+def _forex_owned_path(path):
+    for parent in (path, *path.parents):
+        try:
+            stat = parent.lstat()
+        except FileNotFoundError:
+            continue
+        if parent.is_symlink() or getattr(stat, "st_file_attributes", 0) & 1024:
+            raise ValueError(f"FOREX reconciliation refuses a link or reparse path: {parent}")
+
+
+def _forex_folder_inventory(folder, owner):
+    """Pin the object, marker and every file without following links."""
+    _forex_owned_path(folder)
+    if not folder.is_dir() or not _owned_trade_folder(dict(folder=str(folder), owner=owner)):
+        raise ValueError(f"FOREX folder owner does not match its claim: {folder.name}")
+    result = {}
+    pending = [folder]
+    while pending:
+        path = pending.pop()
+        _forex_owned_path(path)
+        info = path.lstat()
+        key = path.relative_to(folder).as_posix()
+        entry = [info.st_dev, info.st_ino, path.is_dir()]
+        if entry[2]:
+            pending.extend(sorted(path.iterdir(), reverse=True))
+        elif path.is_file():
+            with path.open("rb") as stream:
+                digest = hashlib.file_digest(stream, "sha256").hexdigest()
+            final = path.stat()
+            if (info.st_size, info.st_mtime_ns) != (final.st_size, final.st_mtime_ns):
+                raise ValueError(f"FOREX file changed during inventory: {path.name}")
+            entry.extend([info.st_size, info.st_mtime_ns, digest])
+        else:
+            raise ValueError(f"Unsupported object in FOREX folder: {path.name}")
+        result[key] = entry
+    return result
+
+
+def _forex_path_from_link(link, workbook):
+    if link.startswith("file:"):
+        return Path.from_uri(link).resolve()
+    return (workbook.parent / unquote(link)).resolve()
+
+
+def _forex_renumbered_link(link, folder):
+    # The folder stays in the same parent, so preserve the saved relative
+    # representation and its existing escaping.
+    if link.startswith("file:"):
+        return folder.as_uri()
+    parent, sep, name = link.replace("\\", "/").rpartition("/")
+    return parent + sep + (quote(folder.name) if "%" in name else folder.name)
+
+
+def _forex_test_reconciliation_due(workbook):
+    """A verified fast Resync cache does not attest to the allocation registry."""
+    with _trade_allocation_lock(timeout_seconds=5):
+        pending = {claim.get("row_id") for claim in _load_trade_allocations().values()
+                   if claim.get("status") in {"ready", "reserved", "retired_test"}
+                   and not claim.get("forex_reconciled")
+                   and _trade_number_ordinal(claim.get("trade_number"), "F") is not None}
+        if not pending:
+            return False
+        flags = {}
+        _existing_workbook_trade_numbers(workbook, saved_tests=flags, test_row_ids=pending)
+        return any(flags.get(rid) is True for rid in pending)
+
+
+def _plan_forex_test_reconciliation(workbook):
+    """Derive a repair only from explicit saved flags and exact active claims."""
+    with _trade_allocation_lock(timeout_seconds=5):
+        _forex_reconciliation_guard()
+        state = _load_trade_allocations()
+        forex = {key: claim for key, claim in state.items()
+                 if _trade_number_ordinal(claim.get("trade_number"), "F") is not None}
+        if not any(c.get("status") in {"ready", "reserved", "retired_test"}
+                   and not c.get("forex_reconciled") for c in forex.values()):
+            return None
+        with workbook.open("rb") as stream:
+            book = load_workbook(BytesIO(stream.read()), keep_links=True)
+        try:
+            ws = book[TRADE_LOG_SHEET]
+            _, by_sheet, headings, _ = _saved_journal_map(book)
+            rows = by_sheet[ws.title]
+            h = headings[ws.title]
+            ownership = _saved_journal_ownership(book)
+            saved = {rid: {name: ws.cell(row, h[name]).value
+                           for name in ("Trade Number", "Test", "Symbol", "Account", "Open Time", "Row Type")}
+                     for rid, row in rows.items()}
+            active = {}
+            by_id = defaultdict(list)
+            for key, claim in forex.items():
+                by_id[claim.get("row_id")].append((key, claim))
+                if claim.get("status") not in {"retired_test"}:
+                    active.setdefault(_trade_number_ordinal(claim["trade_number"], "F"), []).append((key, claim))
+            genuine = {}
+            for rid, row in saved.items():
+                n = _trade_number_ordinal(row["Trade Number"], "F")
+                if n is None or _saved_test_flag(row["Test"]) is True:
+                    continue
+                if n in genuine:
+                    raise ValueError(f"Duplicate saved FOREX number F{n}; reconciliation stopped")
+                genuine[n] = rid
+
+            def verify_claim(rid, claim):
+                row = saved[rid]
+                scope = _trade_folder_scope(claim["scope"])
+                if (str(row["Row Type"]).lower() != "trade"
+                        or scope[1] != str(row["Account"]).strip().lower()
+                        or scope[4] != str(row["Symbol"]).strip().upper()):
+                    raise ValueError(f"FOREX claim does not match saved execution {claim['trade_number']}")
+
+            retired = []
+            for key, claim in forex.items():
+                rid = claim.get("row_id")
+                if (rid in saved and claim.get("status") in {"ready", "reserved", "retired_test"}
+                        and not claim.get("forex_reconciled") and _saved_test_flag(saved[rid]["Test"]) is True):
+                    verify_claim(rid, claim)
+                    if len(by_id[rid]) != 1:
+                        raise ValueError(f"Ambiguous retired FOREX claim: {claim['trade_number']}")
+                    retired.append((key, claim))
+            if not retired:
+                return None
+            selected, _ = _select_trade_chart_root("F", None)
+            if selected is None or not selected.is_dir():
+                raise ValueError("FOREX chart root is unavailable; reconciliation left the existing workbook intact")
+            root = selected.resolve()
+            _forex_owned_path(selected)
+            _TRADE_FOLDER_INDEX_CACHE.clear()
+            index = _trade_folder_index(root, "F")
+            free = [_trade_number_ordinal(c["trade_number"], "F") for _, c in retired
+                    if _trade_number_ordinal(c["trade_number"], "F") not in genuine]
+            boundary = min(free) - 1 if free else 0
+            suffix = [(n, rid) for n, rid in genuine.items() if free and n > boundary]
+            if any(_saved_test_flag(saved[rid]["Test"]) is not False
+                   or _as_datetime(saved[rid]["Open Time"]) is None for n, rid in suffix):
+                raise ValueError("A numbered FOREX trade lacks an explicit Test flag or entry time")
+            suffix.sort(key=lambda pair: (_as_datetime(saved[pair[1]]["Open Time"]), pair[0]))
+            anchor = max((n for n in genuine if n <= boundary), default=None)
+            if suffix and anchor is not None:
+                anchor_time = _as_datetime(saved[genuine[anchor]]["Open Time"])
+                if anchor_time is None:
+                    raise ValueError("The preserved FOREX numbering boundary lacks a saved entry time")
+                # A historical backfill can have a higher number than the
+                # anchor but predate it. It keeps its number and folder.
+                suffix = [(n, rid) for n, rid in suffix
+                          if _as_datetime(saved[rid]["Open Time"]) >= anchor_time]
+
+            changes, moves, edits = {}, [], {}
+            def source_folder(claim):
+                folder = Path(claim["folder"])
+                _forex_owned_path(folder)
+                if (Path(claim["root"]).resolve() != root or folder != folder.resolve()
+                        or not folder.is_relative_to(root) or folder == root):
+                    raise ValueError(f"FOREX folder leaves the selected root: {claim['trade_number']}")
+                return folder
+            def add_move(folder, target, claim):
+                if target.parent != folder.parent:
+                    raise ValueError("FOREX reconciliation never moves between chart directories")
+                _forex_owned_path(target)
+                moves.append(dict(source=str(folder), target=str(target), owner=claim["owner"],
+                                  inventory=_forex_folder_inventory(folder, claim["owner"])))
+            def edit_number(rid, claim, new_number, new_link):
+                index_row = rows[rid]
+                cell = ws.cell(index_row, h["Trade Number"])
+                k = json.dumps([ws.title, rid, "Trade Number"])
+                if (cell.value != claim["trade_number"] or k in ownership.get("protected", {})
+                        or _saved_journal_value(cell) != ownership["cells"].get(k) or not cell.hyperlink
+                        or _forex_path_from_link(cell.hyperlink.target, workbook) != Path(claim["folder"]).resolve()):
+                    raise ValueError(f"Saved Trade Number or link is not owned: {claim['trade_number']}")
+                edits[rid] = dict(old_number=cell.value, old_link=cell.hyperlink.target,
+                                  new_number=new_number, new_link=new_link)
+
+            for key, claim in retired:
+                rid = claim["row_id"]
+                folder = source_folder(claim)
+                n = _trade_number_ordinal(claim["trade_number"], "F")
+                after = dict(claim, status="retired_test", forex_reconciled=True)
+                if folder.exists():
+                    if n in genuine and genuine[n] != rid:
+                        # Historical Test claim may name the still-active
+                        # boundary folder. Prove its actual owner; leave it.
+                        ready = [item for _, item in by_id[genuine[n]] if item.get("status") == "ready"]
+                        if len(ready) != 1:
+                            raise ValueError(f"FOREX boundary F{n} has no unique active owner")
+                        live = ready[0]
+                        if (source_folder(live) != folder or not _owned_trade_folder(live)):
+                            raise ValueError(f"FOREX boundary folder has another owner: F{n}")
+                    else:
+                        if re.fullmatch(r"[a-f0-9]{32}", claim["owner"]) is None:
+                            raise ValueError(f"Invalid generated owner for F{n}")
+                        target = folder.with_name(".ltt-retired-" + claim["owner"])
+                        add_move(folder, target, claim)
+                        after["forex_retired_folder"] = str(target)
+                elif not folder.parent.is_dir():
+                    raise ValueError(f"Cannot verify missing retired FOREX folder: F{n}")
+                if saved[rid]["Trade Number"]:
+                    edit_number(rid, claim, None, None)
+                changes[key] = dict(before=claim, after=after)
+
+            shifted = []
+            protected_numbers = genuine.keys() - {n for n, _ in suffix}
+            new = boundary
+            for old, rid in suffix:
+                new += 1
+                while new in protected_numbers:
+                    new += 1
+                if old == new:
+                    continue
+                matches = [(key, c) for key, c in by_id[rid] if c.get("status") == "ready"]
+                if len(matches) != 1:
+                    raise ValueError(f"FOREX F{old} has no unique ready folder claim")
+                key, claim = matches[0]
+                verify_claim(rid, claim)
+                if _trade_number_ordinal(claim["trade_number"], "F") != old:
+                    raise ValueError(f"FOREX F{old} claim disagrees with the saved workbook")
+                shifted.append((new, old, rid, key, claim))
+            vacating = set(changes) | {item[3] for item in shifted}
+            for new, old, rid, key, claim in shifted:
+                conflicts = [c for k, c in active.get(new, []) if k not in vacating]
+                if conflicts:
+                    c = conflicts[0]
+                    raise ValueError(f"FOREX F{new} is held by {c.get('status')} reservation for "
+                                     f"{c['scope'][-1]} ({c.get('row_id') or 'no workbook execution yet'})")
+                if new in genuine and genuine[new] not in {item[2] for item in shifted}:
+                    raise ValueError(f"FOREX F{new} belongs to an unaffected saved trade")
+                folder = source_folder(claim)
+                prefix = re.match(r"(?i)^F0*" + str(old) + r"(?!\d)", folder.name)
+                if prefix is None:
+                    raise ValueError(f"Unsupported generated FOREX folder name F{old}")
+                target = folder.with_name(f"F{new}" + folder.name[prefix.end():])
+                link = ws.cell(rows[rid], h["Trade Number"]).hyperlink
+                edit_number(rid, claim, f"F{new}", _forex_renumbered_link(link.target, target) if link else None)
+                add_move(folder, target, claim)
+                changes[key] = dict(before=claim, after=dict(
+                    claim, trade_number=f"F{new}", folder=str(target),
+                    forex_previous_numbers=sorted(set(claim.get("forex_previous_numbers", ())) | {claim["trade_number"]})))
+            sources = {item["source"] for item in moves}
+            targets = {item["target"] for item in moves}
+            if len(sources) != len(moves) or len(targets) != len(moves):
+                raise ValueError("Duplicate FOREX folder move")
+            for item in moves:
+                target = Path(item["target"])
+                alias = re.match(r"(?i)^F0*(\d+)(?!\d)", target.name)
+                occupants = index.get("F"+alias[1], []) if alias else []
+                if ((target.exists() and str(target) not in sources)
+                        or any(str(p) not in sources for p in occupants)):
+                    raise ValueError(f"FOREX destination is already occupied: {target.name}")
+            # All genuine moves go down in ordinal sequence, so a destination
+            # can only have been vacated by a preceding move. Refuse a cycle.
+            remaining = set(sources)
+            for item in moves:
+                remaining.remove(item["source"])
+                if item["target"] in remaining:
+                    raise ValueError("FOREX move would overtake a still-owned folder")
+            return dict(root=str(root), changes=changes, moves=moves, edits=edits,
+                        test_ids=[claim["row_id"] for _, claim in retired])
+        finally:
+            book.close()
+
+
+def _patch_forex_reconciliation_candidate(candidate, plan):
+    book = load_workbook(candidate, keep_links=True)
+    updates = {}
+    try:
+        ws = book[TRADE_LOG_SHEET]
+        _, indices, headers, _ = _saved_journal_map(book)
+        h = headers[ws.title]
+        ownership = _saved_journal_ownership(book)
+        for rid, edit in plan["edits"].items():
+            row = indices[ws.title][rid]
+            cell = ws.cell(row, h["Trade Number"])
+            if edit["new_number"] is None and cell.value in (None, "") and not cell.hyperlink:
+                continue  # Existing Test-preservation path already cleared it.
+            updates[cell.coordinate] = dict(edit, id=rid, id_cell=ws.cell(row, h["Row ID"]).coordinate)
+            k = json.dumps([ws.title, rid, "Trade Number"])
+            ownership["cells"][k] = ["s", edit["new_number"]] if edit["new_number"] else ["blank"]
+            ownership.get("protected", {}).pop(k, None)
+    finally:
+        book.close()
+    patch = candidate.with_name(f".forex-numbers-{uuid4().hex}.xlsx")
+    sealed = candidate.with_name(f".forex-sealed-{uuid4().hex}.xlsx")
+    filled = candidate.with_name(f".forex-test-{uuid4().hex}.xlsx")
+    targets = {Path(item["before"]["folder"]): Path(item["after"]["folder"])
+               for item in plan["changes"].values() if item["after"]["status"] == "ready"}
+
+    def retarget(payload, excluded):
+        tree = ET.fromstring(payload)
+        edited = False
+        for rel in tree:
+            if (rel.get("Id") in excluded or rel.get("TargetMode") != "External"
+                    or not rel.get("Type", "").endswith("/hyperlink")):
+                continue
+            link = rel.get("Target", "")
+            if urlsplit(link).scheme not in ("", "file"):
+                continue
+            original = _forex_path_from_link(link, candidate)
+            if original in targets:
+                rel.set("Target", _forex_renumbered_link(link, targets[original]))
+                edited = True
+        # XPath and relationship IDs remain untouched. Only a known external
+        # hyperlink to a moved generated folder can be retargeted.
+        return _saved_journal_xml(tree, payload) if edited else payload
+
+    try:
+        if updates:
+            patch_existing_trade_numbers_and_links(candidate, patch, updates)
+            with zipfile.ZipFile(patch) as source, zipfile.ZipFile(sealed, "x") as out:
+                trade_part = _worksheet_ooxml_part_name(source, TRADE_LOG_SHEET)
+                trade_rels = _worksheet_relationship_part_name(trade_part)
+                relationship_attr = "{http://schemas.openxmlformats.org/officeDocument/2006/relationships}id"
+                remapped = {link.get(relationship_attr) for link in ET.fromstring(source.read(trade_part)).iter(
+                    "{" + _SPREADSHEETML_NAMESPACE + "}hyperlink") if link.get("ref") in updates}
+                out.comment = source.comment
+                for info in source.infolist():
+                    data = source.read(info.filename)
+                    if info.filename == "xl/workbook.xml":
+                        data = _saved_journal_names(data, ownership)
+                    if targets and info.filename.startswith("xl/worksheets/") and info.filename.endswith(".rels"):
+                        data = retarget(data, remapped if info.filename == trade_rels else ())
+                    out.writestr(copy(info), data)
+            os.replace(sealed, candidate)
+        fill = prepare_test_trade_fill_package(candidate, filled,
+            expected_sha256=hashlib.sha256(candidate.read_bytes()).hexdigest(), row_ids=set(plan["test_ids"]))
+        if not fill["noop"]:
+            os.replace(filled, candidate)
+    finally:
+        patch.unlink(missing_ok=True)
+        sealed.unlink(missing_ok=True)
+        filled.unlink(missing_ok=True)
+
+
+def _move_forex_folders(plan, *, forward):
+    """Resume the exact verified rename prefix or undo it in reverse order."""
+    if os.name != "nt" and plan["moves"]:
+        raise RuntimeError("FOREX publication requires Windows non-overwriting directory rename")
+    moves = plan["moves"]
+    paths = {Path(m[key]) for m in moves for key in ("source", "target")}
+    actual = {}
+    for path in paths:
+        _forex_owned_path(path)
+        if path.exists():
+            st = path.stat()
+            actual[str(path)] = [st.st_dev, st.st_ino]
+    expected = {m["source"]: m["inventory"]["."][:2] for m in moves}
+    prefix = 0 if actual == expected else None
+    for i, move in enumerate(moves, 1):
+        expected[move["target"]] = expected.pop(move["source"])
+        if actual == expected:
+            if prefix is not None:
+                raise ValueError("Ambiguous FOREX rename prefix")
+            prefix = i
+    if prefix is None:
+        raise ValueError("FOREX rename paths do not match any owned transaction state")
+    for i, move in enumerate(moves):
+        location = Path(move["target"] if i < prefix else move["source"])
+        if _forex_folder_inventory(location, move["owner"]) != move["inventory"]:
+            raise ValueError(f"FOREX folder contents changed: {location.name}")
+    pending = moves[prefix:] if forward else reversed(moves[:prefix])
+    if forward and moves:
+        _TRADE_FOLDER_INDEX_CACHE.clear()
+        index = _trade_folder_index(Path(plan["root"]), "F")
+        for move in moves:
+            target = Path(move["target"])
+            match = re.match(r"(?i)^F0*(\d+)(?!\d)", target.name)
+            number = int(match[1]) if match else None
+            # The exact known move operands were checked above. A newly
+            # created alias elsewhere must not share the resulting number.
+            if number is not None and any(p not in paths for p in index.get(f"F{number}", [])):
+                raise ValueError(f"FOREX destination gained a conflicting alias: F{number}")
+    for move in pending:
+        source = Path(move["source"] if forward else move["target"])
+        destination = Path(move["target"] if forward else move["source"])
+        _forex_owned_path(destination)
+        if destination.exists() or _forex_folder_inventory(source, move["owner"]) != move["inventory"]:
+            raise ValueError(f"FOREX rename operands changed: {source.name}")
+        source.rename(destination)
+        if _forex_folder_inventory(destination, move["owner"]) != move["inventory"]:
+            raise ValueError(f"FOREX file identity changed on rename: {destination.name}")
+    _TRADE_FOLDER_INDEX_CACHE.clear()
 
 
 def _saved_journal_identity(path):

@@ -9566,6 +9566,7 @@ def test_saved_pepperstone_test_survives_duplicate_overlap_and_resync(temp_state
     def assert_originals():
         runtime = readback()
         saved = {r['id']: r for r in journal.read_master_journal_source(path)['items']}
+        allocations = journal._load_trade_allocations()
         with closing(sqlite3.connect(ms.TRADING_JOURNAL_SQLITE_PATH)) as db:
             for r in trades:
                 rid, flag = r['id'], r['net_profit'] < 0
@@ -9576,8 +9577,14 @@ def test_saved_pepperstone_test_survives_duplicate_overlap_and_resync(temp_state
                     assert record['net_profit'] == r['net_profit']
                 assert saved[rid]['notes'] == 'authored note'
                 if flag:
-                    assert not Path(claims[rid]['folder']).exists()
-                    assert journal._load_trade_allocations()[rid]['status'] == 'retired_test'
+                    old_folder = Path(claims[rid]['folder'])
+                    assert allocations[rid]['status'] == 'retired_test'
+                    assert not journal._owned_trade_folder(claims[rid])
+                    if old_folder.exists():
+                        ready = [claim for claim in allocations.values()
+                                 if claim['status'] == 'ready' and Path(claim['folder']) == old_folder]
+                        assert len(ready) == 1 and ready[0]['row_id'] != rid
+                        assert journal._owned_trade_folder(ready[0])
         with zipfile.ZipFile(path) as package:
             assert package.read(sim_part) == sim_xml
         assert (winner_folder/'chart.png').read_bytes() == b'authored chart'
@@ -9639,8 +9646,15 @@ def test_saved_pepperstone_test_survives_duplicate_overlap_and_resync(temp_state
     assert final[loss['id']]['Trade Number'].hyperlink is None
     assert final[loss['id']]['Notes'].fill.fgColor.rgb.endswith(journal.TEST_TRADE_FILL)
     assert final[winner['id']]['Trade Number'].hyperlink.target.endswith('F1170')
-    assert final[gain['id']]['Trade Number'].hyperlink
+    corrected = final[gain['id']]['Trade Number']
+    first_vacant = min(int(claims[r['id']]['trade_number'][1:]) for r in trades if r['net_profit'] < 0)
+    assert corrected.value == f'F{first_vacant}'
+    assert corrected.hyperlink.target.endswith(f'F{first_vacant}')
     wb.close()
+    attempt(extended)
+    assert_originals()
+    assert readback()[gain['id']]['trade_number'] == f'F{first_vacant}'
+    assert not readback()[loss['id']].get('trade_number')
     if os.environ.get('LTT_PRIVATE_CANDIDATE'):
         Path(os.environ['LTT_PRIVATE_CANDIDATE']).write_bytes(path.read_bytes())
 
