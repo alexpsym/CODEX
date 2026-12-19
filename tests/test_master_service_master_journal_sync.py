@@ -4139,14 +4139,28 @@ def test_manual_sync_demo_live_successful_row_id_verification(tmp_path, monkeypa
     assert isinstance(bybit['demo'].get('final_trade_log_row_ids_verified'), bool)
     assert isinstance(bybit['live'].get('final_trade_log_row_ids_verified'), bool)
 
+def _write_oanda_row_id_fixture(path, rows):
+    from openpyxl import Workbook
+
+    wb = Workbook()
+    trade_log = wb.active
+    trade_log.title = "Trade Log"
+    trade_log.append(["Row ID", "Symbol", "Open Time", "Close Time"])
+    for identity, symbol in rows:
+        trade_log.append([identity, symbol, "2026-01-01", "2026-01-01"])
+    wb.save(path)
+    wb.close()
+
+
 @pytest.mark.skipif(not HTTPX_AVAILABLE, reason='httpx is not installed')
 def test_manual_sync_oanda_missing_row_ids_hard_fail(tmp_path, monkeypatch):
+    monkeypatch.setattr(master_service, 'TRADING_JOURNAL_SYNC_STATE_PATH', tmp_path / 'sync-state.json')
     monkeypatch.setattr(master_service, 'TRADING_JOURNAL_SOURCE', 'master_journal')
     monkeypatch.setattr(master_service, 'TRADING_JOURNAL_LOCAL_DIR', tmp_path)
+    monkeypatch.setattr(master_service, "_journal_transaction_lock_path", lambda _: tmp_path / "journal-transaction.lock")
     monkeypatch.setattr(master_service, 'TRADING_JOURNAL_SYNC_CALCULATOR_TRADES_ON_MANUAL', True)
     monkeypatch.setattr(master_service, '_trading_journal_broker_refresh_enabled', lambda: False)
-    from tools.master_journal_workbook import build_master_journal_workbook
-    build_master_journal_workbook({'items': [], 'stats': {'totals': {}, 'groups': {}}, 'balances': []}, tmp_path / 'Trading Journal.xlsx')
+    _write_oanda_row_id_fixture(tmp_path / 'Trading Journal.xlsx', [])
     monkeypatch.setattr(master_service, '_import_trading_journal_from_sources', lambda *a, **k: {'ok': True, 'rows_imported': 0, 'diagnostics': {}})
     monkeypatch.setattr(master_service, '_sync_master_journal_workbook', lambda **_kwargs: {'master_journal_ok': True, 'master_journal_path': str(tmp_path/'Trading Journal.xlsx'), 'master_journal_exists': True})
     monkeypatch.setattr(master_service, '_run_bybit_closed_pnl_sync', lambda **_k: asyncio.sleep(0, result={'ok': True, 'rows_seen':0, 'captured_row_ids': []}))
@@ -4160,13 +4174,15 @@ def test_manual_sync_oanda_missing_row_ids_hard_fail(tmp_path, monkeypatch):
 
 @pytest.mark.skipif(not HTTPX_AVAILABLE, reason='httpx is not installed')
 def test_manual_sync_oanda_row_ids_present_pass(tmp_path, monkeypatch):
+    monkeypatch.setattr(master_service, 'TRADING_JOURNAL_SYNC_STATE_PATH', tmp_path / 'sync-state.json')
     monkeypatch.setattr(master_service, 'TRADING_JOURNAL_SOURCE', 'master_journal')
     monkeypatch.setattr(master_service, 'TRADING_JOURNAL_LOCAL_DIR', tmp_path)
+    monkeypatch.setattr(master_service, "_journal_transaction_lock_path", lambda _: tmp_path / "journal-transaction.lock")
     monkeypatch.setattr(master_service, 'TRADING_JOURNAL_SYNC_CALCULATOR_TRADES_ON_MANUAL', True)
     monkeypatch.setattr(master_service, '_trading_journal_broker_refresh_enabled', lambda: False)
-    from tools.master_journal_workbook import build_master_journal_workbook
-    snap={'items':[{'id':'o-demo-1','row_type':'trade','symbol':'EURUSD','side':'BUY','open_time':'2026-01-01','close_time':'2026-01-01','net_profit':1.0},{'id':'o-live-1','row_type':'trade','symbol':'GBPUSD','side':'SELL','open_time':'2026-01-01','close_time':'2026-01-01','net_profit':1.0}], 'stats': {'totals': {}, 'groups': {}}, 'balances': []}
-    build_master_journal_workbook(snap, tmp_path / 'Trading Journal.xlsx')
+    _write_oanda_row_id_fixture(tmp_path / 'Trading Journal.xlsx', [
+        ("o-demo-1", "EURUSD"), ("o-live-1", "GBPUSD"),
+    ])
     monkeypatch.setattr(master_service, '_import_trading_journal_from_sources', lambda *a, **k: {'ok': True, 'rows_imported': 2, 'diagnostics': {}})
     monkeypatch.setattr(master_service, '_sync_master_journal_workbook', lambda **_kwargs: {'master_journal_ok': True, 'master_journal_path': str(tmp_path/'Trading Journal.xlsx'), 'master_journal_exists': True})
     monkeypatch.setattr(master_service, '_run_bybit_closed_pnl_sync', lambda **_k: asyncio.sleep(0, result={'ok': True, 'rows_seen':0, 'captured_row_ids': []}))

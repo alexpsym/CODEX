@@ -670,7 +670,11 @@ const controls=disabled=>{for(const id of ['open-journal-btn','import-journal-bt
   payload={ok:false,code,active_caller:'background_reader',active_elapsed_seconds:12,errors:['workbook_locked']};
   await click('journal-resync-btn');assert(status().includes('background_reader')&&status().includes('12s'),'known own operation');assert(retry().style.display==='none','own operation not external lock');controls(false);
  }
- assert(calls===7,'exact explicit request count');
+ payload={ok:false,code:'WORKBOOK_IN_USE',retryable:false,errors:['workbook_locked'],message:'The import needs recovery before it can be retried.'};
+ await click('journal-resync-btn');assert(status().includes(payload.message),'recovery failure remains visible');
+ assert(retry().style.display==='none','server refusal must suppress retry even for a sharing violation');controls(false);
+ await click('journal-retry-resume-btn');
+ assert(calls===8,'exact explicit request count');
 })().catch(e=>{console.error(e);process.exitCode=1;});
 """
     subprocess.run([node, "-e", harness, str(ACTIONS_JS_PATH)], check=True, timeout=30)

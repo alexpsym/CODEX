@@ -162,7 +162,7 @@ from shared.oanda_api import (
 from render.dropbox_sync import download_bytes, list_excel_files, upload_bytes
 from render import dropbox_state_store
 from tools.master_journal_workbook import _apply_saved_pepperstone_test, _retire_saved_test_claims
-from tools.master_journal_workbook import normalize_counter_trend, counter_trend_count, project_commission_cashflow, build_master_journal_workbook, read_master_journal_manual_overrides, read_master_journal_source, update_master_journal_workbook_data_only, update_master_journal_workbook_incremental, assign_trade_numbers_and_create_folders, IncrementalWorkbookUpdateNotEligible, refresh_master_journal_derived_sheets, stable_row_id, SHEET_ORDER, REPORT_YEARLY_SHEET, expected_report_sheet_names, _get_all_trades_sheet, _get_trade_log_sheet, _trade_log_header_map, _trade_log_data_start_row, _trade_log_last_populated_row, _find_instrument_leaders_table, LEADER_LABEL_TO_KEY, _repair_or_flag_zero_trade_qty, _canonicalize_and_dedupe_balances, _trade_execution_fingerprint, _trade_row_source_rank, _dedupe_trade_rows_by_execution, _normalize_master_journal_rows, _instrument_averages_header_map, INSTRUMENT_AVERAGES_FILTER_HEADER_ROW, INSTRUMENT_AVERAGES_DATA_START_ROW, _result_percentage_totals_by_market, _risk_of_ruin_by_account, _stats1_sheet, _stats2_sheet, _symbols_sheet, STATS1_SHEET, STATS2_SHEET, SYMBOLS_SHEET, _parse_duration_text, _duration_ddhhmmss_cell_to_seconds, _is_ddhhmmss_number_format, STOP_RECOMMENDATION_HEADER, TARGET_RECOMMENDATION_HEADER, _distance_recommendation_summary, _stop_recommendation_payload, _apply_recommendation_cell_style, _ensure_dashboard_requested_metric_rows, _stats1_market_columns, _stats1_section_bounds, balance_drawdown_metrics
+from tools.master_journal_workbook import normalize_counter_trend, counter_trend_count, project_commission_cashflow, build_master_journal_workbook, read_master_journal_manual_overrides, read_master_journal_source as _read_master_journal_source, update_master_journal_workbook_data_only, update_master_journal_workbook_incremental, assign_trade_numbers_and_create_folders, IncrementalWorkbookUpdateNotEligible, refresh_master_journal_derived_sheets, stable_row_id, SHEET_ORDER, REPORT_YEARLY_SHEET, expected_report_sheet_names, _get_all_trades_sheet, _get_trade_log_sheet, _trade_log_header_map, _trade_log_data_start_row, _trade_log_last_populated_row, _find_instrument_leaders_table, LEADER_LABEL_TO_KEY, _repair_or_flag_zero_trade_qty, _canonicalize_and_dedupe_balances, _trade_execution_fingerprint, _trade_row_source_rank, _dedupe_trade_rows_by_execution, _normalize_master_journal_rows, _instrument_averages_header_map, INSTRUMENT_AVERAGES_FILTER_HEADER_ROW, INSTRUMENT_AVERAGES_DATA_START_ROW, _result_percentage_totals_by_market, _risk_of_ruin_by_account, _stats1_sheet, _stats2_sheet, _symbols_sheet, STATS1_SHEET, STATS2_SHEET, SYMBOLS_SHEET, _parse_duration_text, _duration_ddhhmmss_cell_to_seconds, _is_ddhhmmss_number_format, STOP_RECOMMENDATION_HEADER, TARGET_RECOMMENDATION_HEADER, _distance_recommendation_summary, _stop_recommendation_payload, _apply_recommendation_cell_style, _ensure_dashboard_requested_metric_rows, _stats1_market_columns, _stats1_section_bounds, balance_drawdown_metrics
 from bybit_monitor import bybit_altcoin_monitor as bybit_monitor
 from oanda_monitor import oanda_forex_monitor as oanda_monitor
 from bybit_demo_tpsl_cache import (
@@ -2667,12 +2667,12 @@ def _journal_workbook_reader_snapshot(path: Path) -> bytes:
         _release_master_journal_workbook_sync()
 
 
+def read_master_journal_source(path: Path) -> Dict[str, object]:
+    return _read_master_journal_source(path, workbook_bytes=_journal_workbook_reader_snapshot(path))
+
+
 def _is_workbook_lock_exception(exc: BaseException) -> bool:
-    winerror = getattr(exc, "winerror", None)
-    if winerror in {32, 33}:
-        return True
-    text = str(exc).lower()
-    return "sharing violation" in text or "being used by another process" in text
+    return isinstance(exc, OSError) and getattr(exc, "winerror", None) in {32, 33}
 
 
 def _journal_replace_preflight(path: Path, candidate: Optional[Path] = None) -> Dict[str, object]:
@@ -2711,9 +2711,9 @@ def _workbook_access_failure_status(exc: BaseException, path: Path, *, stage: st
     details = dict(path=str(getattr(exc, 'filename2', None) or getattr(exc, 'filename', None) or path),
         filename=getattr(exc, 'filename', None), filename2=getattr(exc, 'filename2', None),
         error_type=type(exc).__name__, error=str(exc), stage=stage, operation=operation)
-    if winerror in {32, 33} or _is_workbook_lock_exception(exc):
+    if _is_workbook_lock_exception(exc):
         return {**details, "locked": True, "code": "WORKBOOK_IN_USE", "reason": "sharing_violation", "winerror": winerror, "owner": "unknown"}
-    if winerror == 5 or isinstance(exc, PermissionError):
+    if winerror == 5 or (winerror is None and isinstance(exc, PermissionError)):
         return {**details, "locked": True, "code": "WORKBOOK_ACCESS_DENIED", "reason": "access_denied", "winerror": winerror}
     return None
 
@@ -2740,7 +2740,7 @@ def _log_master_journal_access_block(lock_status: Dict[str, object], *, sync_id:
 
 def _excel_workbook_open_payload(*, message_prefix: str = "", status_code: int = 423, extra: Optional[Dict[str, object]] = None) -> Dict[str, object]:
     lock_status = dict((extra or {}).get("lock_status") or {})
-    reason = str(lock_status.get("reason") or "workbook_in_use")
+    reason = str(lock_status.get("reason") or "probe_failure")
     resource = str(lock_status.get('path') or '')
     workbook = str((extra or {}).get('master_journal_path') or _master_journal_path())
     subject = Path(resource).name if resource else 'Trading Journal.xlsx'
@@ -2748,23 +2748,31 @@ def _excel_workbook_open_payload(*, message_prefix: str = "", status_code: int =
         code = "WORKBOOK_ACCESS_DENIED"
         error = "workbook_access_denied"
         operation = str((extra or {}).get('blocked_operation') or lock_status.get('operation') or '')
-        message = (f"Could not replace {subject}: access denied (Windows 5)." if operation=='replace_candidate'
-                   else f"Cannot publish {subject}: read-only file." if lock_status.get('blocker')=='read_only_attribute'
-                   else f"Cannot publish {subject}: access denied (Windows 5).")
-    elif reason == "probe_failure":
+        winerror = lock_status.get("winerror")
+        native_detail = f" (Windows error {winerror})" if winerror is not None else ""
+        if lock_status.get("blocker") == "read_only_attribute":
+            message = f"Cannot publish {subject}: the file is read-only."
+        else:
+            action = "replace" if operation in {"replace_candidate", "replace_preflight"} else "access"
+            message = f"Could not {action} {subject}: access denied{native_detail}."
+    elif reason == "sharing_violation":
+        code = "WORKBOOK_IN_USE"
+        error = "workbook_in_use"
+        message = f"Windows reported a sharing or lock violation for {subject}. Retry when it is available."
+    elif reason == "excel_open":
+        code = "EXCEL_WORKBOOK_OPEN"
+        error = "excel_open"
+        message = f"An Excel owner file exists for {subject}. Retry when the workbook is available."
+    else:
         code = "WORKBOOK_ACCESS_PROBE_FAILED"
         error = "workbook_access_probe_failed"
         message = f"{subject} access could not be checked. Review the access error before trying again."
-    else:
-        code = "WORKBOOK_IN_USE"
-        error = "workbook_in_use"
-        message = f"{subject} is in use by another process. Retry when it is available."
     payload: Dict[str, object] = {
         "ok": False,
         "status_code": status_code,
         "code": code,
-        "retryable": code == 'WORKBOOK_IN_USE',
-        "errors": [error, "workbook_locked"] if reason == "workbook_in_use" or reason == "sharing_violation" else [error],
+        "retryable": code in {"WORKBOOK_IN_USE", "EXCEL_WORKBOOK_OPEN"},
+        "errors": [error, "workbook_locked"] if reason in {"sharing_violation", "excel_open"} else [error],
         "message": message,
     }
     if extra:
@@ -23105,7 +23113,15 @@ def _drain_early_trade_folders() -> None:
         if not folders.trade_folder_allocation_ready(row, state):
             pending.append(row)
     if pending:
-        result = assign_trade_numbers_and_create_folders(pending, workbook_path=MASTER_JOURNAL_PATH)
+        rejected = _reserve_master_journal_workbook_sync(
+            MASTER_JOURNAL_PATH, f"trade-folders-{uuid4().hex[:12]}", "early_trade_folders",
+        )
+        if rejected is not None:
+            raise _JournalCoordinatorBusy(rejected)
+        try:
+            result = assign_trade_numbers_and_create_folders(pending, workbook_path=MASTER_JOURNAL_PATH)
+        finally:
+            _release_master_journal_workbook_sync()
         if result.get("skipped_unresolved_root_or_market"):
             raise OSError("Accepted trade folder allocation remains pending: root or creation unavailable")
 
@@ -43263,20 +43279,13 @@ async def _run_trading_journal_sync_job() -> None:
             if not captured_row_ids:
                 payload["final_trade_log_row_ids_verified"] = True
                 return
-            verified = True
             try:
-                wb = load_workbook(_master_journal_path(), data_only=True)
-                tl = _get_trade_log_sheet(wb, allow_legacy=False)
-                trade_headers = _trade_log_header_map(tl)
-                ridx = trade_headers.get("Row ID")
-                workbook_ids = set()
-                if ridx:
-                    for rr in range(_trade_log_data_start_row(tl), tl.max_row + 1):
-                        v = str(tl.cell(rr, ridx).value or "").strip()
-                        if v:
-                            workbook_ids.add(v)
-                verified = captured_row_ids.issubset(workbook_ids)
-            except Exception:
+                verified = bool(
+                    _verify_trade_log_row_ids_in_workbook(
+                        _master_journal_path(), sorted(captured_row_ids)
+                    ).get("ok")
+                )
+            except (OSError, _JournalCoordinatorBusy):
                 verified = False
             payload["final_trade_log_row_ids_verified"] = verified
             if payload.get("rows_seen", 0) > 0 and not verified:
@@ -43436,14 +43445,30 @@ def _existing_master_journal_trade_population(path: Path) -> Dict[str, object]:
         return population
     try:
         trade_log = _get_trade_log_sheet(wb, allow_legacy=False)
-        header_map = _trade_log_header_map(trade_log)
+        # A read-only worksheet re-parses XML for each cell() call. Read the
+        # header once, then use the usual saved/legacy header rules on that view.
+        from types import SimpleNamespace
+
+        preview = list(trade_log.iter_rows(min_row=1, max_row=3))
+        empty = SimpleNamespace(value=None)
+
+        def header_cell(row, column):
+            if row <= len(preview) and column <= len(preview[row - 1]):
+                return preview[row - 1][column - 1]
+            return empty
+
+        header_view = SimpleNamespace(
+            max_row=trade_log.max_row, max_column=trade_log.max_column, cell=header_cell,
+        )
+        header_map = _trade_log_header_map(header_view)
+        data_start = _trade_log_data_start_row(header_view)
         row_id_index = int(header_map.get("Row ID") or 0) - 1
         row_type_index = int(header_map.get("Row Type") or 0) - 1
         symbol_index = int(header_map.get("Symbol") or 0) - 1
         trade_rows = 0
         trade_row_ids: Set[str] = set()
         for values in trade_log.iter_rows(
-            min_row=_trade_log_data_start_row(trade_log),
+            min_row=data_start,
             values_only=True,
         ):
             row_type = (
@@ -45803,7 +45828,6 @@ def _import_uploaded_trading_journal_file(
         return {"ok": False, "status_code": 400, "message": "Uploaded file is empty.", "uploaded_name": name, "file_type": suffix, "errors": ["empty_upload"], "warnings": []}
     if mode and mode not in {"demo", "live"}:
         return {"ok": False, "status_code": 422, "message": "account_mode must be demo or live.", "uploaded_name": name, "file_type": suffix, "errors": ["invalid_account_mode"], "warnings": []}
-    preparsed_statement: Optional[Tuple[List[Dict[str, object]], Optional[Dict[str, object]]]] = None
     if suffix in {".html", ".htm"} or _looks_like_html_table_report(payload):
         try:
             normalized_statement_currency = _normalize_pepperstone_statement_currency(
@@ -45831,6 +45855,7 @@ def _import_uploaded_trading_journal_file(
     _update_trading_journal_import_status(running=True, stage="preflight", message="Checking workbook lock", started_at=_utc_now_iso(), started_epoch=time.time(), finished_at=None, upload_name=name)
     tmp_path: Optional[Path] = None
     timings: Dict[str, float] = {}
+    import_started = time.perf_counter()
     try:
         workbook_path_for_preflight = _master_journal_path()
         import_workbook_sync_id = f"mjsync-import-owner-{uuid4().hex[:12]}"
@@ -45850,6 +45875,10 @@ def _import_uploaded_trading_journal_file(
         master_workbook_reserved = True
         replace_status = _journal_replace_preflight(workbook_path_for_preflight, workbook_path_for_preflight.with_suffix('.update-candidate.tmp.xlsx'))
         if replace_status.get('locked'):
+            _log_master_journal_access_block(
+                replace_status, sync_id=import_workbook_sync_id,
+                stage="preflight", operation="replace_preflight",
+            )
             return _excel_workbook_open_payload(extra=dict(uploaded_name=name,file_type=suffix,rows_parsed=0,rows_upserted=0,
                 warnings=[],lock_status=replace_status,blocked_stage='preflight',blocked_operation='replace_preflight'))
         pending = _read_pending_publication(workbook_path_for_preflight)
@@ -45870,15 +45899,34 @@ def _import_uploaded_trading_journal_file(
                     lock_status.get("error"),
                 )
                 return _excel_workbook_open_payload(extra={"uploaded_name": name, "file_type": suffix, "rows_parsed": 0, "rows_upserted": 0, "warnings": [], "lock_status": lock_status, "import_timings": timings})
-        if suffix in {".html", ".htm"} or _looks_like_html_table_report(payload):
+        timings["preflight"] = round(time.perf_counter() - import_started, 6)
+        t0 = time.perf_counter()
+        _update_trading_journal_import_status(stage="parse", message="Parsing uploaded file")
+        APP_LOGGER.info("trading_journal_import_stage_start stage=parse upload=%s", name)
+        is_html = suffix in {".html", ".htm"} or _looks_like_html_table_report(payload)
+        if not is_html:
+            with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as tf:
+                tmp_path = Path(tf.name)
+                tf.write(payload)
+        rows: List[Dict[str, object]] = []
+        balance: Optional[Dict[str, object]] = None
+        bybit_diag: Dict[str, object] = {"bybit_execution_rows_seen": 0, "bybit_completed_trades_imported": 0, "bybit_unmatched_execution_rows": 0}
+        unmatched_exec_ids: List[str] = []
+        is_bybit_csv = bool(tmp_path is not None and suffix == ".csv" and _is_bybit_trade_history_csv(tmp_path))
+        inference_warnings: List[str] = []
+        inference_diag: Dict[str, object] = {
+            "pnl_inferred_count": 0,
+            "pnl_unresolved_count": 0,
+            "pnl_unresolved_row_ids": [],
+        }
+        if is_html:
             try:
-                preparsed_statement = _parse_excel_account_workbook(
-                    name,
-                    "manual_upload",
-                    payload,
+                rows, balance = _parse_excel_account_workbook(
+                    name, "manual_upload", payload,
                     statement_currency=normalized_statement_currency or None,
                 )
             except Exception as exc:
+                timings["parse"] = round(time.perf_counter() - t0, 6)
                 return {
                     "ok": False,
                     "status_code": 422,
@@ -45887,25 +45935,9 @@ def _import_uploaded_trading_journal_file(
                     "file_type": suffix,
                     "errors": [str(exc)],
                     "warnings": [],
+                    "import_timings": timings,
                 }
-        with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as tf:
-            tf.write(payload)
-            tmp_path = Path(tf.name)
-        t0 = time.perf_counter()
-        rows: List[Dict[str, object]] = []
-        balance: Optional[Dict[str, object]] = None
-        bybit_diag: Dict[str, object] = {"bybit_execution_rows_seen": 0, "bybit_completed_trades_imported": 0, "bybit_unmatched_execution_rows": 0}
-        unmatched_exec_ids: List[str] = []
-        is_bybit_csv = bool(suffix == ".csv" and _is_bybit_trade_history_csv(tmp_path))
-        inference_warnings: List[str] = []
-        inference_diag: Dict[str, object] = {
-            "pnl_inferred_count": 0,
-            "pnl_unresolved_count": 0,
-            "pnl_unresolved_row_ids": [],
-        }
-        _update_trading_journal_import_status(stage="parse", message="Parsing uploaded file")
-        APP_LOGGER.info("trading_journal_import_stage_start stage=parse upload=%s", name)
-        if is_bybit_csv:
+        elif is_bybit_csv:
             if not mode:
                 return {"ok": False, "status_code": 422, "message": "Bybit history CSV account is ambiguous. Select Demo or Live before importing.", "uploaded_name": name, "file_type": suffix, "errors": ["ambiguous_bybit_account"], "requires_account_mode": True, "detected_file_kind": "bybit_history_csv", "account_mode_options": ["demo", "live"], "warnings": []}
             try:
@@ -45913,8 +45945,6 @@ def _import_uploaded_trading_journal_file(
             except Exception as exc:
                 return {"ok": False, "status_code": 422, "message": f"Failed to parse {name}: {exc}", "uploaded_name": name, "file_type": suffix, "errors": [str(exc)], "warnings": []}
             balance = None
-        elif preparsed_statement is not None:
-            rows, balance = preparsed_statement
         else:
             try:
                 rows, balance = _parse_local_trading_journal_workbook(tmp_path, original_name=name, account_mode=mode or None)
@@ -47343,8 +47373,6 @@ def _import_uploaded_trading_journal_file(
                     "trading_journal_import workbook_sync failed upload=%s elapsed=%.6fs missing_row_ids_count=%s missing_row_ids_sample=%s error=%s",
                     name, timings["workbook_sync"], len(sync_missing), sync_missing[:5], _master_journal_sync_error(sync_result),
                 )
-                if isinstance(sync_result, dict) and sync_result.get("code") == "EXCEL_WORKBOOK_OPEN":
-                    raise PermissionError(_master_journal_sync_error(sync_result))
                 raise RuntimeError(f"Workbook sync failed: {_master_journal_sync_error(sync_result)}")
             _PENDING_MANUAL_SYNC_ROWS = previous_pending_rows
             _PENDING_MANUAL_SYNC_BALANCES = previous_pending_balances
@@ -47430,6 +47458,7 @@ def _import_uploaded_trading_journal_file(
             timings["snapshot_persist"] = round(time.perf_counter() - t5, 6)
             APP_LOGGER.info("trading_journal_import_stage_done stage=snapshot_persist elapsed=%.6fs upload=%s", timings["snapshot_persist"], name)
             t6 = time.perf_counter()
+            _update_trading_journal_import_status(stage="github_sync", message="Publishing the verified journal")
             APP_LOGGER.info("trading_journal_import_stage_start stage=github_sync upload=%s", name)
             verified_workbook_fingerprint = _manual_save_file_fingerprint(workbook_path)
             github_sync_started = True
@@ -47618,7 +47647,7 @@ def _import_uploaded_trading_journal_file(
             ):
                 access_status = sync_access_status or exception_access_status or {
                     "locked": True,
-                    "reason": "workbook_in_use",
+                    "reason": "probe_failure",
                 }
                 payload = _excel_workbook_open_payload(extra={
                     "uploaded_name": name,
@@ -47643,6 +47672,9 @@ def _import_uploaded_trading_journal_file(
                     "rollback_local_state_restored": rollback_local_state_restored,
                     "rollback_github_state_restored": github_state_restored,
                 })
+                if not rollback_restored:
+                    payload["retryable"] = False
+                    payload["message"] = "The import needs recovery before it can be retried."
                 payload["errors"] = [
                     *(list(payload.get("errors") or [])),
                     *rollback_errors,
@@ -47680,11 +47712,17 @@ def _import_uploaded_trading_journal_file(
                 tmp_path.unlink(missing_ok=True)
         except Exception:
             pass
-        _update_trading_journal_import_status(running=False, stage="idle", message="", finished_at=_utc_now_iso(), upload_name="")
-        if master_workbook_reserved:
-            _release_master_journal_workbook_sync()
-        if acquired_import_lock:
-            TRADING_JOURNAL_IMPORT_LOCK.release()
+        try:
+            if master_workbook_reserved:
+                _release_master_journal_workbook_sync()
+        finally:
+            try:
+                _update_trading_journal_import_status(running=False, stage="idle", message="", finished_at=_utc_now_iso(), upload_name="")
+            finally:
+                if acquired_import_lock:
+                    TRADING_JOURNAL_IMPORT_LOCK.release()
+        APP_LOGGER.info("trading_journal_import_elapsed upload=%s elapsed=%.6fs timings=%s",
+                        name, time.perf_counter() - import_started, timings)
 
 @app.post("/api/trading-journal/import-file")
 async def trading_journal_import_file(

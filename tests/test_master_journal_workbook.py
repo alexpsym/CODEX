@@ -14712,3 +14712,22 @@ def test_saved_trade_log_preserves_a_partial_descending_open_time_sort(tmp_path,
             assert journal._saved_journal_normal_trade_order(ws, headers, sheet_xml)
     finally:
         book.close()
+
+
+def test_journal_builder_reuses_trade_log_headers_when_formatting(tmp_path, monkeypatch):
+    import tools.master_journal_workbook as journal
+
+    monkeypatch.setattr(journal, "REPORT_START_YEAR", 2026)
+    monkeypatch.setattr(journal, "REPORT_MIN_END_YEAR", 2026)
+    formatted = []
+    original = journal._apply_trade_log_row_number_formats
+
+    def format_row(ws, row_idx, row, *, headers=None):
+        formatted.append(headers)
+        return original(ws, row_idx, row, headers=headers)
+
+    monkeypatch.setattr(journal, "_apply_trade_log_row_number_formats", format_row)
+    path = tmp_path / "formatting.xlsx"
+    journal._counter_build(sample_snapshot(), path, publish_recommendation_assets=False)
+    assert len(formatted) >= 2
+    assert formatted[0] and all(headers is formatted[0] for headers in formatted)

@@ -64,6 +64,7 @@
   };
   const isExplicitAccountMode = (value) => value === 'demo' || value === 'live';
   const isExcelLockPayload = (payload) => {
+    if (payload?.retryable === false) return false;
     if (['WORKBOOK_ACCESS_DENIED', 'WORKBOOK_ACCESS_PROBE_FAILED', 'MASTER_JOURNAL_SYNC_IN_PROGRESS', 'TRADING_JOURNAL_RESYNC_IN_PROGRESS'].includes(payload?.code)) return false;
     if (['EXCEL_WORKBOOK_OPEN', 'WORKBOOK_IN_USE'].includes(payload?.code)) return true;
     const errs = Array.isArray(payload?.errors) ? payload.errors.map((e) => String(e)) : [];

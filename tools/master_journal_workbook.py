@@ -9585,68 +9585,56 @@ def _repair_stats1_formatting(
         _apply_stats1_clean_table_borders(ws, diagnostics)
         _repair_stats1_child_label_styles(ws, diagnostics)
 
-def read_master_journal_manual_overrides(path: Path) -> Dict[str, Dict[str, Any]]:
+def _read_master_journal_manual_overrides(wb: Workbook) -> Dict[str, Dict[str, Any]]:
     out: Dict[str, Dict[str, Any]] = {}
-    if not path.exists():
+    try:
+        ws=_get_all_trades_sheet(wb)
+    except RuntimeError:
         return out
-    source_handle = Path(path).open('rb')
-    try:
-        wb=load_workbook(source_handle, data_only=True)
-    except BaseException:
-        source_handle.close()
-        raise
-    try:
-        try:
-            ws=_get_all_trades_sheet(wb)
-        except RuntimeError:
-            return out
-        header_map = _trade_log_header_map(ws)
-        idx = {header: col - 1 for header, col in header_map.items()}
-        data_start_row = _trade_log_data_start_row(ws)
-        rid_by_row={}
-        if '_Trade Meta' in wb.sheetnames:
-            meta=wb['_Trade Meta']
-            rid_by_row={int(r[0]):str(r[1] or '').strip() for r in meta.iter_rows(min_row=2,values_only=True) if r and r[0] and r[1]}
-        for row_num,r in enumerate(ws.iter_rows(min_row=data_start_row, values_only=True), start=data_start_row):
-            comment_rid = ""
-            cmt = ws.cell(row_num, 1).comment
-            if cmt and isinstance(cmt.text, str) and cmt.text.startswith("row_id:"):
-                comment_rid = cmt.text.split("row_id:", 1)[1].strip()
-            meta_rid = rid_by_row.get(row_num,'')
-            rowid_i = idx.get('Row ID')
-            inline_rid = str(r[rowid_i] or '').strip() if rowid_i is not None and rowid_i < len(r) else ''
-            rid = comment_rid or inline_rid or meta_rid
-            if not rid:
-                row_map = {h: (r[i] if i < len(r) else None) for h, i in idx.items()}
-                rid = _all_trades_row_fingerprint_from_map(row_map)
-            edits={}
-            test_i=idx.get('Test')
-            if test_i is not None:
-                flag = _saved_test_flag(r[test_i])
-                if flag is not None or not rid.startswith('pepperstone_mt5:'):
-                    edits['is_test_trade'] = bool(flag)
-            for col,field in [('Setup','setup'),('Timeframe','timeframe'),('Breakeven','breakeven'),('Notes','notes'), *TRADE_LOG_MANUAL_FIELD_MAP.items()]:
-                i=idx.get(col)
-                if i is None:
-                    continue
-                raw_value = r[i]
-                if field in {"move_to_break_even_duration", "move_to_profit_duration"} and raw_value not in (None, ""):
-                    number_format = str(ws.cell(row_num, i + 1).number_format or "")
-                    parsed_duration = _duration_ddhhmmss_cell_to_seconds(raw_value) if _is_ddhhmmss_number_format(number_format) else _parse_duration_text(raw_value)
-                    edits[field] = parsed_duration if parsed_duration is not None else raw_value
-                elif field in MOVE_TO_TIME_FIELDS:
-                    edits[field] = _excel_datetime_to_iso(raw_value)
-                elif field in MOVE_TO_FIELD_MAP.values():
-                    edits[field] = raw_value
-                else:
-                    edits[field] = '' if raw_value is None else str(raw_value)
-            if 'close_stopout' not in edits and 'Stop Out' in idx:
-                i = idx['Stop Out']
-                edits['close_stopout'] = '' if r[i] is None else str(r[i])
-            out[rid]=edits
-    finally:
-        try: wb.close()
-        finally: source_handle.close()
+    header_map = _trade_log_header_map(ws)
+    idx = {header: col - 1 for header, col in header_map.items()}
+    data_start_row = _trade_log_data_start_row(ws)
+    rid_by_row={}
+    if '_Trade Meta' in wb.sheetnames:
+        meta=wb['_Trade Meta']
+        rid_by_row={int(r[0]):str(r[1] or '').strip() for r in meta.iter_rows(min_row=2,values_only=True) if r and r[0] and r[1]}
+    for row_num,r in enumerate(ws.iter_rows(min_row=data_start_row, values_only=True), start=data_start_row):
+        comment_rid = ""
+        cmt = ws.cell(row_num, 1).comment
+        if cmt and isinstance(cmt.text, str) and cmt.text.startswith("row_id:"):
+            comment_rid = cmt.text.split("row_id:", 1)[1].strip()
+        meta_rid = rid_by_row.get(row_num,'')
+        rowid_i = idx.get('Row ID')
+        inline_rid = str(r[rowid_i] or '').strip() if rowid_i is not None and rowid_i < len(r) else ''
+        rid = comment_rid or inline_rid or meta_rid
+        if not rid:
+            row_map = {h: (r[i] if i < len(r) else None) for h, i in idx.items()}
+            rid = _all_trades_row_fingerprint_from_map(row_map)
+        edits={}
+        test_i=idx.get('Test')
+        if test_i is not None:
+            flag = _saved_test_flag(r[test_i])
+            if flag is not None or not rid.startswith('pepperstone_mt5:'):
+                edits['is_test_trade'] = bool(flag)
+        for col,field in [('Setup','setup'),('Timeframe','timeframe'),('Breakeven','breakeven'),('Notes','notes'), *TRADE_LOG_MANUAL_FIELD_MAP.items()]:
+            i=idx.get(col)
+            if i is None:
+                continue
+            raw_value = r[i]
+            if field in {"move_to_break_even_duration", "move_to_profit_duration"} and raw_value not in (None, ""):
+                number_format = str(ws.cell(row_num, i + 1).number_format or "")
+                parsed_duration = _duration_ddhhmmss_cell_to_seconds(raw_value) if _is_ddhhmmss_number_format(number_format) else _parse_duration_text(raw_value)
+                edits[field] = parsed_duration if parsed_duration is not None else raw_value
+            elif field in MOVE_TO_TIME_FIELDS:
+                edits[field] = _excel_datetime_to_iso(raw_value)
+            elif field in MOVE_TO_FIELD_MAP.values():
+                edits[field] = raw_value
+            else:
+                edits[field] = '' if raw_value is None else str(raw_value)
+        if 'close_stopout' not in edits and 'Stop Out' in idx:
+            i = idx['Stop Out']
+            edits['close_stopout'] = '' if r[i] is None else str(r[i])
+        out[rid]=edits
     return out
 
 
@@ -10934,9 +10922,12 @@ def _apply_trade_log_row_number_formats(
     ws,
     row_idx: int,
     row: Mapping[str, Any],
+    *,
+    headers: Optional[Mapping[str, int]] = None,
 ) -> Dict[str, str]:
     """Apply full-builder number formats to one Trade Log row."""
-    headers = _trade_log_header_map(ws)
+    if headers is None:
+        headers = _trade_log_header_map(ws)
     applied: Dict[str, str] = {}
 
     def set_format(header: str, number_format: str) -> None:
@@ -11391,9 +11382,10 @@ def build_master_journal_workbook(
         )
         ws.append([values.get(header, '') for header in TRADE_LOG_HEADERS])
     _style_table_sheet(ws,1,'A2',True)
+    format_headers = _trade_log_header_map(ws)
     for rr in range(2, ws.max_row + 1):
         row_ctx = rows[rr - 2] if rr - 2 < len(rows) else {}
-        _apply_trade_log_row_number_formats(ws, rr, row_ctx)
+        _apply_trade_log_row_number_formats(ws, rr, row_ctx, headers=format_headers)
     _ensure_trade_log_schema(ws)
     trade_cols = _trade_log_header_map(ws)
     last_trade_row = max(TRADE_LOG_DATA_START_ROW, ws.max_row)
@@ -16861,211 +16853,200 @@ def _repair_trade_log_row_ids_from_rows(ws, rows, diagnostics):
     if repaired:
         diagnostics['repaired_trade_log_row_ids']=repaired
 
-def read_master_journal_source(path: Path) -> Dict[str, Any]:
-    if not path.exists():
-        raise FileNotFoundError(f"Master Journal workbook not found: {path}")
-    source_handle = Path(path).open('rb')
-    try:
-        wb = load_workbook(source_handle, data_only=True, read_only=True)
-    except BaseException:
-        source_handle.close()
-        raise
-    try:
-        diagnostics={'repaired_corrupted_row_ids': []}
-        balances = _read_stats2_account_balances(wb)
-        ws = _get_all_trades_sheet(wb)
-        header_map = _trade_log_header_map(ws)
-        headers = list(header_map.keys())
-        idx = {header: col - 1 for header, col in header_map.items()}
-        data_start_row = _trade_log_data_start_row(ws)
-        required = {'Open Time','Close Time','Account','Symbol','Side'}
-        if not required.issubset(set(idx.keys())):
-            raise RuntimeError('Master Journal Trade Log missing essential mapping: ' + ', '.join(sorted(required - set(idx))))
-        items=[]; cashflow_ledger=defaultdict(list)
-        def _num(v):
-            try:
-                if v in (None, ""): return None
-                return float(v)
-            except Exception: return None
-        i_stop = _alias_index(idx, 'Stop Loss', 'Stop Loss Price')
-        i_tp = _alias_index(idx, 'Take Profit', 'Target Price', 'Target')
-        i_stop_dist = _alias_index(idx, 'Stop Loss Distance', 'Stop Loss Distance %')
-        i_target_dist = _alias_index(idx, 'Target Distance', 'Target Distance %')
-        i_pnl = _alias_index(idx, 'Net P/L', 'Net Profit', 'Realized PnL')
-        i_result_pct = _alias_index(idx, 'Result %', 'Profit %', 'P/L %', 'Result Percent')
-        i_dur = _alias_index(idx, 'Trade Duration (DD:HH:MM:SS)', 'Trade Duration', 'Trade Duration Seconds', 'Duration')
-        max_col = max([1, *header_map.values()])
-        max_row = ws.max_row or 1
+def _read_master_journal_source(wb: Workbook) -> Dict[str, Any]:
+    diagnostics={'repaired_corrupted_row_ids': []}
+    balances = _read_stats2_account_balances(wb)
+    ws = _get_all_trades_sheet(wb)
+    header_map = _trade_log_header_map(ws)
+    headers = list(header_map.keys())
+    idx = {header: col - 1 for header, col in header_map.items()}
+    data_start_row = _trade_log_data_start_row(ws)
+    required = {'Open Time','Close Time','Account','Symbol','Side'}
+    if not required.issubset(set(idx.keys())):
+        raise RuntimeError('Master Journal Trade Log missing essential mapping: ' + ', '.join(sorted(required - set(idx))))
+    items=[]; cashflow_ledger=defaultdict(list)
+    def _num(v):
         try:
-            _min_col, _min_row, dim_max_col, dim_max_row = range_boundaries(ws.calculate_dimension())
-            max_col = min(max_col, max(1, dim_max_col))
-            max_row = max(1, dim_max_row)
-        except Exception:
-            pass
-        for row_cells in ws.iter_rows(min_row=data_start_row, max_row=max_row, max_col=max_col):
-            r = [cell.value for cell in row_cells]
-            if not any(v not in (None,'') for v in r):
-                continue
-            if 'Row ID' in idx and r[idx['Row ID']] in (None, ''):
-                diagnostics.setdefault('authored_rows_without_identity_retained', []).append(
-                    next((getattr(c,'row',None) for c in row_cells if getattr(c,'row',None)), None))
-                continue
-            symbol = str(r[idx.get('Symbol',3)] or '').strip()
-            side = str(r[idx.get('Side',4)] or '').strip()
-            account = str(r[idx.get('Account',2)] or '').strip()
-            row_id = str(r[idx.get('Row ID',len(r)-1)] or '').strip() if 'Row ID' in idx else ''
-            row_type_raw = str(r[idx.get('Row Type')]).strip().lower() if 'Row Type' in idx and idx.get('Row Type') is not None else ''
-            row_type = row_type_raw if row_type_raw in {'cashflow','monthly_aud_reval','trade'} else ('cashflow' if symbol.upper()=='CASHFLOW' else ('monthly_aud_reval' if symbol.upper()=='MONTHLY AUD P/L' else 'trade'))
-            open_time = _excel_datetime_to_iso(r[idx.get('Open Time',0)])
-            close_time = _excel_datetime_to_iso(r[idx.get('Close Time',1)])
-            duration = _duration_ddhhmmss_cell_to_seconds(r[i_dur]) if i_dur is not None else None
-            if duration is None and i_dur is not None:
-                duration = _parse_duration_text(r[i_dur])
-            if duration is None and row_type == "trade":
-                ot = _as_datetime(open_time)
-                ct = _as_datetime(close_time)
-                if ot and ct:
-                    sec = int((ct - ot).total_seconds())
-                    duration = max(1, sec) if sec >= 0 else None
-            account_u = account.upper()
-            symbol_u = symbol.upper().replace('_','/').replace('-','/')
-            if any(t in account_u for t in ('OANDA','PEPPERSTONE','FOREX',' FX')):
-                asset_class = 'fx'
-            elif any(t in account_u for t in ('BYBIT','BINANCE','COINSPOT')):
-                asset_class = 'crypto'
-            elif _is_likely_fx_pair(symbol_u):
-                asset_class = 'fx'
-            elif any(t in symbol_u for t in ('USDT','USDC','BTC','ETH','PERP')):
-                asset_class = 'crypto'
+            if v in (None, ""): return None
+            return float(v)
+        except Exception: return None
+    i_stop = _alias_index(idx, 'Stop Loss', 'Stop Loss Price')
+    i_tp = _alias_index(idx, 'Take Profit', 'Target Price', 'Target')
+    i_stop_dist = _alias_index(idx, 'Stop Loss Distance', 'Stop Loss Distance %')
+    i_target_dist = _alias_index(idx, 'Target Distance', 'Target Distance %')
+    i_pnl = _alias_index(idx, 'Net P/L', 'Net Profit', 'Realized PnL')
+    i_result_pct = _alias_index(idx, 'Result %', 'Profit %', 'P/L %', 'Result Percent')
+    i_dur = _alias_index(idx, 'Trade Duration (DD:HH:MM:SS)', 'Trade Duration', 'Trade Duration Seconds', 'Duration')
+    max_col = max([1, *header_map.values()])
+    max_row = ws.max_row or 1
+    try:
+        _min_col, _min_row, dim_max_col, dim_max_row = range_boundaries(ws.calculate_dimension())
+        max_col = min(max_col, max(1, dim_max_col))
+        max_row = max(1, dim_max_row)
+    except Exception:
+        pass
+    for row_cells in ws.iter_rows(min_row=data_start_row, max_row=max_row, max_col=max_col):
+        r = [cell.value for cell in row_cells]
+        if not any(v not in (None,'') for v in r):
+            continue
+        if 'Row ID' in idx and r[idx['Row ID']] in (None, ''):
+            diagnostics.setdefault('authored_rows_without_identity_retained', []).append(
+                next((getattr(c,'row',None) for c in row_cells if getattr(c,'row',None)), None))
+            continue
+        symbol = str(r[idx.get('Symbol',3)] or '').strip()
+        side = str(r[idx.get('Side',4)] or '').strip()
+        account = str(r[idx.get('Account',2)] or '').strip()
+        row_id = str(r[idx.get('Row ID',len(r)-1)] or '').strip() if 'Row ID' in idx else ''
+        row_type_raw = str(r[idx.get('Row Type')]).strip().lower() if 'Row Type' in idx and idx.get('Row Type') is not None else ''
+        row_type = row_type_raw if row_type_raw in {'cashflow','monthly_aud_reval','trade'} else ('cashflow' if symbol.upper()=='CASHFLOW' else ('monthly_aud_reval' if symbol.upper()=='MONTHLY AUD P/L' else 'trade'))
+        open_time = _excel_datetime_to_iso(r[idx.get('Open Time',0)])
+        close_time = _excel_datetime_to_iso(r[idx.get('Close Time',1)])
+        duration = _duration_ddhhmmss_cell_to_seconds(r[i_dur]) if i_dur is not None else None
+        if duration is None and i_dur is not None:
+            duration = _parse_duration_text(r[i_dur])
+        if duration is None and row_type == "trade":
+            ot = _as_datetime(open_time)
+            ct = _as_datetime(close_time)
+            if ot and ct:
+                sec = int((ct - ot).total_seconds())
+                duration = max(1, sec) if sec >= 0 else None
+        account_u = account.upper()
+        symbol_u = symbol.upper().replace('_','/').replace('-','/')
+        if any(t in account_u for t in ('OANDA','PEPPERSTONE','FOREX',' FX')):
+            asset_class = 'fx'
+        elif any(t in account_u for t in ('BYBIT','BINANCE','COINSPOT')):
+            asset_class = 'crypto'
+        elif _is_likely_fx_pair(symbol_u):
+            asset_class = 'fx'
+        elif any(t in symbol_u for t in ('USDT','USDC','BTC','ETH','PERP')):
+            asset_class = 'crypto'
+        else:
+            asset_class = ''
+        balance_after = _num(r[idx.get('Balance After')]) if 'Balance After' in idx else None
+        cashflow_amount = _num(r[idx.get('Cashflow Amount')]) if 'Cashflow Amount' in idx else (_num(r[i_pnl]) if i_pnl is not None else None)
+        cashflow_new_balance = _num(r[idx.get('Cashflow New Balance')]) if 'Cashflow New Balance' in idx else None
+        if row_type == 'cashflow' and cashflow_new_balance is None:
+            cashflow_new_balance = balance_after
+        execution_row = {
+            'row_type': row_type,
+            'account': account,
+            'asset_class': asset_class,
+            'symbol': symbol,
+            'side': side,
+            'open_time': open_time,
+            'close_time': close_time,
+            'qty': _num(r[idx.get('Qty')]) if 'Qty' in idx else None,
+            'entry_price': _num(r[idx.get('Entry Price')]) if 'Entry Price' in idx else None,
+            'exit_price': _num(r[idx.get('Exit Price')]) if 'Exit Price' in idx else None,
+            'stop_loss': _num(r[i_stop]) if i_stop is not None else None,
+            'take_profit': _num(r[i_tp]) if i_tp is not None else None,
+        }
+        computed_id = _trade_execution_row_id(execution_row)
+        monthly_like_id = row_id.startswith('monthly_aud_reval:')
+        monthly_semantic = _is_monthly_aud_reval_semantic_row({'row_type': row_type, 'symbol': symbol, 'account': account})
+        if row_id and (('PEPPERSTONE' in row_id.upper() or 'OANDA' in row_id.upper()) and ('BYBIT' in account_u or ('USDT' in symbol_u))):
+            diagnostics['repaired_corrupted_row_ids'].append({'old_row_id': row_id, 'new_row_id': computed_id, 'reason': 'broker_account_mismatch'})
+            row_id = computed_id
+        elif row_id and _stale_excel_row_id_reasons(row_id, execution_row):
+            diagnostics['repaired_corrupted_row_ids'].append({
+                'old_row_id': row_id,
+                'new_row_id': computed_id,
+                'reason': 'stale_excel_row_id',
+                'mismatched_fields': _stale_excel_row_id_reasons(row_id, execution_row),
+            })
+            row_id = computed_id
+        elif row_id and monthly_like_id and (row_type != 'monthly_aud_reval' or not monthly_semantic or not _monthly_aud_reval_row_id_month(row_id)):
+            diagnostics['repaired_corrupted_row_ids'].append({'old_row_id': row_id, 'new_row_id': computed_id, 'reason': 'invalid_monthly_aud_reval_row_id', 'row_type': row_type, 'symbol': symbol, 'account': account})
+            row_id = computed_id
+        currency = str(r[idx.get('Currency')] or '').strip() if 'Currency' in idx else ''
+        item={'id': row_id or computed_id, 'row_type':row_type,'account':account,'symbol':symbol,'side':side,'open_time':open_time,'close_time':close_time,'qty':_num(r[idx.get('Qty')]) if 'Qty' in idx else None,'entry_price':_num(r[idx.get('Entry Price')]) if 'Entry Price' in idx else None,'exit_price':_num(r[idx.get('Exit Price')]) if 'Exit Price' in idx else None,'stop_loss':_num(r[i_stop]) if i_stop is not None else None,'take_profit':_num(r[i_tp]) if i_tp is not None else None,'stop_loss_distance_pct':_normalize_pct_distance_cell(r[i_stop_dist], row_cells[i_stop_dist].number_format) if i_stop_dist is not None and i_stop_dist < len(row_cells) else None,'target_distance_pct':_normalize_pct_distance_cell(r[i_target_dist], row_cells[i_target_dist].number_format) if i_target_dist is not None and i_target_dist < len(row_cells) else None,'commission':_num(r[idx.get('Commission')]) if 'Commission' in idx else None,'net_profit':_num(r[i_pnl]) if i_pnl is not None else None,'result_pct':_excel_fraction_to_pct_points(r[i_result_pct]) if i_result_pct is not None else None,'r_multiple':_num(r[idx.get('R-Multiple')]) if 'R-Multiple' in idx else None,'balance_after_trade':balance_after,'balance_after_trade_source':'master_journal','trade_duration_seconds':duration,'is_test_trade':str(r[idx.get('Test')]).strip().lower() in {'yes','y','true','1'} if 'Test' in idx else False,'setup':r[idx.get('Setup',17)] if 'Setup' in idx else '','timeframe':r[idx.get('Timeframe',18)] if 'Timeframe' in idx else '','breakeven':r[idx.get('Breakeven',19)] if 'Breakeven' in idx else '','notes':r[idx.get('Notes',20)] if 'Notes' in idx else '','cashflow_amount':cashflow_amount,'cashflow_new_balance':cashflow_new_balance,'currency':currency, 'asset_class': asset_class, 'source':'master_journal'}
+        if str(item['id']).startswith('pepperstone_mt5:') and row_type == 'trade':
+            flag = _saved_test_flag(r[idx['Test']]) if 'Test' in idx else None
+            if flag is None:
+                item.pop('is_test_trade', None)
             else:
-                asset_class = ''
-            balance_after = _num(r[idx.get('Balance After')]) if 'Balance After' in idx else None
-            cashflow_amount = _num(r[idx.get('Cashflow Amount')]) if 'Cashflow Amount' in idx else (_num(r[i_pnl]) if i_pnl is not None else None)
-            cashflow_new_balance = _num(r[idx.get('Cashflow New Balance')]) if 'Cashflow New Balance' in idx else None
-            if row_type == 'cashflow' and cashflow_new_balance is None:
-                cashflow_new_balance = balance_after
-            execution_row = {
-                'row_type': row_type,
-                'account': account,
-                'asset_class': asset_class,
-                'symbol': symbol,
-                'side': side,
-                'open_time': open_time,
-                'close_time': close_time,
-                'qty': _num(r[idx.get('Qty')]) if 'Qty' in idx else None,
-                'entry_price': _num(r[idx.get('Entry Price')]) if 'Entry Price' in idx else None,
-                'exit_price': _num(r[idx.get('Exit Price')]) if 'Exit Price' in idx else None,
-                'stop_loss': _num(r[i_stop]) if i_stop is not None else None,
-                'take_profit': _num(r[i_tp]) if i_tp is not None else None,
-            }
-            computed_id = _trade_execution_row_id(execution_row)
-            monthly_like_id = row_id.startswith('monthly_aud_reval:')
-            monthly_semantic = _is_monthly_aud_reval_semantic_row({'row_type': row_type, 'symbol': symbol, 'account': account})
-            if row_id and (('PEPPERSTONE' in row_id.upper() or 'OANDA' in row_id.upper()) and ('BYBIT' in account_u or ('USDT' in symbol_u))):
-                diagnostics['repaired_corrupted_row_ids'].append({'old_row_id': row_id, 'new_row_id': computed_id, 'reason': 'broker_account_mismatch'})
-                row_id = computed_id
-            elif row_id and _stale_excel_row_id_reasons(row_id, execution_row):
-                diagnostics['repaired_corrupted_row_ids'].append({
-                    'old_row_id': row_id,
-                    'new_row_id': computed_id,
-                    'reason': 'stale_excel_row_id',
-                    'mismatched_fields': _stale_excel_row_id_reasons(row_id, execution_row),
-                })
-                row_id = computed_id
-            elif row_id and monthly_like_id and (row_type != 'monthly_aud_reval' or not monthly_semantic or not _monthly_aud_reval_row_id_month(row_id)):
-                diagnostics['repaired_corrupted_row_ids'].append({'old_row_id': row_id, 'new_row_id': computed_id, 'reason': 'invalid_monthly_aud_reval_row_id', 'row_type': row_type, 'symbol': symbol, 'account': account})
-                row_id = computed_id
-            currency = str(r[idx.get('Currency')] or '').strip() if 'Currency' in idx else ''
-            item={'id': row_id or computed_id, 'row_type':row_type,'account':account,'symbol':symbol,'side':side,'open_time':open_time,'close_time':close_time,'qty':_num(r[idx.get('Qty')]) if 'Qty' in idx else None,'entry_price':_num(r[idx.get('Entry Price')]) if 'Entry Price' in idx else None,'exit_price':_num(r[idx.get('Exit Price')]) if 'Exit Price' in idx else None,'stop_loss':_num(r[i_stop]) if i_stop is not None else None,'take_profit':_num(r[i_tp]) if i_tp is not None else None,'stop_loss_distance_pct':_normalize_pct_distance_cell(r[i_stop_dist], row_cells[i_stop_dist].number_format) if i_stop_dist is not None and i_stop_dist < len(row_cells) else None,'target_distance_pct':_normalize_pct_distance_cell(r[i_target_dist], row_cells[i_target_dist].number_format) if i_target_dist is not None and i_target_dist < len(row_cells) else None,'commission':_num(r[idx.get('Commission')]) if 'Commission' in idx else None,'net_profit':_num(r[i_pnl]) if i_pnl is not None else None,'result_pct':_excel_fraction_to_pct_points(r[i_result_pct]) if i_result_pct is not None else None,'r_multiple':_num(r[idx.get('R-Multiple')]) if 'R-Multiple' in idx else None,'balance_after_trade':balance_after,'balance_after_trade_source':'master_journal','trade_duration_seconds':duration,'is_test_trade':str(r[idx.get('Test')]).strip().lower() in {'yes','y','true','1'} if 'Test' in idx else False,'setup':r[idx.get('Setup',17)] if 'Setup' in idx else '','timeframe':r[idx.get('Timeframe',18)] if 'Timeframe' in idx else '','breakeven':r[idx.get('Breakeven',19)] if 'Breakeven' in idx else '','notes':r[idx.get('Notes',20)] if 'Notes' in idx else '','cashflow_amount':cashflow_amount,'cashflow_new_balance':cashflow_new_balance,'currency':currency, 'asset_class': asset_class, 'source':'master_journal'}
-            if str(item['id']).startswith('pepperstone_mt5:') and row_type == 'trade':
-                flag = _saved_test_flag(r[idx['Test']]) if 'Test' in idx else None
-                if flag is None:
-                    item.pop('is_test_trade', None)
+                item['is_test_trade'] = flag
+        if TRADE_NUMBER_HEADER in idx:
+            trade_number_value = r[idx[TRADE_NUMBER_HEADER]] if idx[TRADE_NUMBER_HEADER] < len(r) else ""
+            item["trade_number"] = "" if trade_number_value is None else str(trade_number_value).strip()
+        for header, field in TRADE_LOG_MANUAL_FIELD_MAP.items():
+            if header in idx:
+                field_index = idx[header]
+                raw_value = r[field_index] if field_index < len(r) else ''
+                if field in {"move_to_break_even_duration", "move_to_profit_duration"} and raw_value not in (None, ""):
+                    number_format = str(row_cells[field_index].number_format or "")
+                    parsed_duration = _duration_ddhhmmss_cell_to_seconds(raw_value) if _is_ddhhmmss_number_format(number_format) else _parse_duration_text(raw_value)
+                    item[field] = parsed_duration if parsed_duration is not None else raw_value
+                elif field in MOVE_TO_TIME_FIELDS:
+                    item[field] = _excel_datetime_to_iso(raw_value)
                 else:
-                    item['is_test_trade'] = flag
-            if TRADE_NUMBER_HEADER in idx:
-                trade_number_value = r[idx[TRADE_NUMBER_HEADER]] if idx[TRADE_NUMBER_HEADER] < len(r) else ""
-                item["trade_number"] = "" if trade_number_value is None else str(trade_number_value).strip()
-            for header, field in TRADE_LOG_MANUAL_FIELD_MAP.items():
-                if header in idx:
-                    field_index = idx[header]
-                    raw_value = r[field_index] if field_index < len(r) else ''
-                    if field in {"move_to_break_even_duration", "move_to_profit_duration"} and raw_value not in (None, ""):
-                        number_format = str(row_cells[field_index].number_format or "")
-                        parsed_duration = _duration_ddhhmmss_cell_to_seconds(raw_value) if _is_ddhhmmss_number_format(number_format) else _parse_duration_text(raw_value)
-                        item[field] = parsed_duration if parsed_duration is not None else raw_value
-                    elif field in MOVE_TO_TIME_FIELDS:
-                        item[field] = _excel_datetime_to_iso(raw_value)
-                    else:
-                        item[field] = raw_value
-            if "close_stopout" not in item and "Stop Out" in idx:
-                item["close_stopout"] = r[idx["Stop Out"]] if idx["Stop Out"] < len(r) else ''
-            if row_type == "monthly_aud_reval":
-                monthly_currency = (currency or str(item.get("result_currency") or "").strip() or "AUD").upper()
-                item["result_cash"] = _num(r[i_pnl]) if i_pnl is not None else None
-                item["result_currency"] = monthly_currency
-                item["account_label"] = account
-                refs: Dict[str, Any] = {}
-                month_source = close_time or open_time
-                month_dt = _as_datetime(month_source)
-                if month_dt is not None:
-                    refs["period_month"] = month_dt.strftime("%Y-%m")
-                item["raw_refs"] = refs
-                item["source"] = str(item.get("source") or "").strip() or "bybit_monthly_aud_reval"
-                item.pop("net_profit", None)
-                item.pop("realized_pnl", None)
-            items.append(item)
-            if row_type=='cashflow':
-                cashflow_ledger[account].append({'account':account,'date':item['close_time'] or item['open_time'],'amount':cashflow_amount,'new_balance':cashflow_new_balance,'currency':str(r[idx.get('Currency')] or '').strip() if 'Currency' in idx else '','reason':item.get('notes') or '', 'side':side})
-        trade_row_id_counts = Counter(
-            str(item.get("id") or "").strip()
-            for item in items
-            if str(item.get("row_type") or "trade").strip().lower() == "trade" and str(item.get("id") or "").strip()
-        )
-        duplicate_trade_row_ids = sorted(rid for rid, count in trade_row_id_counts.items() if count > 1)
-        if duplicate_trade_row_ids:
-            diagnostics["target_r_duplicate_trade_row_ids"] = duplicate_trade_row_ids
-        items, monthly_dedupe_diagnostics = _dedupe_monthly_aud_reval_rows(items)
-        diagnostics.update(monthly_dedupe_diagnostics)
-        items, dedupe_diagnostics = _dedupe_trade_rows_by_execution(items)
-        diagnostics.update(dedupe_diagnostics)
-        return {
-            'items': items,
-            'balances': balances,
-            'cashflow_ledger': dict(cashflow_ledger),
-            'diagnostics': diagnostics,
-            '_workbook_structure': {
-                'sheet_order': list(wb.sheetnames),
-                'active_sheet': (
+                    item[field] = raw_value
+        if "close_stopout" not in item and "Stop Out" in idx:
+            item["close_stopout"] = r[idx["Stop Out"]] if idx["Stop Out"] < len(r) else ''
+        if row_type == "monthly_aud_reval":
+            monthly_currency = (currency or str(item.get("result_currency") or "").strip() or "AUD").upper()
+            item["result_cash"] = _num(r[i_pnl]) if i_pnl is not None else None
+            item["result_currency"] = monthly_currency
+            item["account_label"] = account
+            refs: Dict[str, Any] = {}
+            month_source = close_time or open_time
+            month_dt = _as_datetime(month_source)
+            if month_dt is not None:
+                refs["period_month"] = month_dt.strftime("%Y-%m")
+            item["raw_refs"] = refs
+            item["source"] = str(item.get("source") or "").strip() or "bybit_monthly_aud_reval"
+            item.pop("net_profit", None)
+            item.pop("realized_pnl", None)
+        items.append(item)
+        if row_type=='cashflow':
+            cashflow_ledger[account].append({'account':account,'date':item['close_time'] or item['open_time'],'amount':cashflow_amount,'new_balance':cashflow_new_balance,'currency':str(r[idx.get('Currency')] or '').strip() if 'Currency' in idx else '','reason':item.get('notes') or '', 'side':side})
+    trade_row_id_counts = Counter(
+        str(item.get("id") or "").strip()
+        for item in items
+        if str(item.get("row_type") or "trade").strip().lower() == "trade" and str(item.get("id") or "").strip()
+    )
+    duplicate_trade_row_ids = sorted(rid for rid, count in trade_row_id_counts.items() if count > 1)
+    if duplicate_trade_row_ids:
+        diagnostics["target_r_duplicate_trade_row_ids"] = duplicate_trade_row_ids
+    items, monthly_dedupe_diagnostics = _dedupe_monthly_aud_reval_rows(items)
+    diagnostics.update(monthly_dedupe_diagnostics)
+    items, dedupe_diagnostics = _dedupe_trade_rows_by_execution(items)
+    diagnostics.update(dedupe_diagnostics)
+    return {
+        'items': items,
+        'balances': balances,
+        'cashflow_ledger': dict(cashflow_ledger),
+        'diagnostics': diagnostics,
+        '_workbook_structure': {
+            'sheet_order': list(wb.sheetnames),
+            'active_sheet': (
+                wb.sheetnames[
+                    min(
+                        max(int(getattr(wb, "_active_sheet_index", 0)), 0),
+                        len(wb.sheetnames) - 1,
+                    )
+                ]
+                if wb.sheetnames
+                else ''
+            ),
+            'selected_sheets': (
+                [
                     wb.sheetnames[
                         min(
-                            max(int(getattr(wb, "_active_sheet_index", 0)), 0),
+                            max(
+                                int(getattr(wb, "_active_sheet_index", 0)),
+                                0,
+                            ),
                             len(wb.sheetnames) - 1,
                         )
                     ]
-                    if wb.sheetnames
-                    else ''
-                ),
-                'selected_sheets': (
-                    [
-                        wb.sheetnames[
-                            min(
-                                max(
-                                    int(getattr(wb, "_active_sheet_index", 0)),
-                                    0,
-                                ),
-                                len(wb.sheetnames) - 1,
-                            )
-                        ]
-                    ]
-                    if wb.sheetnames
-                    else []
-                ),
-            },
-        }
-    finally:
-        try: wb.close()
-        finally: source_handle.close()
+                ]
+                if wb.sheetnames
+                else []
+            ),
+        },
+    }
+
 
 
 _SPREADSHEETML_NAMESPACE = (
@@ -21800,8 +21781,11 @@ def counter_trend_count(rows):
 _counter_base_header_map = _trade_log_header_map
 def _trade_log_header_map(ws):
     actual = {}
-    for r in range(1, min(3, ws.max_row) + 1):
-        for c in range(1, ws.max_column + 1):
+    # Worksheet dimensions traverse the cell store even when only headers are needed.
+    header_rows = range(1, min(3, ws.max_row) + 1)
+    columns = range(1, ws.max_column + 1)
+    for r in header_rows:
+        for c in columns:
             label = str(ws.cell(r, c).value or '').strip()
             if label in TRADE_LOG_HEADERS:
                 if label in actual and actual[label] != c:
@@ -21815,7 +21799,7 @@ def _trade_log_header_map(ws):
             if sub:
                 pairs[(group, sub)] = header
         group = ''
-        for c in range(1, ws.max_column + 1):
+        for c in columns:
             group = str(ws.cell(1, c).value or '').strip() or group
             sub = str(ws.cell(2, c).value or '').strip()
             header = pairs.get((group, sub))
@@ -21828,30 +21812,52 @@ def _trade_log_header_map(ws):
         headers = {header: col for col, header in enumerate(PRE_COUNTER_TREND_TRADE_LOG_HEADERS, 1)}
     else:
         headers = _counter_base_header_map(ws)
-    for r in range(1, min(3, ws.max_row) + 1):
-        for c in range(1, ws.max_column + 1):
+    for r in header_rows:
+        for c in columns:
             if str(ws.cell(r, c).value or "").strip() == COUNTER_TREND_HEADER:
                 headers[COUNTER_TREND_HEADER] = c
     return headers
 
-_counter_base_manual_overrides = read_master_journal_manual_overrides
-def read_master_journal_manual_overrides(path):
-    values = _counter_base_manual_overrides(path)
+def _journal_manual_overrides(wb: Workbook) -> Dict[str, Dict[str, Any]]:
+    values = _read_master_journal_manual_overrides(wb)
     for edit in values.values():
         if "counter_trend" in edit:
             edit["counter_trend"] = normalize_counter_trend(edit["counter_trend"])
     return values
 
-_counter_base_source = read_master_journal_source
-def read_master_journal_source(path):
-    result = _counter_base_source(path)
-    overrides = read_master_journal_manual_overrides(path)
+
+def read_master_journal_manual_overrides(path: Path) -> Dict[str, Dict[str, Any]]:
+    try:
+        workbook_bytes = path.read_bytes()
+    except FileNotFoundError:
+        return {}
+    with BytesIO(workbook_bytes) as source:
+        wb = load_workbook(source, data_only=True)
+        try:
+            return _journal_manual_overrides(wb)
+        finally:
+            wb.close()
+
+
+def read_master_journal_source(
+    path: Path, *, workbook_bytes: Optional[bytes] = None
+) -> Dict[str, Any]:
+    # Both projections must use the same saved revision. A materialized
+    # worksheet also avoids re-parsing its XML on every dashboard cell lookup.
+    with BytesIO(path.read_bytes() if workbook_bytes is None else workbook_bytes) as source:
+        wb = load_workbook(source, data_only=True)
+        try:
+            result = _read_master_journal_source(wb)
+            overrides = _journal_manual_overrides(wb)
+        finally:
+            wb.close()
     for row in result.get("items", []):
         for key in _master_journal_manual_override_keys(row):
             if key in overrides and "counter_trend" in overrides[key]:
                 row["counter_trend"] = overrides[key]["counter_trend"]
                 break
     return result
+
 
 _counter_base_schema = _ensure_trade_log_schema
 def _ensure_trade_log_schema(ws, diagnostics=None):
@@ -24346,7 +24352,7 @@ def _saved_journal_update(path, snapshot, *, incremental, account_balance=None,
         numbering = assign_trade_numbers_and_create_folders(incoming, workbook_path=path) if incremental else {}
         balance_expected, balance_metadata = None, {}
         if incremental:
-            saved = read_master_journal_source(path)
+            saved = read_master_journal_source(path, workbook_bytes=original)
             by_id = {str(r.get('id')): r for r in saved.get('items', [])}
             by_id.update({str(r.get('id')): r for r in incoming})
             snapshot = dict(saved, items=list(by_id.values()))
@@ -24364,7 +24370,9 @@ def _saved_journal_update(path, snapshot, *, incremental, account_balance=None,
         # The calculation projection must use the effective saved inputs too.
         # Protecting a row only at the final ZIP merge would still replay its
         # deleted or overridden values into statistics and recommendations.
-        saved_rows = {str(r.get('id')): r for r in read_master_journal_source(path).get('items', [])}
+        if not incremental:
+            saved = read_master_journal_source(path, workbook_bytes=original)
+        saved_rows = {str(r.get('id')): r for r in saved.get('items', [])}
         field_map = {'Open Time':'open_time','Close Time':'close_time','Account':'account',
             'Symbol':'symbol','Side':'side','Qty':'qty','Entry Price':'entry_price',
             'Exit Price':'exit_price','Commission':'commission','Net P/L':'net_profit',

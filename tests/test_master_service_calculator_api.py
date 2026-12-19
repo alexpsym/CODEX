@@ -4598,6 +4598,7 @@ def test_accepted_orders_schedule_early_trade_folders_without_blocking_submit(tm
                        ("PENDING_WEBHOOKS_PATH", "pending_webhooks.json")):
         monkeypatch.setattr(service, name, data / file)
     monkeypatch.setattr(service, "MASTER_JOURNAL_PATH", tmp_path / "missing-workbook.xlsx")
+    monkeypatch.setattr(service, "_journal_transaction_lock_path", lambda _: tmp_path / "journal-transaction.lock")
     monkeypatch.setattr(service, "_TRADE_CONTEXTS_CACHE", {})
     monkeypatch.setattr(service, "_OANDA_OPEN_TRADE_LEGS", {})
     monkeypatch.setattr(service, "_EARLY_TRADE_FOLDER_WAKE", threading.Event())
@@ -4711,7 +4712,10 @@ def test_accepted_orders_schedule_early_trade_folders_without_blocking_submit(tm
     service._TRADE_CONTEXTS_CACHE.clear()
     contexts = service._load_trade_contexts()
     requests = [c for c in contexts if c.get("early_trade_folder_request")]
-    assert {c["order_id"] for c in requests} == {"pending-1", "market-2", "fx-limit", "webhook-fx", "addition-3"}
+    assert {c["order_id"] for c in requests} == {"pending-1", "market-2", "fx-limit", "webhook-fx", "addition-3", "test-entry"}
+    test_request = next(c for c in requests if c["order_id"] == "test-entry")
+    assert test_request["is_test_trade"] is True
+    assert folders._is_test_trade_value(test_request["early_trade_folder_request"]["is_test_trade"])
     for context in requests:
         context.update(status="CANCELLED", updated_at="2000-01-01T00:00:00Z")
     assert all(c in service._prune_trade_contexts(contexts) for c in requests)

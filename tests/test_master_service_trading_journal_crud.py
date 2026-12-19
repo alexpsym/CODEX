@@ -10135,3 +10135,121 @@ def test_bybit_demo_import_defers_watcher_and_preserves_prepublication_source(te
         assert not failed_read['ok'] and 'fixture parser failure' in failed_read['error']
     assert not real_probe(path)['locked']
     assert all(ref() is None or ref().closed for ref,stack in streams)
+
+
+
+def test_mt5_import_distinguishes_native_lock_from_access_and_parser_failures(temp_state_paths, monkeypatch):
+    import ctypes
+    import os
+
+    if os.name != "nt":
+        pytest.skip("Requires the Windows sharing API")
+    ms = master_service
+    path = temp_state_paths / "Trading Journal.xlsx"
+    original = b"test bytes that must never be replaced"
+    path.write_bytes(original)
+    (path.parent / f"~${path.name}").write_bytes(b"stale marker")
+    monkeypatch.setattr(ms, "_master_journal_path", lambda: path)
+    monkeypatch.setattr(ms, "_journal_transaction_lock_path", lambda _: temp_state_paths / "transaction.lock")
+    ticks = []
+    clock = ms.time.perf_counter
+
+    def malformed_report(*args, **kwargs):
+        assert ms._trading_journal_import_status_snapshot()["stage"] == "parse"
+        ticks.append(clock())
+        raise ValueError("invalid native fixture")
+
+    def no_tempfile(*args, **kwargs):
+        pytest.fail("native MT5 HTML already has its byte payload")
+
+    monkeypatch.setattr(ms, "_parse_excel_account_workbook", malformed_report)
+    monkeypatch.setattr(ms.tempfile, "NamedTemporaryFile", no_tempfile)
+    assert ms._check_master_journal_write_lock(path)["reason"] == "lockfile_stale"
+    with path.open("rb"):
+        result = ms._import_uploaded_trading_journal_file("MT5.html", b"<html>")
+        assert result["code"] == "WORKBOOK_IN_USE"
+        assert result["retryable"] is True
+        assert result["lock_status"]["winerror"] in {32, 33}
+        assert result["rows_upserted"] == 0
+        assert not ticks
+
+    result = ms._import_uploaded_trading_journal_file("MT5.html", b"<html>")
+    assert result["status_code"] == 422
+    assert result["import_timings"]["parse"] >= 0
+    assert len(ticks) == 1
+    assert path.read_bytes() == original
+    assert not ms.TRADING_JOURNAL_IMPORT_LOCK.locked()
+    assert not ms.MASTER_JOURNAL_WORKBOOK_SYNC_ACTIVE
+
+    for number, expected in [(32, "WORKBOOK_IN_USE"), (33, "WORKBOOK_IN_USE"), (5, "WORKBOOK_ACCESS_DENIED")]:
+        failure = ms._workbook_access_failure_status(ctypes.WinError(number), path)
+        assert failure["code"] == expected
+        assert failure["winerror"] == number
+        payload = ms._excel_workbook_open_payload(extra={"lock_status": failure})
+        assert payload["retryable"] is (number in {32, 33})
+    assert ms._workbook_access_failure_status(OSError("label says sharing violation"), path) is None
+    assert ms._workbook_access_failure_status(ctypes.WinError(112), path) is None
+    assert ms._excel_workbook_open_payload()["retryable"] is False
+
+
+def test_journal_source_snapshot_releases_canonical_handle_before_materialization(tmp_path, monkeypatch):
+    import os
+    from concurrent.futures import ThreadPoolExecutor
+    from openpyxl import Workbook
+    import tools.master_journal_workbook as journal
+
+    if os.name != "nt":
+        pytest.skip("Requires the Windows sharing API")
+    ms = master_service
+    path = tmp_path / "Trading Journal.xlsx"
+    book = Workbook()
+    trade_log = book.active
+    trade_log.title = "Trade Log"
+    trade_log.append(["Row ID", "Open Time", "Close Time", "Account", "Symbol", "Side", "Notes", "Counter Trend"])
+    trade_log.append(["sample-trade", "2026-11-30 01:01:01", "2026-11-30 01:03:00", "PEPPERSTONE DEMO", "USDJPY", "BUY", "saved note", "Yes"])
+    book.save(path)
+    book.close()
+    before = path.read_bytes()
+    monkeypatch.setattr(ms, "_journal_transaction_lock_path", lambda _: tmp_path / "transaction.lock")
+    real_load = journal.load_workbook
+    calls = []
+    entered, release = threading.Event(), threading.Event()
+
+    def load(source, **kwargs):
+        calls.append(source)
+        entered.set()
+        assert release.wait(8)
+        return real_load(source, **kwargs)
+
+    monkeypatch.setattr(journal, "load_workbook", load)
+    with ThreadPoolExecutor(max_workers=1) as worker:
+        future = worker.submit(ms.read_master_journal_source, path)
+        try:
+            assert entered.wait(8)
+            assert ms._reserve_master_journal_workbook_sync(path, "test-publisher", "manual_import_transaction") is None
+            try:
+                assert not ms._check_master_journal_write_lock(path)["locked"]
+                assert not ms._journal_replace_preflight(path)["locked"]
+            finally:
+                ms._release_master_journal_workbook_sync()
+        finally:
+            release.set()
+        result = future.result(timeout=8)
+    assert len(calls) == 1 and calls[0].closed
+    assert path.read_bytes() == before
+    assert result["items"][0]["id"] == "sample-trade"
+    assert result["items"][0]["notes"] == "saved note"
+    assert result["items"][0]["counter_trend"] == "Yes"
+
+    from openpyxl.worksheet._read_only import ReadOnlyWorksheet
+
+    monkeypatch.setattr(journal, "load_workbook", real_load)
+
+    def fail_random_access(*args, **kwargs):
+        pytest.fail("population validation must stream the header, not reopen XML per cell")
+
+    monkeypatch.setattr(ReadOnlyWorksheet, "_get_cell", fail_random_access)
+    population = ms._existing_master_journal_trade_population(path)
+    assert population == {
+        "trade_rows": 1, "trade_row_ids": {"sample-trade"}, "inspection_error": None,
+    }
