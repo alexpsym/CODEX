@@ -23493,7 +23493,7 @@ def _upsert_trade_context(payload: Dict[str, object], *, _initial_classification
 
         for k, v in merged_payload.items():
             if (str(merged.get("broker") or "").lower() == "pepperstone" and merged.get("local_mt5_fill")
-                    and k in {"local_mt5_fill", "original_stop_distance", "original_target_distance", "side", "order_type"}):
+                    and k in {"local_mt5_command", "local_mt5_fill", "original_stop_distance", "original_target_distance", "side", "order_type"}):
                 continue  # Only the revision-checked local-fill transaction owns this saved fill/basis.
             if k in {"local_mt5_position", "local_mt5_closure"} or (
                 k in {"account_identity", "mt5_lifecycle_symbol"} and merged.get(k)
@@ -32714,7 +32714,7 @@ def calculator_pepperstone_set_local(request: Request, payload: Dict[str, object
                 if prepared is None:
                     content, filename = _build_pepperstone_trader_set(payload)
                     prepared = {
-                        "id": uuid4().hex, "payload": dict(payload),
+                        "id": UUID(snapshot["command_uuid"]).hex if snapshot.get("command_uuid") else uuid4().hex, "payload": dict(payload),
                         "filename": filename, "content": content.encode("utf-8"),
                     }
                     snapshot["local_preset"] = prepared
@@ -34021,6 +34021,8 @@ async def _calculator_quote_impl(request: Request, payload: Optional[Dict[str, o
                         if handoff_start_error:
                             raise ValueError(handoff_start_error)
                         quote_snapshot["attachment"] = _select_trader(handoff_statuses, quote_snapshot)
+                        if quote_snapshot["pepperstone_strategy"] in {"none", "market", "limit"}:
+                            quote_snapshot["command_uuid"] = str(uuid4())
                     except ValueError as exc:
                         quote_snapshot["handoff_error"] = str(exc)
                     response_payload["trader_handoff"] = True
@@ -34074,6 +34076,8 @@ async def _calculator_quote_impl(request: Request, payload: Optional[Dict[str, o
                             "local_tracking": True,
                             "local_tracking_kind": "pepperstone_calculator",
                             **_pepperstone_lifecycle_quote_scope(account, pepperstone_point_snapshot),
+                            **({"local_mt5_command": _trader_command_scope(quote_snapshot["command_uuid"], quote_snapshot["attachment"])}
+                               if quote_snapshot.get("command_uuid") else {}),
                             "execution_verified": False,
                             "planned_quantity_estimate": response_payload.get("quantity"),
                             "original_stop_distance": _fmt_dec(abs(entry - sl)),
@@ -39472,6 +39476,88 @@ def _pepperstone_lifecycle_quote_scope(account, point_snapshot):
     return {"account_identity": snapshot["account"], "mt5_lifecycle_symbol": point_snapshot["mt5_symbol"]}
 
 
+def _trader_command_scope(command_id, target):
+    return dict(id=command_id, instance=target["instance_id"], owner=target["owner_id"],
+                account=_mt5_account_fingerprint(target["account_server"], str(target["account_login"])),
+                mode=target["account_mode"], symbol=target["symbol"])
+
+
+def _retained_trader_commands(context_ids):
+    """Recover pre-upgrade command links from the exact plan the terminal consumed."""
+    from collections import defaultdict
+    found = defaultdict(list)
+    for path in _TRADER_COMMON.glob("TraderControl.v1.*.command.json"):
+        try:
+            cmd = json.loads(_trader_file_bytes(path, 2048))
+            instance, attachment = cmd["instance_id"], cmd["attachment_id"]
+            if (not re.fullmatch(r"[0-9A-F]{16}", instance) or not re.fullmatch(r"[0-9]+-[0-9]+", attachment)
+                    or path.name != f"TraderControl.v1.{instance}.command.json" or cmd.get("protocol_version") != 1):
+                continue
+            plan = _trader_file_bytes(path.with_name(f"TraderControl.v1.{instance}.{attachment}.plan"), 16384)
+            if hashlib.sha256(plan).hexdigest() != cmd["plan_hash"]:
+                continue
+            parts = plan.decode().splitlines()
+            cid, action = parts[2:4]
+            if cid not in context_ids or parts[1] != cmd["command_id"] or action != cmd["action"]:
+                continue
+            target = dict(zip(_TRADER_ID_FIELDS, parts[4:14], strict=True))
+            owner = _trader_fingerprint("|".join((str(_PEPPERSTONE_PRESETS_FOLDER.parents[1]), target["account_server"],
+                                                  target["account_login"], target["chart_id"])))
+            if target["owner_id"] != owner or parts[4:6] != [instance, attachment]:
+                continue
+            found[cid].append(_trader_command_scope(parts[1], target))
+        except (ValueError, TypeError, OSError, KeyError, IndexError):
+            continue
+    return found
+
+
+def _unsubmitted_trader_plan(command):
+    """A prepared plan can still be traded manually outside Trader Controls."""
+    try:
+        instance, cid = command["instance"], command["id"]
+        if not re.fullmatch(r"[0-9A-F]{16}", instance) or str(UUID(cid)) != cid:
+            return False
+        for suffix in (f"outcome.{cid}.txt", f"consumed.{cid}.json", "in-flight"):
+            path = _TRADER_COMMON / f"TraderControl.v1.{instance}.{suffix}"
+            try:
+                path.stat()
+            except FileNotFoundError:
+                continue
+            return False
+        return True
+    except (KeyError, TypeError, ValueError, OSError):
+        return False
+
+
+def _trader_opening_reference(ctx, command, snapshot):
+    """A controls acceptance nominates an order or deal. Verify the native opening in this account."""
+    try:
+        cid, instance = command["id"], command["instance"]
+        action = ctx.get("order_type")
+        if (str(UUID(cid)) != cid or not re.fullmatch(r"[0-9A-F]{16}", instance)
+                or command["account"] != snapshot["account"] or command["mode"] != ctx["account"]
+                or command["mode"] != snapshot["mode"] or action not in {"market", "limit"}
+                or ctx.get("account_identity") not in (None, "", command["account"])):
+            return None
+        path = _TRADER_COMMON / f"TraderControl.v1.{instance}.outcome.{cid}.txt"
+        fields = _trader_file_bytes(path, 1024).decode().strip().split("|")
+        tag = "TDM:" if action == "market" else "TDL:"
+        if (len(fields) != 8 or fields[:5] != ["TraderDesktopOutcome1", command["owner"], cid, action, "accepted"]
+                or fields[5] not in {"10008", "10009", "10010"} or fields[7] != tag + _trader_fingerprint(cid)):
+            return None
+        positions = {position for position, deals in snapshot["groups"].items() for deal in deals
+                     if deal["entry"] == 0 and deal["side"] == ctx["side"] and deal["symbol"] == command["symbol"]
+                     and fields[6] in (deal["id"], deal["order"]) and position == deal["order"]}
+        if len(positions) != 1:
+            return None
+        order = positions.pop()
+        if any(str(ctx[key]) != order for key in ("order_id", "position_id") if ctx.get(key)):
+            return None
+        return dict(account_identity=command["account"], mt5_lifecycle_symbol=command["symbol"], order_id=order)
+    except (AttributeError, KeyError, TypeError, ValueError, OSError):
+        return None
+
+
 def _pepperstone_fill_recorded_time(value):
     try:
         stamp = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
@@ -39492,16 +39578,40 @@ def _reconcile_pepperstone_local_trackers():
     from render.pepperstone_lifecycle import lifecycle_updates
 
     contexts = _load_calculator_trade_contexts()
-    if not any(ctx.get("local_mt5_fill") and ctx.get("account_identity") and not ctx.get("local_mt5_closure")
-               and not ctx.get("local_tracking_removed_at") and ctx.get("order_type") in {"market", "limit"}
-               for ctx in contexts):
+    eligible = [i for i, ctx in enumerate(contexts) if ctx.get("broker") == "pepperstone"
+                and ctx.get("local_mt5_fill") and ctx.get("local_tracking") is True
+                and not ctx.get("local_mt5_closure") and not ctx.get("local_tracking_removed_at")
+                and ctx.get("order_type") in {"market", "limit"}]
+    if not eligible:
         return
     snapshot = _read_pepperstone_lifecycle_snapshot()
-    changes = lifecycle_updates(contexts, snapshot, broker_ms_to_utc=_pepperstone_deal_time_utc,
+    if snapshot is None:
+        return
+    missing = {contexts[i].get("calculation_context_id") for i in eligible
+               if not contexts[i].get("local_mt5_command") and not contexts[i].get("local_mt5_position")}
+    recovered = _retained_trader_commands(missing) if missing else {}
+    scoped = list(contexts)
+    verified = {}
+    for i in eligible:
+        ctx = contexts[i]
+        commands = [ctx["local_mt5_command"]] if ctx.get("local_mt5_command") else recovered.get(ctx.get("calculation_context_id"), [])
+        if commands and not ctx.get("local_mt5_position"):
+            reference = _trader_opening_reference(ctx, commands[0], snapshot) if len(commands) == 1 else None
+            if reference:
+                verified[i] = dict(reference, local_mt5_command=commands[0])
+                scoped[i] = dict(ctx, **verified[i])
+            elif (len(commands) == 1 and commands[0].get("account") == ctx.get("account_identity") == snapshot["account"]
+                  and commands[0].get("mode") == ctx.get("account") == snapshot["mode"]
+                  and commands[0].get("symbol") == ctx.get("mt5_lifecycle_symbol")
+                  and _unsubmitted_trader_plan(commands[0])):
+                scoped[i] = dict(ctx, _manual_opening_only=True)
+            else:
+                scoped[i] = dict(ctx, local_tracking=False)
+    changes = lifecycle_updates(scoped, snapshot, broker_ms_to_utc=_pepperstone_deal_time_utc,
                                 context_time=_pepperstone_fill_recorded_time)
     if changes:
         for index, fields in changes.items():
-            contexts[index] = dict(contexts[index], **fields)
+            contexts[index] = {**contexts[index], **verified.get(index, {}), **fields}
         _save_trade_contexts(contexts, schedule_state_backup=False)
 
 

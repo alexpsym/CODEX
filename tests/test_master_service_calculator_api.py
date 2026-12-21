@@ -7609,3 +7609,37 @@ def test_pepperstone_local_preset_save_in_edge(monkeypatch, tmp_path, pepperston
 
     _exercise_pepperstone_calculator_page(tmp_path, pepperstone_weekend_reference,
                                          limit_fill=False, local_preset_save=exercise)
+
+
+def test_calculator_pins_actual_published_trader_command(monkeypatch, tmp_path):
+    service=master_service
+    _mock_pepperstone_quote_dependencies(monkeypatch)
+    monkeypatch.setattr(service, "APP_PROFILE", "local")
+    presets=tmp_path/"terminal/MQL5/Presets"
+    presets.mkdir(parents=True)
+    monkeypatch.setattr(service,"_PEPPERSTONE_PRESETS_FOLDER",presets)
+    monkeypatch.setattr(service,"_TRADER_COMMON",tmp_path)
+    monkeypatch.setattr(service,"_PEPPERSTONE_QUOTE_SNAPSHOTS",{})
+    export=_write_pepperstone_point_export(tmp_path,[_pepperstone_point_entry("GBPUSD","GBPUSD.a","0.00001")])
+    monkeypatch.setenv("PEPPERSTONE_SPREAD_EXPORT_PATH",str(export))
+    contexts=[]
+    monkeypatch.setattr(service,"_upsert_calculator_trade_context",lambda ctx,**kw:contexts.append(ctx))
+    status=dict(instance_id="A"*16,attachment_id="123-1",owner_id="B"*16,account_login=222222,
+                account_server="Pepperstone-Demo",account_mode="demo",chart_id=2,symbol="GBPUSD.a",
+                terminal_pid=42,terminal_creation_time=43,terminal_data_path=str(presets.parents[1]),
+                updated_at=int(time.time()),fresh_for_seconds=30,plan_protocol=1,
+                connected=True,control_ready=True,orders_enabled=True)
+    monkeypatch.setattr(service,"_trader_statuses",lambda:[status])
+    req=service.Request(dict(type="http",scheme="http",path="/",query_string=b"",client=("127.0.0.1",123),
+                             server=("localhost",80),headers=[(b"origin",b"http://localhost")]))
+    calc=_pepperstone_quote_payload(request_trader_handoff=True)
+    quoted=json.loads(asyncio.run(service.calculator_quote(req,calc)).body)
+    cid=quoted["calculation_context_id"]
+    scope=next(ctx["local_mt5_command"] for ctx in contexts if ctx["calculation_context_id"]==cid)
+    fields=_pepperstone_set_payload_from_quote(calc,quoted)
+    prepared=json.loads(service.calculator_pepperstone_set_local(req,fields).body)
+    response=json.loads(service.calculator_pepperstone_set_local(req,dict(fields,**prepared,handoff="publish")).body)
+    assert not response.get("reason"),response
+    plan,=tmp_path.glob("*.plan")
+    assert plan.read_text().splitlines()[1:3]==[scope["id"],cid]
+    assert prepared["publication_id"]==scope["id"].replace("-","")

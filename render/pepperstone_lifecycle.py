@@ -87,6 +87,8 @@ def _position_evidence(position, group, context, snapshot, broker_ms_to_utc, fil
     openings = sorted((d for d in group if d["entry"] == 0), key=lambda d: d["time_ms"])
     # POSITION_IDENTIFIER is the order that originally opened the position.
     # A scale-in, reversal, or truncated opening cannot prove this plan's exposure.
+    if context.get("_manual_opening_only") and any(d["reason"] not in {0, 1, 2} for d in openings):
+        return None
     if not openings or any(d["order"] != position or d["side"] != source_side for d in openings):
         return None
     try:
@@ -97,7 +99,10 @@ def _position_evidence(position, group, context, snapshot, broker_ms_to_utc, fil
     if not opened_after <= opened <= latest_open <= recorded_at or latest_open > snapshot["sampled_at"]:
         return None
     size = sum((deal["volume"] for deal in openings), Decimal(0))
-    if sum((deal["volume"] * deal["price"] for deal in openings), Decimal(0)) != fill_price * size:
+    value = sum((deal["volume"] * deal["price"] for deal in openings), Decimal(0))
+    if context.get("local_mt5_command") and str(context.get("order_id")) == position:
+        fill_price = (value / size).normalize()
+    elif value != fill_price * size:
         return None
     if signature is not None:
         stop, target, lots = signature
@@ -147,7 +152,7 @@ def lifecycle_updates(contexts, snapshot, *, broker_ms_to_utc, context_time):
         if len(refs) > 1:
             continue
         signature = None
-        if binding:
+        if binding and not (ctx.get("local_mt5_command") and str(ctx.get("order_id")) == binding["position"]):
             try:
                 if _number(binding.get("fill_price")) != price:
                     continue

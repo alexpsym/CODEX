@@ -7487,3 +7487,163 @@ def test_pepperstone_native_retirement_through_dashboard_and_statement_link(_pep
 
     asyncio.run(asyncio.wait_for(scenario(), 20))
     assert forbidden == []
+
+
+def _audusd_closure_case(service, terminal):
+    """December 21 wire layout and deal sequence with disposable account and chart IDs."""
+    from datetime import datetime, timezone
+    import hashlib
+    stamp = "2026.12.21 08:17:29"
+    now = int(datetime.strptime(stamp, "%Y.%m.%d %H:%M:%S").replace(tzinfo=timezone.utc).timestamp())
+    server, login, chart = "Pepperstone-Demo", 222222, "3679"
+    owner = service._trader_fingerprint(f"{terminal}|{server}|{login}|{chart}")
+    instance, attachment = "0123456789ABCDEF", "1234-1"
+    command = "11111111-2222-4333-8444-555555555555"
+    cid = "test_calculator_audusd"
+    plan = "\r\n".join(["1797840256926769200", command, cid, "market", instance, attachment, owner,
+                        str(login), server, "demo", chart, "AUDUSD.a", "1728", "134423135380024161",
+                        "1797841457", "MagicNumber=91001", ""])
+    prefix = f"TraderControl.v1.{instance}."
+    files = {prefix + attachment + ".plan": plan,
+             prefix + "command.json": json.dumps(dict(command_id=command, plan_hash=hashlib.sha256(plan.encode()).hexdigest(),
+                 instance_id=instance, attachment_id=attachment, protocol_version=1, action="market")),
+             prefix + "outcome." + command + ".txt": f"TraderDesktopOutcome1|{owner}|{command}|market|accepted|10009|452440412|TDM:{service._trader_fingerprint(command)}"}
+    opening = dict(id="350519453", position="452440412", order="452440412", symbol="AUDUSD.a", side="buy",
+                   entry=0, time_ms=1797847468051, reason=3, price="0.6476000000", volume="0.20000000",
+                   sl="0.6472600000", tp="0.6479400000")
+    closing = dict(opening, id="350522836", order="452444918", side="sell", entry=1, time_ms=1797847809678,
+                   reason=4, price="0.6472600000", sl="0.0000000000", tp="0.0000000000")
+    raw = dict(schema=1, login=login, server=server, mode="demo", sampled_at=now, pid=1728,
+               created=134423135380024161, observed_ms=79376812, complete=True, since_ms=1794824249000,
+               through_ms=1797848249000, orders=[], positions=[], deals=[opening, closing])
+    ctx = dict(calculation_context_id=cid, broker="pepperstone", account="demo", category="forex", instrument="AUD_USD",
+               side="buy", order_type="market", is_test_trade=True, status="QUOTED", local_tracking=True,
+               local_tracking_kind="pepperstone_calculator", quote_created_at_ms=1797840257284,
+               original_stop_distance="0.00034", original_target_distance="0.00034", planned_quantity_estimate="20000", planned_entry_price="0.64756", planned_stop_price="0.64722",
+               planned_target_price="0.6479", local_mt5_fill=dict(price="0.6476", stop_price="0.64726",
+               target_price="0.64794", recorded_at="2026-12-21T08:05:06.644079+00:00", revision=1, provenance="manual_mt5"))
+    return ctx, raw, files, stamp
+
+
+def test_audusd_controls_stopout_recovery(_pepperstone_reference_state, monkeypatch, tmp_path):
+    from types import SimpleNamespace
+    service, _, _, _, forbidden, _, clock, _, _, _, _, http, quote, snapshot, drain = _pepperstone_reference_state
+    terminal = tmp_path / "terminal"
+    ctx, raw, files, stamp = _audusd_closure_case(service, terminal)
+    cid = ctx["calculation_context_id"]
+    monkeypatch.setattr(service, "_PEPPERSTONE_PRESETS_FOLDER", terminal / "MQL5" / "Presets")
+    monkeypatch.setattr(service, "_TRADER_COMMON", tmp_path)
+    clock["wall"] = raw["sampled_at"]
+    monkeypatch.setattr(service, "time", SimpleNamespace(**{**vars(service.time), "time": lambda: clock["wall"]}))
+    source = tmp_path / "LTT.Trader.terminal.lifecycle.json"
+    for name, content in files.items():
+        (tmp_path / name).write_bytes(content.encode())
+    heartbeat = tmp_path / f"MT5DesktopAccount.{raw['pid']}.{raw['created']}.trader.json"
+    heartbeat.write_text(json.dumps(dict(login=raw["login"],server=raw["server"],observed_ms=raw["observed_ms"])))
+    payload = json.dumps(raw, separators=(",", ":"))
+    legacy = payload.replace('"sampled_at":'+str(raw["sampled_at"]), '"sampled_at":'+stamp)
+    source.write_text(legacy)
+    assert service._read_pepperstone_lifecycle_snapshot() is None
+    service._save_calculator_trade_contexts([ctx])
+    http["handler"] = lambda _: {"prices": [quote("AUD_USD", bid="0.64800", ask="0.64802")]}
+
+    async def visible():
+        clock["mono"] += 6
+        return any(r.get("calculation_context_id")==cid for r in (await snapshot())["items"])
+
+    async def scenario():
+        try:
+            assert await visible()
+            await drain()
+            for patch in ({"complete": False}, {"login": raw["login"]+1}, {"sampled_at": raw["sampled_at"]-60}):
+                source.write_text(json.dumps(dict(raw, **patch)))
+                assert await visible()
+            opens = [d for d in raw["deals"] if d["id"]=="350519453"]
+            source.write_text(json.dumps(dict(raw, deals=opens, positions=["452440412"])))
+            assert await visible()
+            monkeypatch.setattr(service, "_utc_now_iso", lambda: "2026-12-21T08:08:00+00:00")
+            service._record_pepperstone_local_fill(dict(id=f"pepperstone-local:demo:{cid}", account="demo",
+                                                        calculation_context_id=cid, fill_price="0.64761", revision=1))
+            saved_override = service._load_calculator_trade_contexts()[0]["local_mt5_fill"]
+            close = next(d for d in raw["deals"] if d["id"]=="350522836")
+            source.write_text(json.dumps(dict(raw, deals=opens+[dict(close, volume="0.10")], positions=["452440412"])))
+            assert await visible()
+            source.write_text(payload)
+            assert not await visible()
+            saved = service._load_calculator_trade_contexts()[0]
+            assert all(saved[k]==v for k,v in ctx.items() if k != "local_mt5_fill")
+            assert saved["local_mt5_fill"] == saved_override and saved_override["revision"] == 2
+            assert saved["order_id"]=="452440412" and saved["local_mt5_closure"]["closing_deals"]==["350522836"]
+            assert saved["local_mt5_closure"]["reason"]=="stop_loss"
+            assert saved["local_mt5_closure"]["closed_at"]==pytest.approx(1797840609.678, abs=.001, rel=0)
+            report=dict(account_label="PEPPERSTONE DEMO",symbol="AUDUSD",side="BUY",
+                        raw_refs=dict(account_fingerprint=saved["account_identity"],opening_order_ids=["452440412"]))
+            assert service._lookup_pepperstone_trade_context(report,require_identity=True)["is_test_trade"]
+            durable=service.TRADE_CONTEXTS_PATH.read_bytes()
+            await service._shutdown_open_orders_jobs()
+            service._TRADE_CONTEXTS_CACHE.clear()
+            assert not await visible()
+            assert service.TRADE_CONTEXTS_PATH.read_bytes()==durable
+        finally:
+            await service._shutdown_open_orders_jobs()
+    asyncio.run(asyncio.wait_for(scenario(),20))
+    assert not forbidden
+
+
+def test_controls_retirement_authority_boundaries(_pepperstone_reference_state, monkeypatch, tmp_path):
+    service = _pepperstone_reference_state[0]
+    terminal = tmp_path / "terminal"
+    ctx, raw, files, _ = _audusd_closure_case(service, terminal)
+    monkeypatch.setattr(service, "_PEPPERSTONE_PRESETS_FOLDER", terminal / "MQL5/Presets")
+    monkeypatch.setattr(service, "_TRADER_COMMON", tmp_path)
+    for name, data in files.items():
+        (tmp_path / name).write_bytes(data.encode())
+    from render.pepperstone_lifecycle import verified_snapshot
+    snap = verified_snapshot(raw, now=raw["sampled_at"], account_fingerprint=service._mt5_account_fingerprint)
+    cid = ctx["calculation_context_id"]
+    def commands():
+        return service._retained_trader_commands({cid}).get(cid, [])
+    scope, = commands()
+    plan, = tmp_path.glob("*.plan")
+    plan.write_bytes(plan.read_bytes()+b"x")
+    assert commands()==[]
+    plan.write_bytes(files[plan.name].encode())
+    monkeypatch.setattr(service, "_PEPPERSTONE_PRESETS_FOLDER", tmp_path/"foreign/MQL5/Presets")
+    assert commands()==[]
+    monkeypatch.setattr(service, "_PEPPERSTONE_PRESETS_FOLDER", terminal/"MQL5/Presets")
+    outcome, = tmp_path.glob("*.txt")
+    for bad in (scope["id"],scope["owner"],"accepted","452440412","TDM:"):
+        outcome.write_text(files[outcome.name].replace(bad,"invalid"))
+        assert service._trader_opening_reference(ctx,scope,snap) is None
+    outcome.write_text(files[outcome.name])
+    for field in ("account","mode","symbol","instance","id"):
+        assert service._trader_opening_reference(ctx,dict(scope,**{field:"other"}),snap) is None
+    assert service._trader_opening_reference(ctx,scope,snap)["order_id"]=="452440412"
+    # A prepared but never executed Controls plan does not block a genuine
+    # client-side fill on the exact pinned account. Expert trades stay unresolved.
+    outcome.unlink()
+    scoped = dict(ctx, local_mt5_command=scope, account_identity=scope["account"],
+                  mt5_lifecycle_symbol=scope["symbol"])
+    monkeypatch.setattr(service, "_read_pepperstone_lifecycle_snapshot", lambda: snap)
+    service._save_calculator_trade_contexts([scoped])
+    service._reconcile_pepperstone_local_trackers()
+    assert not service._load_calculator_trade_contexts()[0].get("local_mt5_closure")
+    snap["groups"]["452440412"][0]["reason"] = 0
+    service._reconcile_pepperstone_local_trackers()
+    manual = service._load_calculator_trade_contexts()[0]
+    assert manual["local_mt5_closure"]["reason"] == "stop_loss" and not manual.get("order_id")
+    outcome.write_text(files[outcome.name])
+    # Two commands for the same unpinned context cannot nominate one position.
+    service._save_calculator_trade_contexts([ctx])
+    monkeypatch.setattr(service, "_read_pepperstone_lifecycle_snapshot",lambda:snap)
+    monkeypatch.setattr(service, "_retained_trader_commands",lambda ids:{cid:[scope,scope]})
+    before=service.TRADE_CONTEXTS_PATH.read_bytes()
+    service._reconcile_pepperstone_local_trackers()
+    assert service.TRADE_CONTEXTS_PATH.read_bytes()==before
+
+
+def test_trader_lifecycle_publication_uses_numeric_epoch():
+    source=(ROOT/"mt5-clone/MQL5/Experts/Trader.mq5").read_text(encoding="utf-8-sig")
+    body=source.split("void PublishDesktopLifecycle()",1)[1].split("\n}",1)[0]
+    assert "datetime utc=TimeGMT()" in body
+    assert r'\"sampled_at\":"+IntegerToString((long)utc)' in body

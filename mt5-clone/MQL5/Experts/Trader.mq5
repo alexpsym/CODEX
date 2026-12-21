@@ -1,6 +1,6 @@
 #property strict
 #property description "Trader EA: trendline/standard limits, EMA bounce, and token-gated one-shot standard market execution. SL/TP accept legacy MT5 points or validated portable price distances, with optional AutoTP NetRR."
-#property version   "2.62"
+#property version   "2.63"
 
 #include <Trade/Trade.mqh>
 CTrade trade;
@@ -288,7 +288,7 @@ int hSlow  = INVALID_HANDLE;
 int hTrend = INVALID_HANDLE;
 
 string EA_COMMENT = "Trader";
-string EA_VERSION = "2.62";
+string EA_VERSION = "2.63";
 
 void Dbg(const string msg){ if(Debug) Print(EA_COMMENT, ": ", msg); }
 bool PlaceOrReplacePendingLimitAtEntry(const bool isBuyLimit,
@@ -3192,7 +3192,7 @@ void PublishDesktopLifecycle()
                  login==AccountInfoInteger(ACCOUNT_LOGIN) && server==AccountInfoString(ACCOUNT_SERVER) &&
                  mode==PlanAccountMode();
    string payload="{\"schema\":1,\"login\":"+(string)login+",\"server\":\""+JsonEscape(server)+
-                  "\",\"mode\":\""+mode+"\",\"sampled_at\":"+(string)utc+
+                  "\",\"mode\":\""+mode+"\",\"sampled_at\":"+IntegerToString((long)utc)+
                   ",\"pid\":"+(string)g_traderControlTerminalPid+
                   ",\"created\":"+(string)g_traderControlTerminalCreationTime+
                   ",\"observed_ms\":"+(string)now+
