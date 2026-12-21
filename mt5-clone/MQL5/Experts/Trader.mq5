@@ -1,6 +1,6 @@
 #property strict
 #property description "Trader EA: trendline/standard limits, EMA bounce, and token-gated one-shot standard market execution. SL/TP accept legacy MT5 points or validated portable price distances, with optional AutoTP NetRR."
-#property version   "2.61"
+#property version   "2.62"
 
 #include <Trade/Trade.mqh>
 CTrade trade;
@@ -288,7 +288,7 @@ int hSlow  = INVALID_HANDLE;
 int hTrend = INVALID_HANDLE;
 
 string EA_COMMENT = "Trader";
-string EA_VERSION = "2.61";
+string EA_VERSION = "2.62";
 
 void Dbg(const string msg){ if(Debug) Print(EA_COMMENT, ": ", msg); }
 bool PlaceOrReplacePendingLimitAtEntry(const bool isBuyLimit,
@@ -3042,9 +3042,9 @@ string TraderControlTemporarySnapshotFile(const string fileName)
    return fileName + ".publish." + (string)GetTickCount64() + ".tmp";
 }
 
-bool PublishVerifiedCommonSnapshot(const string fileName, const string contents, string &why)
+bool PublishVerifiedCommonSnapshot(const string fileName, const string contents, string &why, const string owner="")
 {
-   string temporary = TraderControlTemporarySnapshotFile(fileName);
+   string temporary = TraderControlTemporarySnapshotFile(fileName)+owner;
    if(!WriteVerifiedCommonText(temporary, contents, why)) return false;
 
    ResetLastError();
@@ -3100,6 +3100,111 @@ void PublishDesktopAccount(const bool force=false)
       lastPublished = observed;
    else
       FileDelete(pending,FILE_COMMON);
+}
+
+
+bool LifecycleExposure(string &orders, string &positions)
+{
+   int orderCount=OrdersTotal(), positionCount=PositionsTotal();
+   if(orderCount<0 || orderCount>1024 || positionCount<0 || positionCount>1024) return false;
+   orders="["; positions="[";
+   for(int i=0; i<orderCount; ++i)
+   {
+      ulong ticket=OrderGetTicket(i);
+      if(ticket==0) return false;
+      orders+=(i>0 ? "," : "")+"\""+(string)ticket+"\"";
+   }
+   for(int i=0; i<positionCount; ++i)
+   {
+      ulong ticket=PositionGetTicket(i);
+      long identifier=0;
+      if(ticket==0 || !PositionGetInteger(POSITION_IDENTIFIER,identifier) || identifier<=0) return false;
+      positions+=(i>0 ? "," : "")+"\""+(string)identifier+"\"";
+   }
+   orders+="]"; positions+="]";
+   return orderCount==OrdersTotal() && positionCount==PositionsTotal();
+}
+
+bool LifecycleDeals(const datetime first, const datetime last, string &deals)
+{
+   if(first<=0 || last<=first || !HistorySelect(first,last)) return false;
+   int count=HistoryDealsTotal();
+   if(count<0 || count>2048) return false;
+   deals="[";
+   bool comma=false;
+   for(int i=0; i<count; ++i)
+   {
+      ulong ticket=HistoryDealGetTicket(i);
+      long type=0, entry=0, position=0, order=0, stamp=0, reason=0;
+      if(ticket==0 || !HistoryDealGetInteger(ticket,DEAL_TYPE,type)) return false;
+      if(type!=DEAL_TYPE_BUY && type!=DEAL_TYPE_SELL) continue;
+      string symbol;
+      double price=0, volume=0, stop=0, target=0;
+      if(!HistoryDealGetString(ticket,DEAL_SYMBOL,symbol) || symbol=="" ||
+         !HistoryDealGetInteger(ticket,DEAL_ENTRY,entry) ||
+         !HistoryDealGetInteger(ticket,DEAL_POSITION_ID,position) || position<=0 ||
+         !HistoryDealGetInteger(ticket,DEAL_ORDER,order) || order<=0 ||
+         !HistoryDealGetInteger(ticket,DEAL_TIME_MSC,stamp) || stamp<=0 ||
+         !HistoryDealGetInteger(ticket,DEAL_REASON,reason) ||
+         !HistoryDealGetDouble(ticket,DEAL_PRICE,price) || !MathIsValidNumber(price) || price<=0 ||
+         !HistoryDealGetDouble(ticket,DEAL_VOLUME,volume) || !MathIsValidNumber(volume) || volume<=0)
+         return false;
+      if(entry==DEAL_ENTRY_IN &&
+         (!HistoryDealGetDouble(ticket,DEAL_SL,stop) || !MathIsValidNumber(stop) || stop<0 ||
+          !HistoryDealGetDouble(ticket,DEAL_TP,target) || !MathIsValidNumber(target) || target<0))
+         return false;
+      if(comma) deals+=",";
+      comma=true;
+      deals+="{\"id\":\""+(string)ticket+"\",\"position\":\""+(string)position+
+             "\",\"order\":\""+(string)order+"\",\"symbol\":\""+JsonEscape(symbol)+
+             "\",\"side\":\""+(type==DEAL_TYPE_BUY ? "buy" : "sell")+
+             "\",\"entry\":"+(string)entry+",\"time_ms\":"+(string)stamp+
+             ",\"reason\":"+(string)reason+",\"price\":\""+DoubleToString(price,10)+
+             "\",\"volume\":\""+DoubleToString(volume,8)+
+             "\",\"sl\":\""+DoubleToString(stop,10)+"\",\"tp\":\""+DoubleToString(target,10)+"\"}";
+   }
+   deals+="]";
+   return count==HistoryDealsTotal();
+}
+
+// The same Trader timer publishes this read-only view alongside its account
+// observation. An incomplete sample replaces prior evidence immediately.
+void PublishDesktopLifecycle()
+{
+   static ulong lastAttempt=0;
+   ulong now=GetTickCount64();
+   if(lastAttempt!=0 && now-lastAttempt<12000) return;
+   if(g_traderControlTerminalPid==0 || g_traderControlTerminalCreationTime<=0) return;
+   lastAttempt=now;
+   long login=AccountInfoInteger(ACCOUNT_LOGIN);
+   string server=AccountInfoString(ACCOUNT_SERVER);
+   string lower=server;
+   StringToLower(lower);
+   string mode=PlanAccountMode();
+   if(login<=0 || mode=="" || StringFind(lower,"pepperstone")!=0) return;
+   datetime utc=TimeGMT(), last=TimeTradeServer();
+   datetime first=last-35*86400;
+   string orders="[]", positions="[]", deals="[]", checkOrders, checkPositions;
+   bool complete=TerminalInfoInteger(TERMINAL_CONNECTED) && utc>0 &&
+                 LifecycleExposure(orders,positions) && LifecycleDeals(first,last,deals) &&
+                 LifecycleExposure(checkOrders,checkPositions) && orders==checkOrders &&
+                 positions==checkPositions && TerminalInfoInteger(TERMINAL_CONNECTED) &&
+                 login==AccountInfoInteger(ACCOUNT_LOGIN) && server==AccountInfoString(ACCOUNT_SERVER) &&
+                 mode==PlanAccountMode();
+   string payload="{\"schema\":1,\"login\":"+(string)login+",\"server\":\""+JsonEscape(server)+
+                  "\",\"mode\":\""+mode+"\",\"sampled_at\":"+(string)utc+
+                  ",\"pid\":"+(string)g_traderControlTerminalPid+
+                  ",\"created\":"+(string)g_traderControlTerminalCreationTime+
+                  ",\"observed_ms\":"+(string)now+
+                  ",\"complete\":"+(complete ? "true" : "false")+
+                  ",\"since_ms\":"+(string)((long)first*1000)+
+                  ",\"through_ms\":"+(string)((long)last*1000)+
+                  ",\"orders\":"+(complete ? orders : "[]")+
+                  ",\"positions\":"+(complete ? positions : "[]")+
+                  ",\"deals\":"+(complete ? deals : "[]")+"}";
+   string path="LTT.Trader."+FileNameOnly(TerminalInfoString(TERMINAL_DATA_PATH))+".lifecycle.json";
+   string why="";
+   PublishVerifiedCommonSnapshot(path,payload,why,"."+ (string)ChartID());
 }
 
 bool TraderControlAccountMatches()
@@ -4729,6 +4834,7 @@ int OnInit()
                                             terminalProcessWhy))
       Print(EA_COMMENT, ": ", terminalProcessWhy);
    PublishDesktopAccount(true);
+   PublishDesktopLifecycle();
    g_portablePresetInitializedAt = TimeGMT();
    // An account reconnect can reinitialize this attachment. A fresh preset stays idle.
    g_portablePresetActionActivated = RestoreEmaReconnectHandoff((long)generation);
@@ -4916,6 +5022,7 @@ void OnTick()
 void OnTimer()
 {
    PublishDesktopAccount();
+   PublishDesktopLifecycle();
    MaybeExportPepperstoneSpreads();
    if(UsePriceDistanceInputs && !UseDesktopTraderControls) return;
 

@@ -30,7 +30,7 @@
   const fmt = (v) => (v === null || v === undefined || v === '' ? '—' : v);
   const setBadge = (message) => { if (statusBadge&&statusBadge.textContent!==message) statusBadge.textContent = message; };
   const brokerObjectKey = (row) => [row?.broker,row?.account,row?.account_id,row?.category,row?.instrument,row?.type,row?.id,row?.position_idx,row?.order_link_id].map((v)=>String(v ?? '').trim().toLowerCase()).join('|');
-  const rowKey = row => row?.display_id && row?.trendline_plan_id ? row.display_id : brokerObjectKey(row);
+  const rowKey = row => row?.local_tracking && row.id ? row.id : row?.display_id && row?.trendline_plan_id ? row.display_id : brokerObjectKey(row);
   const parseApiError = (data, response) => {
     const detail = data?.detail;
     const fallback = `HTTP ${response.status} ${sanitizeSourceText(response.statusText) || 'request failed'}`;
@@ -271,7 +271,7 @@
       if(Object.prototype.hasOwnProperty.call(item,key))entry.item[key]=item[key];
     }
   };
-  const localFillFields=['manual_fill_revision','manual_fill_price','local_mt5_fill','entry_price','execution_price','stop_loss','take_profit','status','execution_status'];
+  const localFillFields=['type','manual_fill_revision','manual_fill_price','local_mt5_fill','entry_price','execution_price','stop_loss','take_profit','status','execution_status'];
   const preferNewerLocalFill=(item,previous)=>{
     if(item?.local_tracking&&previous?.local_tracking&&item.id===previous.id&&Number(item.manual_fill_revision||0)<Number(previous.manual_fill_revision||0)){
       return {...item,...Object.fromEntries(localFillFields.map(key=>[key,previous[key]]))};

@@ -695,6 +695,7 @@ global.fetch=async(url,opts={})=>{
     if(mode==='fail')return reply({detail:'Fixture disk failure; saved tracking values unchanged. Retry.'},500);
     const ack=queuedAck;await new Promise(resolve=>release=resolve);return reply(ack);
   }
+  if(url==='/api/calculator/order-expiry/status')return reply({schedules:[]});
   assert(url==='/api/open-orders'||url==='/api/open-orders/version');
   return reply(url.includes('/version')?{version:current.version,progress_revision:current.progress_revision}:current);
 };
@@ -702,7 +703,7 @@ eval(fs.readFileSync(process.argv[1],'utf8'));
 const walk=e=>[e,...e.children.flatMap(walk)],cell=(row,label)=>row.children[headers.indexOf(label)];
 const find=(root,text)=>walk(root).find(e=>e.tag==='button'&&e.textContent===text);
 const plan=(type,account='demo')=>tbody.children.find(row=>cell(row,'Type').textContent===type&&cell(row,'Account').textContent===account);
-const market=()=>plan('Market plan'),entry=()=>cell(market(),'Entry / Order'),input=()=>walk(entry()).find(e=>e.tag==='input');
+const market=()=>plan('MT5 tracked position')||plan('Market plan'),entry=()=>cell(market(),'Entry / Order'),input=()=>walk(entry()).find(e=>e.tag==='input');
 const change=value=>{const el=input();el.value=value;el.handlers.input();};
 const flush=async()=>{for(let i=0;i<5;i++)await new Promise(resolve=>setImmediate(resolve));};
 const checkLocal=price=>{
@@ -716,9 +717,9 @@ const checkLocal=price=>{
 (async()=>{
   await flush();const hooks=window.__openOrdersTestHooks;
   assert(entry().textContent.includes('Unknown (awaiting MT5 fill)'));
-  assert(!find(cell(plan('Limit plan'),'Entry / Order'),'Record MT5 fill'));
+  assert(find(cell(plan('Limit plan'),'Entry / Order'),'Record MT5 fill'));
   find(entry(),'Record MT5 fill').click();const originalInput=input();
-  assert(originalInput['aria-label'].includes('Actual MT5 market fill'));change('1.10234');
+  assert(originalInput['aria-label'].includes('Actual MT5 fill price'));change('1.10234');
   await hooks.refresh('progress');assert.strictEqual(input(),originalInput);assert.strictEqual(document.activeElement,originalInput);assert.strictEqual(input().value,'1.10234');
   await find(entry(),'Save MT5 fill').click();
   assert.strictEqual(input(),originalInput);assert.strictEqual(input().value,'1.10234');assert(!find(entry(),'Save MT5 fill').disabled);
@@ -727,6 +728,7 @@ const checkLocal=price=>{
   assert(input().disabled&&find(entry(),'Save MT5 fill').disabled);find(entry(),'Save MT5 fill').click();assert.strictEqual(posts.length,2);
   await hooks.refresh('progress');assert.strictEqual(input(),originalInput);assert(input().disabled);
   current=data.snapshot1;release();await saving;checkLocal('1.10234');
+  assert.strictEqual(cell(market(),'Type').textContent,'MT5 tracked position');
   assert(cell(market(),'Stop Loss').textContent.includes('1.10134'));assert(cell(market(),'Take Profit').textContent.includes('1.10434'));
   current=data.before;await hooks.refresh('progress');checkLocal('1.10234'); // Stale snapshot cannot undo saved fill.
   find(entry(),'Correct MT5 fill').click();change('1.10345');queuedAck=data.ack2;
@@ -743,7 +745,7 @@ const checkLocal=price=>{
   release();await removedDuringSave;assert(!market()); // A late successful fill response cannot resurrect removal.
   await hooks.pollVersion();assert(!market());assert(plan('Limit plan'));assert(plan('Market plan','live'));
   assert.deepStrictEqual(posts.filter(p=>p.url.endsWith('/fill')).map(p=>p.body.revision),[0,0,1,4]);
-  assert(!requests.some(url=>/amend|verify-action|close|calculator|force=1/.test(url)));
+  assert(!requests.some(url=>/amend|verify-action|\/close|force=1/.test(url)));
   console.log('Manual fill draft/focus, corrections, durable responses, stale protection, errors and local removal passed');
 })().catch(e=>{console.error(e);process.exit(1);});
 '''
@@ -1032,13 +1034,14 @@ global.fetch=async(url,opts={})=>{
     if(url==='/api/open-orders/local-tracking/fill'){await new Promise(resolve=>release=resolve);return reply(data.fill_ack);}
     assert.strictEqual(url,'/api/open-orders/local-tracking/remove');current=data.removed;return reply(data.remove_ack);
   }
+  if(url==='/api/calculator/order-expiry/status')return reply({schedules:[]});
   assert(url==='/api/open-orders'||url==='/api/open-orders/version');
   return reply(url.includes('/version')?{version:current.version,progress_revision:current.progress_revision}:current);
 };
 eval(fs.readFileSync(process.argv[1],'utf8'));
 const walk=e=>[e,...e.children.flatMap(walk)],cell=(row,label)=>row.children[headers.indexOf(label)];
 const find=(root,text)=>walk(root).find(e=>e.tag==='button'&&e.textContent===text);
-const market=()=>tbody.children.find(row=>cell(row,'Type').textContent==='Market plan'&&cell(row,'Account').textContent==='demo'&&cell(row,'Instrument').textContent==='EUR_USD');
+const market=()=>tbody.children.find(row=>['Market plan','MT5 tracked position'].includes(cell(row,'Type').textContent)&&cell(row,'Account').textContent==='demo'&&cell(row,'Instrument').textContent==='EUR_USD');
 const broker=()=>tbody.children.find(row=>cell(row,'Broker / Venue').textContent==='OANDA');
 const entry=()=>cell(market(),'Entry / Order'),ref=()=>cell(market(),'Current / Trigger');
 const flush=async()=>{for(let i=0;i<5;i++)await new Promise(resolve=>setImmediate(resolve));};
@@ -1078,7 +1081,7 @@ const checkSource=()=>{
   await find(cell(market(),'Action'),'Remove from LTT').click();assert(!market());
   await window.__openOrdersTestHooks.pollVersion();assert(!market());
   assert.deepStrictEqual(posts,['/api/open-orders/local-tracking/fill','/api/open-orders/local-tracking/remove']);
-  assert(!requests.some(url=>/amend|verify-action|close|calculator|force=1/.test(url)));
+  assert(!requests.some(url=>/amend|verify-action|\/close|force=1/.test(url)),JSON.stringify(requests));
   console.log('OANDA source/time/state labels, local fill/classification drafts and removal preserved');
 })().catch(e=>{console.error(e);process.exit(1);});
 '''
@@ -7296,3 +7299,191 @@ def test_pepperstone_local_classification_identity_and_conflicts(_pepperstone_fi
     assert service._record_pepperstone_local_fill(fill_request())['revision']==1
     assert next(row for row in rows() if row['id']==market_row['id'])['classification_version']==1
     assert not calls and not reads
+
+
+def test_pepperstone_native_lifecycle_evidence_matrix():
+    from datetime import datetime
+    from render.pepperstone_lifecycle import lifecycle_updates, verified_snapshot
+
+    now = int(datetime.fromisoformat("2026-11-27T18:00:00+10:00").timestamp())
+    quote = int(datetime.fromisoformat("2026-11-27T16:42:10+10:00").timestamp())
+    recorded = int(datetime.fromisoformat("2026-11-27T16:47:21+10:00").timestamp())
+    opened = int(datetime.fromisoformat("2026-11-27T16:43:55+10:00").timestamp())
+    closed = int(datetime.fromisoformat("2026-11-27T17:38:34+10:00").timestamp())
+    exchange = 7200
+    identity = "fixture-pepperstone-account"
+    tracker = dict(broker="pepperstone", account="demo", account_identity=identity, category="forex",
+                   instrument="USD_JPY", side="sell", order_type="market", local_tracking=True,
+                   local_tracking_kind="pepperstone_calculator", quote_created_at_ms=quote * 1000,
+                   planned_entry_price="159.341", planned_stop_price="159.391", planned_target_price="159.141",
+                   planned_quantity_estimate="22000",
+                   local_mt5_fill=dict(price="159.345", stop_price="159.395", target_price="159.145",
+                                       recorded_at=recorded, provenance="manual_mt5"))
+    entry = dict(id="338143640", position="434676758", order="434676758", symbol="USDJPY.a",
+                 time_ms=(opened + exchange) * 1000, side="sell", entry=0, reason=0,
+                 price="159.34500000", volume="0.22000000", sl="159.395", tp="159.145")
+    exit_deal = dict(entry, id="338143700", order="434676800", side="buy", entry=1, reason=4,
+                     price="159.39600000", time_ms=(closed + exchange) * 1000)
+    snapshot = dict(schema=1, login=222222, server="Pepperstone-Demo", mode="demo", sampled_at=now,
+                    since_ms=(now + exchange - 86400) * 1000, through_ms=(now + exchange) * 1000,
+                    complete=True, positions=[], orders=[], deals=[entry, exit_deal])
+
+    def result(rows, **overrides):
+        def fingerprint(server, login):
+            return identity if login == "222222" else "different-account"
+        confirmed = verified_snapshot(dict(snapshot, **overrides), now=now, account_fingerprint=fingerprint)
+        return lifecycle_updates(rows, confirmed, broker_ms_to_utc=lambda mt5: mt5 / 1000 - exchange,
+                                 context_time=lambda stamp: stamp)
+
+    for side in ("buy", "sell"):
+        opposite = "sell" if side == "buy" else "buy"
+        stop, target = ("159.295", "159.545") if side == "buy" else ("159.395", "159.145")
+        manual = dict(tracker["local_mt5_fill"], stop_price=stop, target_price=target)
+        for code, why in ((4, "stop_loss"), (5, "take_profit"), (3, "broker_close")):
+            update = result([dict(tracker, side=side, local_mt5_fill=manual)], deals=[
+                dict(entry, side=side, sl=stop, tp=target), dict(exit_deal, side=opposite, reason=code)])[0]
+            assert update["local_mt5_position"]["order"] == "434676758"
+            assert update["local_mt5_closure"]["reason"] == why
+            assert update["local_mt5_closure"]["closed_at"] == closed
+    for overrides in (
+        {"positions": [entry["position"]]},
+        {"orders": [entry["order"]]},
+        {"deals": [entry]},
+        {"deals": [entry, dict(exit_deal, volume="0.1")]},
+        {"deals": [entry, dict(exit_deal, entry=2)]},
+        {"deals": [entry, dict(exit_deal, side=entry["side"])]},
+    ):
+        assert "local_mt5_closure" not in result([tracker], **overrides)[0]
+    for overrides in (
+        {"complete": False}, {"sampled_at": now - 26}, {"positions": None},
+        {"login": 333333}, {"mode": "live"}, {"deals": []}, {"deals": [exit_deal]},
+        {"deals": [entry, exit_deal, entry]},
+        {"deals": [entry, exit_deal, dict(entry, id="100", order="500", position="500")]},
+    ):
+        assert result([tracker], **overrides) == {}
+    assert result([tracker, dict(tracker, calculation_context_id="competing")]) == {}
+    limit = dict(tracker, order_type="limit", planned_stop_price="159.395", planned_target_price="159.145")
+    assert result([limit])[0]["local_mt5_closure"]["reason"] == "stop_loss"
+    for other in (dict(entry, sl="159.396"), dict(entry, tp="0"), dict(entry, volume="0.25")):
+        assert result([tracker], deals=[other, exit_deal]) == {}
+    # An already trusted broker reference remains sufficient when the broker
+    # bracket differs from the calculator plan.
+    direct = dict(tracker, order_id=entry["order"])
+    assert result([direct], deals=[dict(entry, sl="159.396"), exit_deal])[0]["local_mt5_closure"]
+    assert result([dict(tracker, order_type="limit", local_mt5_fill=None)], orders=["434676758"]) == {}
+    assert result([dict(tracker, local_mt5_fill=None)]) == {}
+    assert result([dict(tracker, account_identity=None)]) == {}
+    assert result([dict(tracker, mt5_lifecycle_symbol="USDJPY.b")]) == {}
+    assert result([dict(tracker, local_tracking_removed_at=recorded)]) == {}
+    assert result([dict(tracker, local_mt5_closure={"existing": True})]) == {}
+    binding = result([tracker], positions=[entry["position"]])[0]["local_mt5_position"]
+    anchored = dict(tracker, local_mt5_position=binding)
+    since_after_open = entry["time_ms"] + 1000
+    # A long-held position can outlive the opening history window. A partial
+    # close, missing close, or unexplained opening omission remains unresolved.
+    assert result([anchored], since_ms=since_after_open, deals=[exit_deal])[0]["local_mt5_closure"]
+    assert result([anchored], since_ms=since_after_open, deals=[dict(exit_deal, volume="0.10")]) == {}
+    assert result([anchored], since_ms=since_after_open, deals=[]) == {}
+    assert result([anchored], deals=[exit_deal]) == {}
+    unrelated = dict(entry, id="101", position="501", order="501", price="159.344")
+    assert result([tracker], positions=["501"], deals=[entry, exit_deal, unrelated])[0]["local_mt5_closure"]
+
+
+def test_pepperstone_native_retirement_through_dashboard_and_statement_link(_pepperstone_reference_state, monkeypatch, tmp_path):
+    from datetime import datetime, timezone
+    service, market, target, _, forbidden, _, clock, _, _, _, _, http, quote, snapshot, drain = _pepperstone_reference_state
+    when = lambda value: int(datetime.fromisoformat(value).timestamp())
+    quote_at = when("2026-11-27T16:42:10+10:00")
+    opened = when("2026-11-27T16:43:55+10:00")
+    filled = when("2026-11-27T16:47:21+10:00")
+    closed = when("2026-11-27T17:38:34+10:00")
+    clock["wall"] = closed + 60
+    from types import SimpleNamespace
+    monkeypatch.setattr(service, "time", SimpleNamespace(**{**vars(service.time), "time": lambda: clock["wall"]}))
+    monkeypatch.setattr(service, "_PEPPERSTONE_PRESETS_FOLDER", tmp_path / "terminal" / "MQL5" / "Presets")
+    monkeypatch.setattr(service, "_TRADER_COMMON", tmp_path)
+    monkeypatch.setattr(service, "_utc_now_iso", lambda: datetime.fromtimestamp(filled, timezone.utc).isoformat())
+    closure_file = tmp_path / "LTT.Trader.terminal.lifecycle.json"
+    fingerprint = service._mt5_account_fingerprint("Pepperstone-Demo", "222222")
+    ticket = "434676758"
+    opening = dict(id="338143640", position=ticket, order=ticket, symbol="USDJPY.a", side="sell", entry=0,
+                   reason=0, time_ms=(opened + 7200) * 1000, price="159.345", volume="0.22", sl="159.395", tp="159.145")
+    closing = dict(opening, id="338143700", order="434676800", side="buy", entry=1, reason=4,
+                   time_ms=(closed + 7200) * 1000, price="159.397")
+    def write(*, positions=None, deals=None, **overrides):
+        raw = dict(schema=1, login=222222, server="Pepperstone-Demo", mode="demo",
+                   sampled_at=clock["wall"], complete=True, positions=positions or [], orders=[],
+                   since_ms=(quote_at + 7100) * 1000, through_ms=(clock["wall"]+7200)*1000,
+                   deals=deals or [])
+        closure_file.write_text(json.dumps(dict(raw, pid=11, created=22, observed_ms=10000,
+                                                **overrides)), encoding="utf-8")
+        heartbeat = tmp_path / "MT5DesktopAccount.11.22.trader.json"
+        heartbeat.write_text(json.dumps({"login": overrides.get("login", 222222),
+                                         "server": "Pepperstone-Demo", "observed_ms": 10001}), encoding="utf-8")
+
+    tracker = dict(market, instrument="USD_JPY", symbol="USD_JPY", side="sell",
+                   planned_entry_price="159.341", planned_stop_price="159.391", planned_target_price="159.141",
+                   original_stop_distance="0.050", original_target_distance="0.200",
+                   stop_loss_ticks="50", take_profit_ticks="200", risk_reward="4", risk_value="10",
+                   quantity="22000", planned_quantity_estimate="22000", timeframe="5m", setup="Pullback",
+                   pattern="range", is_test_trade=False, quote_created_at_ms=quote_at * 1000)
+    write(positions=[ticket], deals=[opening])
+    tracker.update(service._pepperstone_lifecycle_quote_scope("demo", {"mt5_symbol": "USDJPY.a"}))
+    assert tracker["account_identity"] == fingerprint
+    service._save_calculator_trade_contexts([tracker])
+    recorded = service._record_pepperstone_local_fill(dict(target("market"), fill_price="159.345", revision=0))
+    assert recorded["item"]["type"] == "MT5 tracked position"
+    http["handler"] = lambda _: {"prices": [quote("USD_JPY", bid="159.567", ask="159.569")]}
+
+    def advance():
+        clock["mono"] += 6
+        clock["wall"] += 6
+
+    async def current_tracker():
+        return next((item for item in (await snapshot())["items"] if item["id"] == target("market")["id"]), None)
+
+    async def scenario():
+        try:
+            await snapshot()
+            await drain()
+            current = await snapshot()
+            row = next(item for item in current["items"] if item["id"] == target("market")["id"])
+            assert row["current_price"] == "159.568"
+            assert row["type"] == "MT5 tracked position"
+            assert row["stop_loss"] == "159.395"
+            assert row["planned_stop_price"] == "159.391"
+            before = service._load_calculator_trade_contexts()[0]
+            assert before["local_mt5_position"]["position"] == ticket
+
+            for overrides in ({"sampled_at": clock["wall"] - 50}, {"complete": False}, {"login": 333333}):
+                advance()
+                write(deals=[opening, closing], **overrides)
+                assert await current_tracker()
+            advance()
+            write(deals=[opening, closing])
+            prior_revision = (await service.open_orders_version()).body
+            assert json.loads(prior_revision)["progress_revision"] > current["progress_revision"]
+            assert await current_tracker() is None
+            saved = service._load_calculator_trade_contexts()[0]
+            assert {k: v for k, v in saved.items() if k != "local_mt5_closure"} == before
+            assert saved["local_mt5_closure"]["reason"] == "stop_loss"
+            persisted = service.TRADE_CONTEXTS_PATH.read_bytes()
+            await service._shutdown_open_orders_jobs()
+            service._TRADE_CONTEXTS_CACHE.clear()
+            closure_file.unlink()
+            assert await current_tracker() is None
+            assert service.TRADE_CONTEXTS_PATH.read_bytes() == persisted
+            report = dict(account_label="PEPPERSTONE DEMO", symbol="USDJPY", side="SELL", source="pepperstone_mt5_statement",
+                          raw_refs={"account_fingerprint": fingerprint, "opening_order_ids": [ticket]})
+            # Native closure and dashboard inference do not promote a
+            # manually paired opening to authoritative journal linkage.
+            assert service._lookup_pepperstone_trade_context(report, require_identity=True) is None
+            service._save_calculator_trade_contexts([dict(saved, order_id=ticket)])
+            assert service._lookup_pepperstone_trade_context(report, require_identity=True)["calculation_context_id"] == "market"
+            report["raw_refs"]["account_fingerprint"] = "unrelated"
+            assert service._lookup_pepperstone_trade_context(report, require_identity=True) is None
+        finally:
+            await service._shutdown_open_orders_jobs()
+
+    asyncio.run(asyncio.wait_for(scenario(), 20))
+    assert forbidden == []

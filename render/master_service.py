@@ -22905,11 +22905,12 @@ def _load_trade_contexts() -> List[Dict[str, object]]:
 
 
 @_context_transaction
-def _save_trade_contexts(items: List[Dict[str, object]]) -> None:
+def _save_trade_contexts(items: List[Dict[str, object]], *, schedule_state_backup: bool = True) -> None:
     _save_json_file(TRADE_CONTEXTS_PATH, {"items": items, "updated_at": _utc_now_iso()})
     _TRADE_CONTEXTS_CACHE.clear()
     _TRADE_CONTEXTS_CACHE.update({"fingerprint": None, "items": None})
-    _schedule_dropbox_upload_state_backup()
+    if schedule_state_backup:
+        _schedule_dropbox_upload_state_backup()
 
 def _calculator_context_path() -> Path:
     return TRADE_CONTEXTS_PATH
@@ -23494,6 +23495,11 @@ def _upsert_trade_context(payload: Dict[str, object], *, _initial_classification
             if (str(merged.get("broker") or "").lower() == "pepperstone" and merged.get("local_mt5_fill")
                     and k in {"local_mt5_fill", "original_stop_distance", "original_target_distance", "side", "order_type"}):
                 continue  # Only the revision-checked local-fill transaction owns this saved fill/basis.
+            if k in {"local_mt5_position", "local_mt5_closure"} or (
+                k in {"account_identity", "mt5_lifecycle_symbol"} and merged.get(k)
+                and merged.get("local_tracking_kind") == "pepperstone_calculator"
+            ):
+                continue  # The refresh transaction owns native lifecycle evidence.
             if k == "local_tracking_removed_at" and merged.get(k):
                 continue  # Local removal is permanent across calculator replay/update.
             if k in {"classification_overrides", "classification_version", "classification_inheritance"}:
@@ -34067,6 +34073,7 @@ async def _calculator_quote_impl(request: Request, payload: Optional[Dict[str, o
                         **({
                             "local_tracking": True,
                             "local_tracking_kind": "pepperstone_calculator",
+                            **_pepperstone_lifecycle_quote_scope(account, pepperstone_point_snapshot),
                             "execution_verified": False,
                             "planned_quantity_estimate": response_payload.get("quantity"),
                             "original_stop_distance": _fmt_dec(abs(entry - sl)),
@@ -39418,9 +39425,90 @@ def _open_orders_transient(errors):
                or error.get("transient") or error.get("retry_exhausted") for error in errors)
 
 
+
+def _read_pepperstone_lifecycle_snapshot():
+    if APP_PROFILE != "local":
+        return None
+    from render.pepperstone_lifecycle import verified_snapshot
+
+    terminal = _PEPPERSTONE_PRESETS_FOLDER.parents[1].name
+    path = _TRADER_COMMON / f"LTT.Trader.{terminal}.lifecycle.json"
+    try:
+        raw = json.loads(_trader_file_bytes(path, 1024 * 1024))
+    except (OSError, ValueError):
+        return None
+    snapshot = verified_snapshot(raw, now=time.time(), account_fingerprint=_mt5_account_fingerprint)
+    if snapshot is None or any(type(raw.get(k)) is not int or raw[k] <= 0
+                               for k in ("pid", "created", "observed_ms")):
+        return None
+    # The existing account heartbeat invalidates an old snapshot on account
+    # switches, even when the other account belongs to the same mode.
+    observations = []
+    for tool in ("trader", "spread"):
+        heartbeat = _TRADER_COMMON / f"MT5DesktopAccount.{raw['pid']}.{raw['created']}.{tool}.json"
+        try:
+            observed = json.loads(_trader_file_bytes(heartbeat, 4096))
+        except (OSError, ValueError):
+            continue
+        if isinstance(observed, dict) and type(observed.get("observed_ms")) is int:
+            observations.append(observed)
+    if not observations:
+        return None
+    newest = max(observed["observed_ms"] for observed in observations)
+    if newest < raw["observed_ms"] - 2500 or any(
+        (observed.get("login"), observed.get("server")) != (raw["login"], raw["server"])
+        for observed in observations if observed["observed_ms"] == newest
+    ):
+        return None
+    return snapshot
+
+
+def _pepperstone_lifecycle_quote_scope(account, point_snapshot):
+    if not point_snapshot or not point_snapshot.get("mt5_symbol"):
+        return {}
+    snapshot = _read_pepperstone_lifecycle_snapshot()
+    if snapshot is None or snapshot["mode"] != account:
+        return {}
+    return {"account_identity": snapshot["account"], "mt5_lifecycle_symbol": point_snapshot["mt5_symbol"]}
+
+
+def _pepperstone_fill_recorded_time(value):
+    try:
+        stamp = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+        return stamp.timestamp() if stamp.tzinfo is not None else None
+    except (ValueError, OverflowError, OSError):
+        return None
+
+
+def _pepperstone_deal_time_utc(server_ms):
+    wall = datetime.fromtimestamp(server_ms / 1000, timezone.utc).replace(tzinfo=None)
+    return datetime.fromisoformat(_mt5_broker_local_iso(wall)).timestamp()
+
+
+@_context_transaction
+def _reconcile_pepperstone_local_trackers():
+    if APP_PROFILE != "local":
+        return
+    from render.pepperstone_lifecycle import lifecycle_updates
+
+    contexts = _load_calculator_trade_contexts()
+    if not any(ctx.get("local_mt5_fill") and ctx.get("account_identity") and not ctx.get("local_mt5_closure")
+               and not ctx.get("local_tracking_removed_at") and ctx.get("order_type") in {"market", "limit"}
+               for ctx in contexts):
+        return
+    snapshot = _read_pepperstone_lifecycle_snapshot()
+    changes = lifecycle_updates(contexts, snapshot, broker_ms_to_utc=_pepperstone_deal_time_utc,
+                                context_time=_pepperstone_fill_recorded_time)
+    if changes:
+        for index, fields in changes.items():
+            contexts[index] = dict(contexts[index], **fields)
+        _save_trade_contexts(contexts, schedule_state_backup=False)
+
+
 def _pepperstone_local_fill_allowed(context):
     return (str(context.get("order_type") or "").lower() in {"market", "limit"}
             and not context.get("local_tracking_removed_at")
+            and not context.get("local_mt5_closure")
             and str(context.get("status") or "").upper() not in {"CLOSED", "CANCELLED", "FAILED", "REJECTED"})
 
 
@@ -39434,6 +39522,7 @@ def _pepperstone_local_tracker_rows(contexts=None):
         if (str(ctx.get("broker") or "").lower() != "pepperstone"
                 or ctx.get("local_tracking") is not True
                 or ctx.get("local_tracking_removed_at")
+                or ctx.get("local_mt5_closure")
                 or ctx.get("local_tracking_kind") != "pepperstone_calculator"):
             continue
         cid = str(ctx.get("calculation_context_id") or "").strip()
@@ -39489,6 +39578,7 @@ def _pepperstone_local_tracker_rows(contexts=None):
         row["manual_fill_revision"] = int(fill.get("revision") or 0) if isinstance(fill, dict) else 0
         row["manual_fill_price"] = None
         if isinstance(fill, dict):
+            row["type"] = "MT5 tracked position"
             row.update(local_mt5_fill=dict(fill), manual_fill_price=fill["price"],
                        entry_price=fill["price"], execution_price=fill["price"],
                        stop_loss=fill["stop_price"] if order_type == "market" else ctx.get("planned_stop_price"),
@@ -39496,6 +39586,9 @@ def _pepperstone_local_tracker_rows(contexts=None):
                        status=("MT5 fill recorded manually; SL/TP are local tracking only" if order_type == "market"
                                else "MT5 fill recorded manually; execution unverified"),
                        execution_status="MT5 fill recorded manually; execution unverified")
+        if isinstance(fill, dict) and ctx.get("local_mt5_position"):
+            row.update(status="MT5 fill recorded manually; broker opening linked",
+                       execution_status="MT5 opening linked; awaiting full closure")
         rows[row["id"]] = row
     return list(rows.values())
 
@@ -39879,6 +39972,7 @@ class _OpenOrdersJob:
         self.oanda_tags = {}
         self.funding = {}
         self.trendline_closure_checks = {}
+        self.pepperstone_lifecycle_next = 0.0
 
     def reference_groups(self, rows):
         feeds = {account: cfg for broker, account, cfg in self.configurations
@@ -40514,6 +40608,12 @@ class _OpenOrdersService:
         else:
             self.job.poll(deliberate)
         self.job.poll_reference_prices(deliberate)
+        if _open_orders_now() >= self.job.pepperstone_lifecycle_next:
+            self.job.pepperstone_lifecycle_next = _open_orders_now() + 5
+            try:
+                _reconcile_pepperstone_local_trackers()
+            except OSError:
+                APP_LOGGER.warning("Pepperstone lifecycle state could not be saved; tracker rows retained")
         self.job.publish()
         return copy.deepcopy(self.job.payload)
 
