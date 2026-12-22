@@ -17613,7 +17613,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
                     </div>
                     <div class="table-wrap">
                         <table id="running-bounce-traders-table">
-                            <thead><tr><th>Session</th><th>Broker</th><th>Instrument</th><th>Side</th><th>Strategy</th><th>Account</th><th>Started</th><th>Action</th></tr></thead>
+                            <thead><tr><th>Session</th><th>Broker</th><th>Instrument</th><th>Side</th><th>Strategy</th><th>Account</th><th>Started</th><th>Status</th><th>Action</th></tr></thead>
                             <tbody id="running-bounce-traders-body"></tbody>
                         </table>
                     </div>
@@ -40953,113 +40953,11 @@ def _open_orders_payload(items, errors, warnings, collection_version, coverage_c
         len(warnings),
     )
 
-    try:
-        bounce_script_running = script_manager.get("bybit_trigger_bounce_trader").is_running
-    except Exception:
-        bounce_script_running = False
+    if APP_PROFILE == "local":
+        from shared.bounce_sessions import publish_rows, session_view
 
-    if bounce_script_running and coverage_complete:
-        sessions = _load_bounce_traders()
-        changed = False
-        now_dt = datetime.now(timezone.utc)
-
-        bybit_orders = [
-            row
-            for row in items
-            if str(row.get("broker", "")).strip().lower() == "bybit"
-            and str(row.get("type", "")).strip().lower() == "order"
-        ]
-        bybit_positions = [
-            row
-            for row in items
-            if str(row.get("broker", "")).strip().lower() == "bybit"
-            and str(row.get("type", "")).strip().lower() == "position"
-        ]
-        oanda_orders = [
-            row
-            for row in items
-            if str(row.get("broker", "")).strip().lower() == "oanda"
-            and str(row.get("type", "")).strip().lower() == "order"
-        ]
-        oanda_positions = [
-            row
-            for row in items
-            if str(row.get("broker", "")).strip().lower() == "oanda"
-            and str(row.get("type", "")).strip().lower() in {"position", "trade"}
-        ]
-
-        for session in sessions:
-            if not bool(session.get("running")):
-                continue
-
-            broker = str(session.get("broker") or "").strip().lower()
-            market = str(session.get("market") or "").strip().lower()
-            if broker not in {"bybit", "oanda"}:
-                broker = "oanda" if market == "fx" else "bybit"
-
-            instrument = str(session.get("instrument") or "").strip().upper()
-            side = str(session.get("side") or "").strip().title()
-            account = str(session.get("account") or "").strip().lower() or "demo"
-            category = str(session.get("category") or "").strip().lower() or ("forex" if broker == "oanda" else "linear")
-            order_link_id = str(session.get("order_link_id") or "").strip()
-
-            seen_order = bool(session.get("seen_order"))
-            if broker == "bybit":
-                if order_link_id:
-                    if any(
-                        str(row.get("order_link_id") or "").strip() == order_link_id
-                        and str(row.get("account") or "").strip().lower() == account
-                        and str(row.get("category") or "").strip().lower() == category
-                        for row in bybit_orders
-                    ) and not seen_order:
-                        session["seen_order"] = True
-                        changed = True
-                        seen_order = True
-
-                has_position = any(
-                    str(row.get("instrument") or "").strip().upper() == instrument
-                    and str(row.get("side") or "").strip().title() == side
-                    and str(row.get("account") or "").strip().lower() == account
-                    and str(row.get("category") or "").strip().lower() == category
-                    for row in bybit_positions
-                )
-            else:
-                if any(
-                    str(row.get("instrument") or "").strip().upper() == instrument
-                    and str(row.get("account") or "").strip().lower() == account
-                    for row in oanda_orders
-                ) and not seen_order:
-                    session["seen_order"] = True
-                    changed = True
-                    seen_order = True
-
-                target_side = "Long" if side == "Buy" else "Short"
-                has_position = any(
-                    str(row.get("instrument") or "").strip().upper() == instrument
-                    and str(row.get("account") or "").strip().lower() == account
-                    and str(row.get("side") or "").strip().title() == target_side
-                    for row in oanda_positions
-                )
-
-            started_at = _to_dt_utc(session.get("started_at"))
-            age_seconds = (now_dt - started_at).total_seconds() if started_at else 0.0
-
-            if has_position and (seen_order or age_seconds >= 30):
-                if bool(session.get("show_in_open_orders", True)):
-                    session["show_in_open_orders"] = False
-                    session["status"] = "filled"
-                    session["updated_at"] = now_dt.isoformat()
-                    changed = True
-                continue
-
-            if not bool(session.get("show_in_open_orders", True)):
-                continue
-
-            # Bounce sessions are reconciled internally; this endpoint only exposes broker rows.
-            continue
-
-        if changed:
-            _save_bounce_traders(sessions)
+        log_dir = BOUNCE_TRADERS_PATH.parent / "bounce_trader_session_logs"
+        items = publish_rows([session_view(row, log_dir) for row in _load_bounce_traders()], items)
 
     def _same_price(a: object, b: object, tol: float = 1e-9) -> bool:
         try:

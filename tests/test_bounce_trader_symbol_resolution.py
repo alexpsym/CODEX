@@ -83,7 +83,7 @@ def test_shorthand_symbol_resolves_before_spawn(monkeypatch: pytest.MonkeyPatch)
     started: list[str] = []
 
     monkeypatch.setattr(app, "_save_config", lambda _cfg: None)
-    monkeypatch.setattr(app, "_running_sessions", lambda: [])
+    monkeypatch.setattr(app, "_session_views", lambda: [])
     monkeypatch.setattr(app, "_resolve_bybit_symbol", lambda raw, category: "RAVEUSDT" if raw == "RAVE" else raw)
     monkeypatch.setattr(app, "_start_session", lambda _cfg, symbol: started.append(symbol) or "sid-1")
 
@@ -147,7 +147,7 @@ def test_full_symbol_passes_through_before_spawn(monkeypatch: pytest.MonkeyPatch
     started: list[str] = []
 
     monkeypatch.setattr(app, "_save_config", lambda _cfg: None)
-    monkeypatch.setattr(app, "_running_sessions", lambda: [])
+    monkeypatch.setattr(app, "_session_views", lambda: [])
     monkeypatch.setattr(app, "_resolve_bybit_symbol", lambda raw, category: raw)
     monkeypatch.setattr(app, "_start_session", lambda _cfg, symbol: started.append(symbol) or "sid-1")
 
@@ -175,7 +175,7 @@ def test_unknown_symbol_fails_without_spawning_session(monkeypatch: pytest.Monke
         raise ValueError(f"Unable to resolve Bybit symbol '{raw}' in category '{category}'.")
 
     monkeypatch.setattr(app, "_save_config", lambda _cfg: None)
-    monkeypatch.setattr(app, "_running_sessions", lambda: [])
+    monkeypatch.setattr(app, "_session_views", lambda: [])
     monkeypatch.setattr(app, "_resolve_bybit_symbol", fail_resolve)
     monkeypatch.setattr(app, "_start_session", lambda _cfg, _symbol: started.update({"called": True}) or "sid-1")
 
@@ -244,7 +244,7 @@ def test_preview_endpoint_returns_multi_state() -> None:
 def test_arm_submit_no_longer_requires_confirmations(monkeypatch: pytest.MonkeyPatch):
     started: list[str] = []
     monkeypatch.setattr(app, "_save_config", lambda _cfg: None)
-    monkeypatch.setattr(app, "_running_sessions", lambda: [])
+    monkeypatch.setattr(app, "_session_views", lambda: [])
     monkeypatch.setattr(app, "_resolve_bybit_symbol", lambda raw, category: "BTCUSDT")
     monkeypatch.setattr(app, "_start_session", lambda _cfg, symbol: started.append(symbol) or "sid-1")
     client = app.APP.test_client()

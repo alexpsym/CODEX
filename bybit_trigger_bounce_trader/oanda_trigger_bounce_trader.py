@@ -11,6 +11,7 @@ from typing import Dict, List, Optional
 import requests
 
 from shared import oanda_api, oanda_risk
+from shared.bounce_sessions import WorkerStatus, entry_trigger
 
 MODE = (os.getenv("OANDA_MODE") or "demo").strip().lower()
 INSTRUMENT = (os.getenv("BOUNCE_OANDA_INSTRUMENT") or os.getenv("BOUNCE_SYMBOLS") or "EUR_USD").strip().upper().replace("/", "_")
@@ -25,6 +26,8 @@ RISK_AUD = Decimal(os.getenv("BOUNCE_RISK_AUD", "0") or "0")
 RR_RATIO = float(os.getenv("BOUNCE_RR_RATIO", "0") or 0)
 SL_TICKS = float(os.getenv("BOUNCE_SL_TICKS", "0") or 0)
 MIN_AMEND_TICKS = float(os.getenv("BOUNCE_MIN_AMEND_TICKS", "1") or 1)
+ENTRY_OFFSET_TICKS = int(os.getenv("BOUNCE_ENTRY_OFFSET_TICKS", "0"))
+MIN_GAP_TICKS = Decimal(os.getenv("BOUNCE_MIN_GAP_TICKS", "2"))
 SESSION_ID = (os.getenv("BOUNCE_SESSION_ID") or "").strip()
 
 
@@ -203,7 +206,7 @@ def _candles(instrument: str, granularity: str = "M1", count: int = 200) -> List
             vol = float(c.get("volume") or 0)
         except Exception:
             continue
-        rows.append({"close": close, "volume": vol})
+        rows.append({"close": close, "volume": vol, "time": c.get("time")})
     return rows
 
 
@@ -232,6 +235,10 @@ def _vwap(rows: List[Dict[str, float]]) -> Optional[float]:
 
 def _trigger_price(instrument: str) -> float:
     rows = _candles(instrument, granularity="M1", count=300)
+    if rows and STRATEGY == "ema":
+        stamp = datetime.fromisoformat(str(rows[-1].get("time")).replace("Z", "+00:00"))
+        if not 0 <= time.time() - stamp.timestamp() <= 150:
+            raise RuntimeError("OANDA EMA candles are stale.")
     closes = [r["close"] for r in rows]
     if "vwap" in STRATEGY:
         anchor_rows = rows[-500:] if VWAP_ANCHOR == "week" else rows[-200:]
@@ -270,10 +277,12 @@ def _tracked_order_state(order_id: str) -> tuple[str, Optional[Dict[str, object]
     account_id = _oanda_account_id()
     data = _request("GET", f"/accounts/{account_id}/orders/{order_id}")
     order = data.get("order") if isinstance(data, dict) else None
-    if not isinstance(order, dict):
+    if not isinstance(order, dict) or str(order.get("id")) != order_id or order.get("instrument") != INSTRUMENT:
         return "uncertain", None
     state = str(order.get("state") or "").upper()
-    if state in {"FILLED", "TRIGGERED"} or order.get("orderFillTransaction") or order.get("fillingTransactionID") or order.get("tradeID"):
+    if state == "FILLED" or order.get("fillingTransactionID") or order.get("tradeOpenedID"):
+        return "filled", order
+    if state == "TRIGGERED":
         return "triggered", order
     if state in {"CANCELLED", "REJECTED", "DEACTIVATED"}:
         return "cancelled", order
@@ -289,9 +298,26 @@ def _terminal_log(order_id: str, state: str) -> None:
     )
 
 
-def _place_pending_order(instrument: str, trigger_price: float) -> str:
+class TriggerMoved(RuntimeError):
+    """The desired EMA entry is on the wrong side of the current quote."""
+
+
+def _current_entry_quote(instrument):
+    account = _oanda_account_id()
+    payload = _request("GET", f"/accounts/{account}/pricing", params={"instruments": instrument})
+    for price in payload.get("prices", []):
+        if price.get("instrument") != instrument or price.get("tradeable") is not True:
+            continue
+        stamp = datetime.fromisoformat(str(price.get("time")).replace("Z", "+00:00"))
+        if 0 <= time.time() - stamp.timestamp() <= 15:
+            book = price["asks"] if SIDE.lower() == "buy" else price["bids"]
+            return _decimal(book[0]["price"], "current executable price")
+    raise RuntimeError("OANDA executable quote unavailable or stale.")
+
+
+def _place_pending_order(instrument: str, trigger_price: float, *, tracked_id="", reporter=None) -> str:
     account_id = _oanda_account_id()
-    current = _decimal(oanda_api.get_price(instrument, mode=MODE), "current price")
+    ema_bounce = reporter is not None and STRATEGY == "ema"
     side = SIDE.lower()
     if RISK_MODE == "fixed_aud":
         units, sl_price, entry, display_precision = _fixed_aud_order_values(instrument, trigger_price)
@@ -315,10 +341,10 @@ def _place_pending_order(instrument: str, trigger_price: float) -> str:
         raise RuntimeError("OANDA order quantity must be positive.")
 
     order_type = "LIMIT"
-    if side == "buy" and entry >= current:
-        order_type = "STOP"
-    if side == "sell" and entry <= current:
-        order_type = "STOP"
+    if not ema_bounce:
+        current = _decimal(oanda_api.get_price(instrument, mode=MODE), "current price")
+        if (side == "buy" and entry >= current) or (side == "sell" and entry <= current):
+            order_type = "STOP"
 
     tp_price = None
     if SL_TICKS > 0 and RISK_MODE != "fixed_aud":
@@ -351,7 +377,22 @@ def _place_pending_order(instrument: str, trigger_price: float) -> str:
         order["takeProfitOnFill"] = {"price": _format_price(Decimal(str(tp_price)), display_precision)}
 
     payload = {"order": order}
-    data = _request("POST", f"/accounts/{account_id}/orders", json_body=payload)
+    if ema_bounce:
+        current = _current_entry_quote(instrument)
+        gap = current - entry if side == "buy" else entry - current
+        if gap <= 0 or gap < tick * MIN_GAP_TICKS:
+            raise TriggerMoved("Desired trigger crossed or inside Min Gap. Check Entry Offset and the executable quote.")
+    if reporter:
+        reporter.publish("submitting", detail="Waiting for broker acknowledgement.", submission_attempted=True)
+    if tracked_id:
+        # Use OANDA's single replace request. Never create after a failed
+        # cancellation, uncertain replace, or a concurrently filled order.
+        order["clientExtensions"]["id"] += f"-{tracked_id}"
+        data = _request("PUT", f"/accounts/{account_id}/orders/{tracked_id}", json_body=payload)
+        if str((data.get("orderCancelTransaction") or {}).get("orderID")) != tracked_id:
+            raise RuntimeError("OANDA did not confirm the replaced order.")
+    else:
+        data = _request("POST", f"/accounts/{account_id}/orders", json_body=payload)
     created = data.get("orderCreateTransaction") or {}
     order_id = str(created.get("id") or "")
     if not order_id:
@@ -360,42 +401,50 @@ def _place_pending_order(instrument: str, trigger_price: float) -> str:
 
 
 def _same(a: float, b: float, tick: float) -> bool:
-    return abs(float(a) - float(b)) <= max(tick * max(1.0, MIN_AMEND_TICKS), 1e-9)
+    movement = abs(Decimal(str(a)) - Decimal(str(b)))
+    return movement <= Decimal(str(tick)) * max(1, MIN_AMEND_TICKS)
 
 
 def main() -> None:
     print(f"[{_iso_now()}] OANDA bounce trader started mode={MODE} instrument={INSTRUMENT} side={SIDE}")
     tracked_order_id = ""
+    reporter = WorkerStatus(SESSION_ID)
+    reporter.publish("starting", account_id=_oanda_account_id())
+    waiting_since = None
     while True:
         try:
+            existing = None
             if tracked_order_id:
-                state, existing = _tracked_order_state(tracked_order_id)
+                try:
+                    state, existing = _tracked_order_state(tracked_order_id)
+                except (RuntimeError, ValueError, requests.RequestException):
+                    state = "uncertain"
+                if state in {"triggered", "uncertain"}:
+                    if waiting_since is None:
+                        waiting_since = time.monotonic()
+                    if time.monotonic() - waiting_since < 60:
+                        reporter.publish("reconciling", detail="Awaiting broker confirmation for the existing order.")
+                        time.sleep(max(1.0, POLL_SECONDS))
+                        continue
                 if state != "armed":
+                    reporter.publish(state, detail="Triggered; final execution is unconfirmed." if state == "triggered" else "", trade_id=str((existing or {}).get("tradeOpenedID") or ""))
                     _terminal_log(tracked_order_id, state)
                     return
-            else:
-                existing = None
+                waiting_since = None
 
-            trigger = _trigger_price(INSTRUMENT)
+            level = _trigger_price(INSTRUMENT)
             tick = _tick_size(INSTRUMENT)
-            if existing:
-                ex_price = float(existing.get("price") or existing.get("triggerCondition") or 0)
-                if not _same(ex_price, trigger, tick):
-                    _cancel_order(tracked_order_id)
-                    state, _resolved = _tracked_order_state(tracked_order_id)
-                    if state == "triggered":
-                        _terminal_log(tracked_order_id, "triggered")
-                        return
-                    if state != "cancelled":
-                        _terminal_log(tracked_order_id, "uncertain")
-                        return
-                    tracked_order_id = _place_pending_order(INSTRUMENT, trigger)
-                    print(f"[{_iso_now()}] amended pending order -> {tracked_order_id} trigger={trigger:.5f}")
-            else:
-                tracked_order_id = _place_pending_order(INSTRUMENT, trigger)
-                print(f"[{_iso_now()}] placed pending order -> {tracked_order_id} trigger={trigger:.5f}")
+            trigger = entry_trigger(level, ENTRY_OFFSET_TICKS, tick, SIDE) if STRATEGY == "ema" else level
+            if existing is None or not _same(float(existing["price"]), trigger, tick):
+                tracked_order_id = _place_pending_order(INSTRUMENT, trigger, tracked_id=tracked_order_id, reporter=reporter)
+                print(f"[{_iso_now()}] owned pending order {tracked_order_id} trigger={trigger:.5f}")
+            reporter.publish("armed", order_id=tracked_order_id, trigger=trigger, indicator=level, detail="")
+        except TriggerMoved as exc:
+            reporter.publish("armed" if tracked_order_id else "monitoring", detail=str(exc))
         except Exception as exc:
-            _terminal_log(tracked_order_id, f"uncertain-{type(exc).__name__}")
+            state = "uncertain" if reporter.fields.get("submission_attempted") else "failed"
+            reporter.publish(state, detail=f"Worker could not continue ({type(exc).__name__}). Check pricing and the session log.")
+            _terminal_log(tracked_order_id, f"{state}-{type(exc).__name__}")
             return
         time.sleep(max(1.0, POLL_SECONDS))
 

@@ -1,0 +1,167 @@
+"""Shared read model for the existing local Bounce Trader session log."""
+from datetime import datetime
+from decimal import Decimal, ROUND_CEILING, ROUND_FLOOR
+import json
+import re
+import time
+
+_EVENT = "[BOUNCE_STATE] "
+ACTIVE = {"starting", "monitoring", "submitting", "armed", "reconciling"}
+TERMINAL = {"failed", "uncertain", "filled", "triggered", "cancelled", "stopped"}
+
+
+def entry_trigger(indicator, offset_ticks, tick, side):
+    """Place a bounce on the approaching side and round in trigger direction."""
+    level, grid = Decimal(str(indicator)), Decimal(str(tick))
+    if not level.is_finite() or not grid.is_finite() or level <= 0 or grid <= 0 or offset_ticks < 0:
+        raise ValueError("EMA level or native price grid is invalid.")
+    buy = side.lower() == "buy"
+    ticks = (level / grid) + (offset_ticks if buy else -offset_ticks)
+    price = ticks.to_integral_value(rounding=ROUND_FLOOR if buy else ROUND_CEILING) * grid
+    if price <= 0:
+        raise ValueError("Entry Offset puts the trigger outside the valid price range.")
+    return float(price)
+
+
+class WorkerStatus:
+    def __init__(self, session_id):
+        self.session_id = session_id
+        self.fields = {}
+        self.last = 0
+
+    def publish(self, state, **fields):
+        record = dict(self.fields, state=state, **fields)
+        now = time.time()
+        if self.session_id and (record != self.fields or now - self.last >= 12):
+            print(_EVENT + json.dumps(dict(record, session=self.session_id, at=now), allow_nan=False), flush=True)
+            self.last = now
+        self.fields = record
+
+
+def _legacy_activity(lines, session):
+    """Restore only identities and transitions the old worker actually logged."""
+    attempted = False
+    for line in reversed(lines):
+        if "[ONE_SHOT_TERMINAL]" in line and f"session={session['id']} " in line:
+            match = re.search(r" order=([^ ]+) state=([^ ]+)$", line)
+            if match:
+                order, state = match.groups()
+                return dict(submission_attempted=True, order_id=order,
+                            status=state if state in {"triggered", "cancelled"} else "uncertain")
+        if "[CREATE]" in line or "placed pending order ->" in line or "amended pending order ->" in line:
+            attempted = True
+    if attempted:
+        return dict(status="uncertain", submission_attempted=True,
+                    detail="Earlier worker submitted an order. Verify its outcome in the broker before arming again.")
+    return {}
+
+
+def session_view(session, log_dir, *, now=None):
+    session = dict(session)
+    sid = session.get("id")
+    at = time.time() if now is None else now
+    stored = session.get("status", "")
+    if not isinstance(sid, str) or not re.fullmatch(r"(bb|oa)-[0-9a-f]{12}", sid):
+        return dict(session, status="failed", running=False)
+    legacy_row = not session.get("lifecycle_version") and stored in {"running", "stopped"}
+    if stored in TERMINAL and not legacy_row:
+        return dict(session, running=False, monitoring=False,
+                    transition_pending=stored in {"triggered", "filled"} and at < session.get("transition_until", 0))
+    event = {}
+    legacy = {}
+    try:
+        with (log_dir / (sid + ".log")).open("rb") as stream:
+            size = stream.seek(0, 2)
+            stream.seek(max(0, size - 65536))
+            lines = stream.read(65536).decode("utf-8", errors="replace").splitlines()
+        for line in reversed(lines):
+            if line.startswith(_EVENT):
+                try:
+                    candidate = json.loads(line[len(_EVENT):])
+                    if (candidate.get("session") == sid and candidate.get("state") in ACTIVE | TERMINAL
+                            and isinstance(candidate.get("at"), (int, float)) and 0 <= at - candidate["at"]):
+                        event = candidate
+                        break
+                except (ValueError, AttributeError):
+                    continue
+        if not event and legacy_row:
+            legacy = _legacy_activity(lines, session)
+    except OSError:
+        pass
+    if legacy:
+        return {**session, **legacy, "running": False, "monitoring": False}
+    if stored == "stopped":
+        return dict(session, running=False, monitoring=False)
+    state = event.get("state", "starting")
+    for key in ("detail", "account_id", "order_id", "trade_id", "trigger", "indicator", "submission_attempted"):
+        if key in event:
+            session[key] = event[key]
+    if state in ACTIVE:
+        try:
+            expiry = max(90.0, float(session.get("poll_seconds", 2)) * 2 + 45)
+            started = datetime.fromisoformat(session["started_at"]).timestamp()
+            fresh = 0 <= at - event.get("at", started) <= (expiry if event else 90)
+        except (TypeError, KeyError, ValueError, OverflowError):
+            fresh = False
+        if not fresh or (not event and stored != "starting"):
+            state = "uncertain" if session.get("submission_attempted") else "failed"
+            session["detail"] = "Worker heartbeat unavailable. Check the worker log and broker orders."
+    transition = state in {"triggered", "filled"} and bool(event) and at - event["at"] <= 60
+    return dict(session, status=state, running=state in ACTIVE, monitoring=state in {"monitoring", "armed"},
+                transition_pending=transition, transition_until=event["at"] + 60 if transition else 0)
+
+
+def publish_rows(sessions, items):
+    """Decorate native rows and bridge acknowledgements using the same local display identity."""
+    for session in sessions:
+        state = session["status"]
+        if state not in ACTIVE | {"uncertain", "filled", "triggered"}:
+            continue
+        broker, account, category = (str(session.get(k, "")).casefold() for k in ("broker", "account", "category"))
+        symbol = str(session.get("instrument", "")).upper()
+        side = str(session.get("side", "")).casefold()
+        order_id = str(session.get("order_id") or "")
+        link = str(session.get("order_link_id") or "")
+        trade = str(session.get("trade_id") or "")
+        ident = f"bounce:{session['id']}"
+        orders, positions = [], []
+        scoped_position = False
+        for row in items:
+            if (str(row.get("broker", "")).casefold(), str(row.get("account", "")).casefold(),
+                    str(row.get("category", "")).casefold(), str(row.get("instrument", "")).upper()) != (broker, account, category, symbol):
+                continue
+            if broker == "oanda" and (not session.get("account_id") or str(row.get("account_id")) != session["account_id"]):
+                continue
+            row_side = {"long": "buy", "short": "sell"}.get(str(row.get("side", "")).casefold(), str(row.get("side", "")).casefold())
+            if row_side != side or row.get("bounce_session_id"):
+                continue
+            kind = str(row.get("type", "")).casefold()
+            if kind in {"position", "trade"}:
+                scoped_position = True
+            refs = row.get("raw_refs") or {}
+            if kind == "order" and ((order_id and order_id == str(row.get("id"))) or (link and link == row.get("order_link_id"))):
+                orders.append(row)
+            if kind in {"position", "trade"} and (
+                (broker == "oanda" and trade and trade == str(row.get("id")))
+                or (broker == "bybit" and order_id and (
+                    order_id == str(row.get("order_id")) or
+                    (refs.get("order_ids_complete") is True and order_id in (refs.get("order_ids") or []))))
+            ):
+                positions.append(row)
+        exact = positions if len(positions) == 1 else orders
+        if len(exact) == 1:
+            exact[0].update(bounce_session_id=session["id"], display_id=ident)
+            if positions and exact is positions:
+                for order in orders:
+                    if state == "filled" or order.get("source_stale") or order.get("source_pending"):
+                        items.remove(order)
+        elif not exact and not scoped_position and (state in ACTIVE | {"uncertain"}
+                or (state in {"triggered", "filled"} and session.get("transition_pending"))):
+            status = {"starting": "Bounce waiting for worker", "monitoring": "Bounce waiting to arm",
+                      "submitting": "Bounce waiting for acknowledgement", "armed": "Bounce waiting for broker row",
+                      "reconciling": "Bounce waiting for broker status", "uncertain": "Bounce waiting for verification", "triggered": "Triggered; awaiting fill",
+                      "filled": "Filled; awaiting broker position"}[state]
+            items.append(dict(id=ident, display_id=ident, bounce_session_id=session["id"], broker=broker.title(),
+                              instrument=symbol, account=account, category=category, side=side.title(),
+                              type="Bounce", status=status, current_price=session.get("trigger")))
+    return items

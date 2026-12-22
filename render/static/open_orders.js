@@ -30,7 +30,7 @@
   const fmt = (v) => (v === null || v === undefined || v === '' ? '—' : v);
   const setBadge = (message) => { if (statusBadge&&statusBadge.textContent!==message) statusBadge.textContent = message; };
   const brokerObjectKey = (row) => [row?.broker,row?.account,row?.account_id,row?.category,row?.instrument,row?.type,row?.id,row?.position_idx,row?.order_link_id].map((v)=>String(v ?? '').trim().toLowerCase()).join('|');
-  const rowKey = row => row?.local_tracking && row.id ? row.id : row?.display_id && row?.trendline_plan_id ? row.display_id : brokerObjectKey(row);
+  const rowKey = row => row?.local_tracking && row.id ? row.id : row?.display_id && (row?.trendline_plan_id || row?.bounce_session_id) ? row.display_id : brokerObjectKey(row);
   const parseApiError = (data, response) => {
     const detail = data?.detail;
     const fallback = `HTTP ${response.status} ${sanitizeSourceText(response.statusText) || 'request failed'}`;

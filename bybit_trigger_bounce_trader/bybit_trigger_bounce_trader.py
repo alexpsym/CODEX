@@ -32,6 +32,8 @@ import sys
 import time
 import hmac
 import hashlib
+from decimal import Decimal, ROUND_CEILING, ROUND_FLOOR
+from shared.bounce_sessions import WorkerStatus, entry_trigger
 from datetime import datetime, timedelta, timezone
 from dataclasses import dataclass
 from pathlib import Path
@@ -127,6 +129,7 @@ MIN_AMEND_TICKS = int(os.getenv("BOUNCE_MIN_AMEND_TICKS", "1"))
 
 # Safety: do not arm if indicator too close to price (avoid immediate trigger)
 MIN_GAP_TICKS = int(os.getenv("BOUNCE_MIN_GAP_TICKS", "2"))
+ENTRY_OFFSET_TICKS = int(os.getenv("BOUNCE_ENTRY_OFFSET_TICKS", "0"))
 
 
 # -----------------------------
@@ -290,6 +293,8 @@ def _get_instrument_filters(symbol: str) -> InstrumentFilters:
         raise RuntimeError(f"No instruments-info for {CATEGORY}:{symbol}")
 
     info = lst[0]
+    if info.get("symbol") != symbol:
+        raise RuntimeError(f"Mismatched native price grid for {symbol}")
     price_filter = info.get("priceFilter") or {}
     lot_filter = info.get("lotSizeFilter") or {}
 
@@ -297,7 +302,7 @@ def _get_instrument_filters(symbol: str) -> InstrumentFilters:
     step = float(lot_filter.get("qtyStep") or 0)
     min_qty = float(lot_filter.get("minTrdQty") or lot_filter.get("minOrderQty") or 0)
 
-    if tick <= 0 or step <= 0:
+    if not math.isfinite(tick) or not math.isfinite(step) or tick <= 0 or step <= 0:
         raise RuntimeError(f"Bad filters for {symbol}: tick={tick}, step={step}")
     if min_qty <= 0:
         # Some categories use a different field name; keep a sane fallback.
@@ -313,9 +318,15 @@ def _get_last_price(symbol: str) -> float:
     lst = ((j.get("result") or {}).get("list") or [])
     if not lst:
         raise RuntimeError(f"No tickers for {CATEGORY}:{symbol}")
-    last = float(lst[0].get("lastPrice") or 0.0)
-    if last <= 0:
-        raise RuntimeError(f"Bad lastPrice for {symbol}")
+    field = {"LastPrice": "lastPrice", "MarkPrice": "markPrice", "IndexPrice": "indexPrice"}.get(TRIGGER_BY)
+    tick = lst[0]
+    if not field or tick.get("symbol") != symbol:
+        raise RuntimeError(f"Unavailable {TRIGGER_BY} quote for {symbol}")
+    if not 0 <= time.time() - int(j.get("time") or 0) / 1000 <= 15:
+        raise RuntimeError(f"Stale {TRIGGER_BY} quote for {symbol}")
+    last = float(tick.get(field) or 0.0)
+    if not math.isfinite(last) or last <= 0:
+        raise RuntimeError(f"Bad {TRIGGER_BY} quote for {symbol}")
     return last
 
 
@@ -354,6 +365,10 @@ def _get_klines(symbol: str, *, end_ms: Optional[int] = None, limit: int = KLINE
     candles = ((j.get("result") or {}).get("list") or [])
     out = _parse_candles(candles)
     out.sort(key=lambda x: x["ts"])
+    if end_ms is None and out:
+        span = int(INTERVAL) * 60 if INTERVAL.isdecimal() else {"D": 86400, "W": 604800, "M": 2678400}[INTERVAL]
+        if not 0 <= time.time() - out[-1]["ts"] / 1000 <= span + 30:
+            raise RuntimeError(f"Stale indicator candles for {symbol}")
     return out
 
 
@@ -450,9 +465,13 @@ def _round_qty_step(qty: float, step: float) -> float:
 
 def _make_order_link_id(symbol: str, strategy: str) -> str:
     # Must be <= 36 chars
-    session_token = "".join(ch for ch in SESSION_ID.upper() if ch.isalnum())[:6] or "GEN"
+    session_token = "".join(ch for ch in SESSION_ID.upper() if ch.isalnum())[:14] or "GEN"
     raw = f"BB{session_token}_{symbol}_{strategy}_{INTERVAL}"
     return raw[:36]
+
+
+class TriggerMoved(RuntimeError):
+    """Fresh selected quote violates the trigger direction or minimum gap."""
 
 
 def _place_or_amend_conditional_market(
@@ -466,6 +485,7 @@ def _place_or_amend_conditional_market(
     sl: Optional[float],
     order_link_id: str,
     tracked_order_id: Optional[str] = None,
+    reporter=None,
 ) -> str:
     """
     Amend an already tracked order, or create the first session-owned order.
@@ -480,10 +500,8 @@ def _place_or_amend_conditional_market(
     # (we enforce this outside too, but keep it strict here)
     last = _get_last_price(symbol)
 
-    if trigger_direction == 1 and trigger_price <= last:
-        return tracked_order_id or ""
-    if trigger_direction == 2 and trigger_price >= last:
-        return tracked_order_id or ""
+    if not _gap_ok(last, trigger_price, tick, trigger_direction):
+        raise TriggerMoved("Desired trigger crossed or inside Min Gap. Wait for price to approach from the correct side.")
 
     body_amend = {
         "category": CATEGORY,
@@ -492,8 +510,15 @@ def _place_or_amend_conditional_market(
         "triggerPrice": f"{trigger_price:.12f}".rstrip("0").rstrip("."),
     }
 
+    if reporter:
+        reporter.publish("submitting", detail="Waiting for broker acknowledgement.", submission_attempted=True)
     if tracked_order_id:
         body_amend["orderId"] = tracked_order_id
+        body_amend["qty"] = qty
+        if tp is not None:
+            body_amend["takeProfit"] = f"{tp:.12f}".rstrip("0").rstrip(".")
+        if sl is not None:
+            body_amend["stopLoss"] = f"{sl:.12f}".rstrip("0").rstrip(".")
         amend_resp = _signed_post("/v5/order/amend", body_amend, timeout=10)
         amend_result = amend_resp.get("result") if isinstance(amend_resp, dict) else {}
         cache_bybit_demo_tpsl_request(
@@ -506,8 +531,8 @@ def _place_or_amend_conditional_market(
             stop_loss=sl,
             source="bounce_conditional_amend",
         )
-        amended_order_id = str((amend_result or {}).get("orderId") or tracked_order_id)
-        if not amended_order_id:
+        amended_order_id = str((amend_result or {}).get("orderId") or "")
+        if amended_order_id != tracked_order_id:
             raise RuntimeError("ambiguous Bybit amend response: missing orderId")
         print(f"[AMEND] {symbol} {order_link_id} trigger={trigger_price}")
         return amended_order_id
@@ -552,40 +577,24 @@ def _place_or_amend_conditional_market(
 
 def _compute_tp_sl(entry: float, tick: float, side: str) -> Tuple[Optional[float], Optional[float]]:
     """Compute SL in ticks and TP from net RR (fee-aware)."""
-    tp: Optional[float] = None
-    sl: Optional[float] = None
-
-    if SL_TICKS > 0:
-        if side == "Buy":
-            sl = _floor_to_tick(entry - (SL_TICKS * tick), tick)
-        else:
-            sl = _ceil_to_tick(entry + (SL_TICKS * tick), tick)
-
-    if RR_RATIO <= 0 or SL_TICKS <= 0:
-        return tp, sl
-
-    fee_rate = _fee_rate_for_category(CATEGORY)
-    if fee_rate >= 1:
-        return tp, sl
-
-    stop_distance = SL_TICKS * tick
-    stop_price = entry - stop_distance if side == "Buy" else entry + stop_distance
-    # Per-unit net loss at stop includes fees on entry+exit.
-    net_per_unit_loss = stop_distance + fee_rate * (entry + stop_price)
-    if net_per_unit_loss <= 0:
-        return tp, sl
-
-    min_profit = net_per_unit_loss * RR_RATIO
-    # Required favorable move per unit to realize min_profit after both-leg fees.
-    diff_required = (min_profit + (2 * entry * fee_rate)) / (1 - fee_rate)
-    ticks = math.ceil(diff_required / tick)
-
-    if side == "Buy":
-        tp = _ceil_to_tick(entry + (ticks * tick), tick)
-    else:
-        tp = _floor_to_tick(entry - (ticks * tick), tick)
-
-    return tp, sl
+    if SL_TICKS <= 0:
+        return None, None
+    price, grid = Decimal(str(entry)), Decimal(str(tick))
+    distance = Decimal(SL_TICKS) * grid
+    buy = side == "Buy"
+    stop = price - distance if buy else price + distance
+    sl = (stop / grid).to_integral_value(rounding=ROUND_FLOOR if buy else ROUND_CEILING) * grid
+    fee = Decimal(str(_fee_rate_for_category(CATEGORY)))
+    if RR_RATIO <= 0 or fee >= 1:
+        return None, float(sl)
+    net_loss = distance + fee * (price + stop)
+    if net_loss <= 0:
+        return None, float(sl)
+    required = (net_loss * Decimal(str(RR_RATIO)) + 2 * price * fee) / (1 - fee)
+    move = (required / grid).to_integral_value(rounding=ROUND_CEILING) * grid
+    target = price + move if buy else price - move
+    tp = (target / grid).to_integral_value(rounding=ROUND_CEILING if buy else ROUND_FLOOR) * grid
+    return float(tp), float(sl)
 
 
 def _fee_rate_for_category(category: str) -> float:
@@ -622,26 +631,25 @@ _constraint_failure: Optional[str] = None
 def _tracked_order_state(symbol: str, order_link_id: str, order_id: str) -> Tuple[str, Optional[dict]]:
     """Return terminal lifecycle state for this session's order only."""
     params = {"category": CATEGORY, "symbol": symbol, "orderLinkId": order_link_id}
-    payload = _signed_get("/v5/order/realtime", params, timeout=10)
-    rows = ((payload.get("result") or {}).get("list") or []) if isinstance(payload, dict) else []
-    for row in rows:
-        if not isinstance(row, dict):
-            continue
-        if str(row.get("orderLinkId") or "") != order_link_id and str(row.get("orderId") or "") != order_id:
-            continue
-        status = str(row.get("orderStatus") or row.get("status") or "").strip().lower()
-        try:
-            executed = float(row.get("cumExecQty") or 0) > 0
-        except (TypeError, ValueError):
-            executed = False
-        if executed or status in {"triggered", "partiallyfilled", "filled", "new"}:
-            return "triggered", row
-        if status in {"cancelled", "rejected", "deactivated"}:
-            return "cancelled", row
-        if status in {"untriggered", "pending"}:
-            return "armed", row
-        return "uncertain", row
-    return "uncertain", None
+    for endpoint in ("/v5/order/realtime", "/v5/order/history"):
+        payload = _signed_get(endpoint, params, timeout=10)
+        rows = ((payload.get("result") or {}).get("list") or []) if isinstance(payload, dict) else []
+        for row in rows:
+            if (not isinstance(row, dict) or row.get("symbol", symbol) != symbol
+                    or str(row.get("orderId") or "") != order_id
+                    or str(row.get("orderLinkId") or "") != order_link_id):
+                continue
+            status = str(row.get("orderStatus") or "").strip().lower()
+            if status in {"filled", "partiallyfilledcanceled"} or (
+                    status in {"cancelled", "canceled"} and float(row.get("cumExecQty") or 0) > 0):
+                return "filled", row
+            if status in {"triggered", "partiallyfilled", "new"}:
+                return "triggered", row
+            if status in {"cancelled", "canceled", "rejected", "deactivated"}:
+                return "cancelled", row
+            if status in {"untriggered", "pending"}:
+                return "armed", row
+    return "unknown", None
 
 
 def _terminal_log(symbol: str, order_link_id: str, order_id: str, state: str) -> None:
@@ -651,24 +659,69 @@ def _terminal_log(symbol: str, order_link_id: str, order_id: str, state: str) ->
     )
 
 
-def _advance_tracked_entry(symbol: str, tracked: Dict[str, str]) -> str:
-    """Reconcile one tracked entry once and latch any terminal result."""
-    terminal = tracked.get("terminal", "")
-    if terminal:
-        return terminal
-    state, _row = _tracked_order_state(symbol, tracked["link"], tracked["id"])
-    if state == "triggered":
-        tracked["terminal"] = state
-        pos = _get_open_position(symbol)
-        if pos is not None:
-            filters = _get_instrument_filters(symbol)
-            _apply_trading_stop_from_fill(symbol=symbol, tick=filters.tick_size)
-        _terminal_log(symbol, tracked["link"], tracked["id"], state)
+def _advance_tracked_entry(symbol: str, tracked: dict, reporter=None) -> str:
+    """Wait through delayed broker visibility without submitting a replacement."""
+    if tracked.get("terminal"):
+        return tracked["terminal"]
+    try:
+        state, row = _tracked_order_state(symbol, tracked["link"], tracked["id"])
+    except (RuntimeError, ValueError, requests.RequestException):
+        state, row = "unknown", None
+    if state in {"unknown", "triggered"} or (state == "armed" and tracked.get("was_triggered")):
+        if state == "triggered":
+            tracked["was_triggered"] = True
+        since = tracked.setdefault("waiting_since", time.monotonic())
+        if time.monotonic() - since < 60:
+            if reporter:
+                reporter.publish("reconciling", detail=("Triggered; awaiting execution confirmation." if tracked.get("was_triggered")
+                                                        else "Awaiting broker acknowledgement for the existing order."))
+            return "wait"
+        state = "triggered" if tracked.get("was_triggered") else "uncertain"
+    if state == "armed":
+        tracked.pop("waiting_since", None)
+        # Amend acknowledgement is asynchronous. Wait for the exact price to
+        # appear on the untriggered order before allowing another amendment.
+        if row.get("triggerPrice") and tracked.get("requested_trigger") is not None:
+            if Decimal(str(row["triggerPrice"])) != Decimal(str(tracked["requested_trigger"])):
+                since = tracked.setdefault("amend_wait_since", time.monotonic())
+                if time.monotonic() - since >= 60:
+                    tracked["terminal"] = "uncertain"
+                    if reporter:
+                        reporter.publish("uncertain", detail="Broker did not confirm the requested trigger. Check the original order.")
+                    return "uncertain"
+                if reporter:
+                    reporter.publish("reconciling", detail="Awaiting the broker's amended trigger price.")
+                return "wait"
+        tracked.pop("amend_wait_since", None)
         return state
-    if state != "armed":
-        tracked["terminal"] = state
-        _terminal_log(symbol, tracked["link"], tracked["id"], state)
+    tracked["terminal"] = state
+    if reporter:
+        reporter.publish(state, detail="Triggered; final execution is unconfirmed. Check the existing broker order."
+                         if state == "triggered" else "")
+    if state == "filled":
+        # A symbol match alone does not identify a position safe to modify.
+        pos = _get_open_position(symbol)
+        if pos is not None and _owns_filled_position(symbol, pos, row):
+            _apply_trading_stop_from_fill(symbol=symbol, tick=_get_instrument_filters(symbol).tick_size, position=pos)
+    _terminal_log(symbol, tracked["link"], tracked["id"], state)
     return state
+
+
+def _owns_filled_position(symbol, position, order):
+    if (not order or str(position.get("side")) != order.get("side")
+            or str(position.get("positionIdx")) != str(POSITION_IDX)
+            or Decimal(str(position.get("size") or 0)) != Decimal(str(order.get("cumExecQty") or 0))):
+        return False
+    if position.get("orderId") == order["orderId"]:
+        return True
+    seq = str(position.get("seq") or "")
+    if not seq or seq == "-1":
+        return False
+    payload = _signed_get("/v5/execution/list", {"category": CATEGORY, "symbol": symbol, "orderId": order["orderId"]})
+    executions = (payload.get("result") or {}).get("list") or []
+    return any(e.get("orderId") == order["orderId"] and e.get("symbol") == symbol and
+               e.get("side") == order["side"] and str(e.get("seq")) == seq for e in executions)
+
 
 
 def _get_account_balance() -> float:
@@ -815,7 +868,7 @@ def _set_trading_stop(*, symbol: str, tp: Optional[float], sl: Optional[float]) 
     _signed_post("/v5/position/trading-stop", body, timeout=10)
 
 
-def _apply_trading_stop_from_fill(*, symbol: str, tick: float) -> bool:
+def _apply_trading_stop_from_fill(*, symbol: str, tick: float, position: Optional[dict] = None) -> bool:
     global _constraint_failure
     if SL_TICKS <= 0 and RR_RATIO <= 0:
         return True
@@ -825,7 +878,7 @@ def _apply_trading_stop_from_fill(*, symbol: str, tick: float) -> bool:
     pos: Optional[dict] = None
     entry = 0.0
     for _ in range(10):
-        pos = _get_open_position(symbol)
+        pos = position if position is not None else _get_open_position(symbol)
         if not pos:
             return False
         entry = _position_entry_price(pos)
@@ -904,13 +957,14 @@ def _should_amend(key: str, new_trigger: float, tick: float) -> bool:
     prev = _last_armed_trigger.get(key)
     if prev is None:
         return True
-    return abs(new_trigger - prev) >= (tick * MIN_AMEND_TICKS)
+    movement = abs(Decimal(str(new_trigger)) - Decimal(str(prev)))
+    return movement > 0 and movement >= Decimal(str(tick)) * MIN_AMEND_TICKS
 
 
 def _gap_ok(last: float, trigger: float, tick: float, direction: int) -> bool:
     # avoid immediate trigger by requiring at least MIN_GAP_TICKS distance
-    gap = abs(last - trigger)
-    if gap < tick * MIN_GAP_TICKS:
+    gap = abs(Decimal(str(last)) - Decimal(str(trigger)))
+    if gap < Decimal(str(tick)) * MIN_GAP_TICKS:
         return False
     # enforce correct side by direction:
     # 1: price must rise to trigger => trigger > last
@@ -978,6 +1032,10 @@ def _desired_trigger_for_strategy(symbol: str, strategy: str) -> Optional[Tuple[
 
 
 def main() -> None:
+    reporter = WorkerStatus(SESSION_ID)
+    if not API_KEY or not API_SECRET:
+        reporter.publish("failed", detail="Bybit credentials are unavailable for the selected account.")
+        return
     symbols = _normalize_runtime_symbols(SYMBOLS)
     print(f"MODE={MODE} BASE={BASE_URL} CATEGORY={CATEGORY} INTERVAL={INTERVAL} TRIGGER_BY={TRIGGER_BY}")
     print(f"SYMBOLS={symbols}")
@@ -997,7 +1055,9 @@ def main() -> None:
             for sym in list(active_symbols):
                 tracked = tracked_orders.get(sym)
                 if tracked:
-                    state = _advance_tracked_entry(sym, tracked)
+                    state = _advance_tracked_entry(sym, tracked, reporter)
+                    if state == "wait":
+                        continue
                     if state != "armed":
                         return
 
@@ -1012,22 +1072,19 @@ def main() -> None:
                     key = f"{sym}:{strat}"
                     desired = _desired_trigger_for_strategy(sym, strat)
                     if not desired:
+                        reporter.publish("armed" if tracked else "monitoring", detail="Waiting for sufficient indicator candles.")
                         continue
 
                     side, trig_dir, raw_level = desired
 
-                    # Trigger rounding:
-                    # - rise-to => ceil to tick
-                    # - fall-to => floor to tick
-                    if trig_dir == 1:
-                        trigger = _ceil_to_tick(raw_level, tick)
-                    else:
-                        trigger = _floor_to_tick(raw_level, tick)
-
+                    offset = ENTRY_OFFSET_TICKS if strat.startswith("ema") else 0
+                    trigger = entry_trigger(raw_level, offset, tick, side)
                     if not _gap_ok(last, trigger, tick, trig_dir):
+                        detail = "Desired trigger crossed or inside Min Gap. Check the selected quote, Entry Offset and Min Gap."
+                        reporter.publish("armed" if tracked else "monitoring", detail=detail)
                         continue
-
                     if not _should_amend(key, trigger, tick):
+                        reporter.publish("armed", detail="")
                         continue
 
                     fee_rate = _fee_rate_for_category(CATEGORY)
@@ -1051,6 +1108,7 @@ def main() -> None:
                         qty_f = max(filters.min_qty, risk_qty)
 
                     if qty_f < filters.min_qty:
+                        reporter.publish("armed" if tracked else "monitoring", detail="Quantity is below the broker minimum.")
                         continue
 
                     qty = f"{qty_f:.12f}".rstrip("0").rstrip(".")
@@ -1078,22 +1136,21 @@ def main() -> None:
                                 "[CONSTRAINT_REJECT] symbol=%s strategy=%s risk_pct=%s reward_pct=%s required_risk_pct>=%s required_reward_pct>=%s"
                                 % (sym, strat, risk_pct, reward_pct, RISK_PCT, min_reward_pct)
                             )
+                            reporter.publish("armed" if tracked else "monitoring", detail="Broker sizing does not meet the configured risk/reward limits.")
                             continue
 
                     order_link_id = tracked["link"] if tracked else _make_order_link_id(sym, strat)
                     _last_order_link_by_symbol[sym] = order_link_id
 
-                    order_id = _place_or_amend_conditional_market(
-                        symbol=sym,
-                        side=side,
-                        qty=qty,
-                        trigger_price=trigger,
-                        trigger_direction=trig_dir,
-                        tp=tp,
-                        sl=sl,
-                        order_link_id=order_link_id,
-                        tracked_order_id=tracked["id"] if tracked else None,
-                    )
+                    try:
+                        order_id = _place_or_amend_conditional_market(
+                            symbol=sym, side=side, qty=qty, trigger_price=trigger, trigger_direction=trig_dir,
+                            tp=tp, sl=sl, order_link_id=order_link_id, tracked_order_id=tracked["id"] if tracked else None,
+                            reporter=reporter,
+                        )
+                    except TriggerMoved as exc:
+                        reporter.publish("armed" if tracked else "monitoring", detail=str(exc))
+                        continue
 
                     if not order_id:
                         _terminal_log(sym, order_link_id, tracked["id"] if tracked else "", "uncertain")
@@ -1102,6 +1159,9 @@ def main() -> None:
                         tracked_orders[sym] = {"id": order_id, "link": order_link_id, "strategy": strat}
                         tracked = tracked_orders[sym]
 
+                    tracked["requested_trigger"] = trigger
+                    reporter.publish("reconciling", order_id=order_id, trigger=trigger, indicator=raw_level,
+                                     detail="Awaiting confirmation of the conditional order.")
                     _last_armed_trigger[key] = trigger
                     break
 
@@ -1115,6 +1175,11 @@ def main() -> None:
             print("Stopped.")
             return
         except Exception as exc:
+            if reporter.fields.get("state") == "filled":
+                reporter.publish("filled", detail="Filled; post-fill protection update could not be verified.")
+            else:
+                reporter.publish("uncertain" if reporter.fields.get("submission_attempted") else "failed",
+                                 detail=f"Worker could not continue ({type(exc).__name__}). Check market data and the session log.")
             print(f"[ONE_SHOT_TERMINAL] broker=bybit instrument={','.join(active_symbols)} session={SESSION_ID or 'n/a'} order=unknown state=uncertain error={type(exc).__name__}")
             return
 

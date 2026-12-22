@@ -618,7 +618,7 @@
     const rows = Array.isArray(sessions) ? sessions : [];
     rows.forEach((session) => {
       const tr = document.createElement('tr');
-      ['id', 'broker', 'instrument', 'side', 'strategy', 'account', 'started_at'].forEach((key) => {
+      ['id', 'broker', 'instrument', 'side', 'strategy', 'account', 'started_at', 'status'].forEach((key) => {
         const td = document.createElement('td');
         td.textContent = String(session?.[key] ?? (key === 'broker' ? session?.market : '') ?? '');
         tr.appendChild(td);
@@ -628,6 +628,7 @@
       stopButton.type = 'button';
       stopButton.className = 'action-btn danger';
       stopButton.textContent = 'Stop';
+      stopButton.disabled = session?.running !== true;
       stopButton.addEventListener('click', () => stopBounceTrader(session?.id, stopButton));
       actionTd.appendChild(stopButton);
       tr.appendChild(actionTd);
@@ -638,7 +639,7 @@
 
   const refreshBounceTraders = async (force = false) => {
     if (!BOUNCE_TRADER_LOCAL_ENABLED || !bounceTradersPanel || !bounceTradersBody) return;
-    const script = scriptsState.find((item) => item?.name === 'bybit_trigger_bounce_trader');
+    const script = scriptsState.find((item) => item?.name === 'bounce-trader');
     if (script?.running !== true) {
       renderBounceTraders([]);
       setBounceTradersStatus('Bounce Trader is not running.');
@@ -653,7 +654,10 @@
       try {
         const payload = await fetchJson(BOUNCE_TRADER_BASE + '/status');
         renderBounceTraders(payload?.sessions);
-        setBounceTradersStatus(Array.isArray(payload?.sessions) && payload.sessions.length ? '' : 'No active bounce trader sessions.');
+        const last = payload?.activity?.[0];
+        const problem = ['failed', 'triggered', 'uncertain'].includes(last?.status);
+        const note = problem ? (last?.detail || 'Check the latest Bounce Trader session.') : '';
+        setBounceTradersStatus(note || (payload?.sessions?.length ? '' : 'No active bounce trader sessions.'), problem);
       } catch (err) {
         console.error(err);
         renderBounceTraders([]);

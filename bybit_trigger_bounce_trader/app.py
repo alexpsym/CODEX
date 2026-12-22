@@ -6,6 +6,7 @@ import json
 import os
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from decimal import Decimal, InvalidOperation
@@ -21,6 +22,7 @@ ROOT_DIR = Path(__file__).resolve().parents[1]
 if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
+from shared.bounce_sessions import ACTIVE, TERMINAL, session_view
 from shared.env_bootstrap import load_master_env
 from shared.symbol_resolution import normalize_oanda_symbol_query, resolve_bybit_symbol_from_choices
 
@@ -50,6 +52,7 @@ DEFAULT_CONFIG: Dict[str, str] = {
     "interval": "1",
     "poll_seconds": "2",
     "ema_len": "9",
+    "entry_offset_ticks": "0",
     "vwap_anchor": "session",  # session|week (UTC)
     "risk_mode": "fixed_qty",  # fixed_qty|percent|fixed_aud (FX only)
     "risk_pct": "1",
@@ -184,12 +187,12 @@ def _normalize_symbols(raw_symbols: str, *, market: str, category: str = "linear
 
 def _session_token(session_id: str) -> str:
     cleaned = "".join(ch for ch in str(session_id).upper() if ch.isalnum())
-    return (cleaned or "GEN")[:6]
+    return (cleaned or "GEN")[:14]
 
 
 def _session_order_link_id(*, session_id: str, symbol: str, strategy: str, interval: str) -> str:
     strategy_token = (strategy or "ema").strip().lower()
-    raw = f"BT{_session_token(session_id)}_{symbol}_{strategy_token}_{interval}"
+    raw = f"BB{_session_token(session_id)}_{symbol}_{strategy_token}_{interval}"
     return raw[:36]
 
 
@@ -207,43 +210,31 @@ def _load_bounce_traders() -> List[Dict[str, object]]:
 
 def _save_bounce_traders(items: List[Dict[str, object]]) -> None:
     BOUNCE_TRADERS_PATH.parent.mkdir(parents=True, exist_ok=True)
-    BOUNCE_TRADERS_PATH.write_text(json.dumps(items, indent=2, sort_keys=True), encoding="utf-8")
+    with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=BOUNCE_TRADERS_PATH.parent,
+                                     prefix=".bounce-", suffix=".tmp", delete=False) as stream:
+        path = Path(stream.name)
+        json.dump(items, stream, indent=2, sort_keys=True)
+    try:
+        os.replace(path, BOUNCE_TRADERS_PATH)
+    finally:
+        path.unlink(missing_ok=True)
 
 
-def _upsert_bounce_session(session: Dict[str, object]) -> None:
-    with _process_lock:
-        rows = _load_bounce_traders()
-        sid = str(session.get("id") or "").strip()
-        if not sid:
-            return
-        for idx, row in enumerate(rows):
-            if str(row.get("id") or "").strip() == sid:
-                rows[idx] = {**row, **session, "updated_at": _utc_now_iso()}
-                _save_bounce_traders(rows)
-                return
-        session = dict(session)
-        session.setdefault("created_at", _utc_now_iso())
-        session["updated_at"] = _utc_now_iso()
-        rows.append(session)
+def _finish_session(session_id, *, stopped=False):
+    rows = _load_bounce_traders()
+    for row in rows:
+        if row.get("id") != session_id:
+            continue
+        state = session_view(row, SESSION_LOG_DIR)
+        if state["status"] not in TERMINAL:
+            attempted = state["status"] in {"submitting", "armed", "reconciling"} or state.get("submission_attempted")
+            state.update(status="stopped" if stopped else "uncertain" if attempted else "failed",
+                         detail=("Monitoring stopped. Check any existing broker order." if stopped and attempted
+                                 else "Worker stopped." if stopped else "Worker exited. Check the session log and broker orders."),
+                         running=False, monitoring=False)
+        row.update(state, updated_at=_utc_now_iso())
         _save_bounce_traders(rows)
-
-
-def _set_session_stopped(session_id: str) -> None:
-    with _process_lock:
-        rows = _load_bounce_traders()
-        changed = False
-        for row in rows:
-            if str(row.get("id") or "").strip() != session_id:
-                continue
-            row["status"] = "stopped"
-            row["running"] = False
-            row["show_in_open_orders"] = False
-            row["stopped_at"] = _utc_now_iso()
-            row["updated_at"] = _utc_now_iso()
-            changed = True
-            break
-        if changed:
-            _save_bounce_traders(rows)
+        return
 
 
 def _load_config() -> Dict[str, str]:
@@ -294,6 +285,7 @@ def _build_bybit_env(config: Dict[str, str], *, symbol: str, session_id: str) ->
     env["BOUNCE_STRATEGIES"] = "ema" if (config.get("strategy") or "EMA").upper() == "EMA" else "vwap"
     env["BOUNCE_SIDE"] = (config.get("side") or "Buy").strip().title()
     env["EMA_LEN"] = config["ema_len"]
+    env["BOUNCE_ENTRY_OFFSET_TICKS"] = config.get("entry_offset_ticks", "0") if env["BOUNCE_STRATEGIES"] == "ema" else "0"
     env["BOUNCE_VWAP_ANCHOR"] = config.get("vwap_anchor", "session")
     env["BOUNCE_RISK_MODE"] = config.get("risk_mode", "fixed_qty")
     env["BOUNCE_RISK_PCT"] = config.get("risk_pct", "0")
@@ -318,6 +310,7 @@ def _build_oanda_env(config: Dict[str, str], *, instrument: str, session_id: str
     env["BOUNCE_STRATEGIES"] = "ema" if (config.get("strategy") or "EMA").upper() == "EMA" else "vwap"
     env["BOUNCE_SIDE"] = (config.get("side") or "Buy").strip().title()
     env["EMA_LEN"] = config["ema_len"]
+    env["BOUNCE_ENTRY_OFFSET_TICKS"] = config.get("entry_offset_ticks", "0") if env["BOUNCE_STRATEGIES"] == "ema" else "0"
     env["BOUNCE_VWAP_ANCHOR"] = config.get("vwap_anchor", "session")
     env["BOUNCE_RISK_MODE"] = config.get("risk_mode", "fixed_qty")
     env["BOUNCE_RISK_PCT"] = config.get("risk_pct", "0")
@@ -333,28 +326,18 @@ def _build_oanda_env(config: Dict[str, str], *, instrument: str, session_id: str
 
 
 def _refresh_sessions() -> None:
-    ended: List[str] = []
     with _process_lock:
         for session_id, proc in list(_session_processes.items()):
             if proc.poll() is None:
                 continue
-            ended.append(session_id)
-            _session_processes.pop(session_id, None)
-            fh = _session_logs.pop(session_id, None)
-            if fh is not None:
-                try:
-                    fh.close()
-                except Exception:
-                    pass
-    for session_id in ended:
-        _set_session_stopped(session_id)
+            _finish_session(session_id)
+            _session_processes.pop(session_id)
+            _session_logs.pop(session_id).close()
 
 
-def _running_sessions() -> List[Dict[str, object]]:
+def _session_views():
     _refresh_sessions()
-    rows = _load_bounce_traders()
-    active = [r for r in rows if bool(r.get("running"))]
-    return sorted(active, key=lambda r: str(r.get("started_at") or ""), reverse=True)
+    return [session_view(row, SESSION_LOG_DIR) for row in reversed(_load_bounce_traders())]
 
 
 def _start_bybit_session(config: Dict[str, str], symbol: str) -> str:
@@ -382,27 +365,6 @@ def _spawn_session(
 ) -> str:
     SESSION_LOG_DIR.mkdir(parents=True, exist_ok=True)
     log_path = SESSION_LOG_DIR / f"{session_id}.log"
-    log_file = log_path.open("a", encoding="utf-8")
-
-    proc = subprocess.Popen(
-        cmd,
-        cwd=str(BASE_DIR),
-        env=env,
-        stdout=log_file,
-        stderr=subprocess.STDOUT,
-        text=True,
-    )
-    with _process_lock:
-        _session_processes[session_id] = proc
-        _session_logs[session_id] = log_file
-    time.sleep(0.15)
-    if proc.poll() is not None:
-        with _process_lock:
-            _session_processes.pop(session_id, None)
-            fh = _session_logs.pop(session_id, None)
-            if fh is not None:
-                fh.close()
-        raise RuntimeError(f"Session {session_id} exited immediately. Check session log: {log_path}")
 
     strategy_ui = (config.get("strategy") or "EMA").strip().upper()
     strategy_token = "ema" if strategy_ui == "EMA" else "vwap"
@@ -418,20 +380,45 @@ def _spawn_session(
         "category": "forex" if broker == "oanda" else config.get("category", "linear"),
         "strategy": strategy_token,
         "interval": config.get("interval", "1"),
-        "order_link_id": _session_order_link_id(
-            session_id=session_id,
-            symbol=symbol,
-            strategy=strategy_token,
-            interval=config.get("interval", "1"),
-        ),
-        "show_in_open_orders": True,
-        "seen_order": False,
-        "status": "running",
-        "running": True,
+        "order_link_id": (_session_order_link_id(session_id=session_id, symbol=symbol,
+                                                strategy=strategy_token, interval=config.get("interval", "1"))
+                          if broker == "bybit" else f"{session_id}-{symbol}"[:64]),
+        "entry_offset_ticks": config.get("entry_offset_ticks", "0") if strategy_token == "ema" else "0",
+        "poll_seconds": config["poll_seconds"],
+        "lifecycle_version": 1,
+        "status": "starting",
+        "running": False,
         "log_path": str(log_path),
         "started_at": _utc_now_iso(),
     }
-    _upsert_bounce_session(session_row)
+    _refresh_sessions()
+    with _process_lock:
+        rows = _load_bounce_traders()
+        scope = ("broker", "account", "category", "instrument")
+        for row in rows:
+            if not all(row.get(key) == session_row[key] for key in scope):
+                continue
+            state = session_view(row, SESSION_LOG_DIR)
+            if (state["running"] or state["status"] in {"triggered", "uncertain"}
+                    or (state["status"] == "stopped" and state.get("submission_attempted"))
+                    or row.get("id") in _session_processes):
+                raise RuntimeError(f"{symbol} already has a monitoring or unresolved {account} session. Check its broker order.")
+        rows.append(session_row)
+        _save_bounce_traders(rows)
+        try:
+            log_file = log_path.open("x", encoding="utf-8")
+            try:
+                proc = subprocess.Popen(cmd, cwd=str(BASE_DIR), env=env, stdout=log_file,
+                                        stderr=subprocess.STDOUT, text=True)
+            except (OSError, ValueError):
+                log_file.close()
+                raise
+        except (OSError, ValueError) as exc:
+            rows[-1].update(status="failed", running=False, detail=f"Worker launch failed ({type(exc).__name__}).")
+            _save_bounce_traders(rows)
+            raise RuntimeError(f"Could not start the worker for {symbol}. See its session status.") from exc
+        _session_processes[session_id] = proc
+        _session_logs[session_id] = log_file
     return session_id
 
 
@@ -443,21 +430,16 @@ def _start_session(config: Dict[str, str], symbol: str) -> str:
 
 
 def _stop_session(session_id: str) -> bool:
-    stopped = False
     with _process_lock:
-        proc = _session_processes.pop(session_id, None)
-        if proc is not None:
-            if proc.poll() is None:
-                proc.terminate()
-            stopped = True
-        fh = _session_logs.pop(session_id, None)
-        if fh is not None:
-            try:
-                fh.close()
-            except Exception:
-                pass
-    _set_session_stopped(session_id)
-    return stopped
+        proc = _session_processes.get(session_id)
+        if proc is None:
+            return False
+        if proc.poll() is None:
+            proc.terminate()
+            _finish_session(session_id, stopped=True)
+        else:
+            _finish_session(session_id)
+        return True
 
 
 def _stop_all_sessions() -> int:
@@ -486,6 +468,7 @@ def index() -> str:
             "trigger_by": request.form.get("trigger_by", DEFAULT_CONFIG["trigger_by"]).strip(),
             "interval": request.form.get("interval", DEFAULT_CONFIG["interval"]).strip(),
             "poll_seconds": request.form.get("poll_seconds", DEFAULT_CONFIG["poll_seconds"]).strip(),
+            "entry_offset_ticks": request.form.get("entry_offset_ticks", "0").strip(),
             "ema_len": request.form.get("ema_len", DEFAULT_CONFIG["ema_len"]).strip(),
             "vwap_anchor": request.form.get("vwap_anchor", DEFAULT_CONFIG["vwap_anchor"]).strip(),
             "risk_mode": request.form.get("risk_mode", DEFAULT_CONFIG["risk_mode"]).strip(),
@@ -506,7 +489,10 @@ def index() -> str:
         _save_config(config)
 
         if action == "arm":
-            if config["risk_mode"] == "fixed_aud":
+            if config["strategy"].upper() == "EMA" and (not config["entry_offset_ticks"].isascii()
+                    or not config["entry_offset_ticks"].isdigit() or len(config["entry_offset_ticks"]) > 9):
+                error = "Entry Offset must be a nonnegative whole number of native ticks."
+            if not error and config["risk_mode"] == "fixed_aud":
                 if config["market"] != "fx":
                     error = "Fixed Risk (AUD) is available for FX Bounce Trader sessions only."
                 else:
@@ -525,29 +511,26 @@ def index() -> str:
             if not error and not symbols:
                 error = "Please provide at least one valid symbol/instrument."
             if not error:
-                started = 0
+                submitted = []
                 for symbol in symbols:
                     try:
-                        _start_session(config, symbol)
+                        submitted.append(_start_session(config, symbol))
                     except RuntimeError as exc:
                         error = str(exc)
                         break
-                    started += 1
-                if not error:
-                    message = f"Started {started} bounce trader session(s)."
+                if submitted:
+                    message = f"ARM requested for {len(submitted)} session(s). Check the worker status below."
         elif action == "stop":
             stopped = _stop_all_sessions()
             message = f"Stopped {stopped} running session(s)."
         else:
             message = "Configuration saved."
 
-    running_sessions = _running_sessions()
-    running = len(running_sessions) > 0
+    sessions = _session_views()
     return render_template_string(
         FORM_HTML,
         config=config,
-        running=running,
-        running_sessions=running_sessions,
+        sessions=sessions,
         error=error,
         message=message,
         app_root=APP_BASE_PATH,
@@ -563,10 +546,12 @@ def stop_session(session_id: str):
 @APP.route("/status")
 def status() -> Dict[str, object]:
     config = _load_config()
-    sessions = _running_sessions()
+    activity = _session_views()
+    sessions = [row for row in activity if row["running"]]
     return {
-        "running": bool(sessions),
-        "running_count": len(sessions),
+        "running": any(row["monitoring"] for row in sessions),
+        "running_count": sum(bool(row["monitoring"]) for row in sessions),
+        "activity": activity[:12],
         "sessions": sessions,
         "market": config.get("market", "crypto"),
         "account_mode": config.get("account_mode", "demo"),
@@ -618,6 +603,12 @@ FORM_HTML = """
       <div class="muted" id="preview-canonical-symbol"></div>
       {% if error %}<div class="notice error">{{ error }}</div>{% endif %}
       {% if message %}<div class="notice ok">{{ message }}</div>{% endif %}
+
+      <table id="bounce-session-status" aria-label="Bounce Trader session status">
+        <thead><tr><th>Instrument</th><th>Account</th><th>Status</th><th>Details</th></tr></thead>
+        <tbody>{% for row in sessions[:12] %}<tr><td>{{ row.instrument }}</td><td>{{ row.account }}</td>
+        <td>{{ row.status }}</td><td>{{ row.detail or '' }}</td></tr>{% endfor %}</tbody>
+      </table>
 
       <form method="post">
         <div class="grid">
@@ -685,6 +676,11 @@ FORM_HTML = """
             EMA Length
             <input name="ema_len" id="ema_len" value="{{ config.ema_len }}" />
           </label>
+          <label id="entry_offset_wrap">
+            Entry Offset (native ticks)
+            <input name="entry_offset_ticks" type="number" min="0" max="999999999" step="1" value="{{ config.entry_offset_ticks }}" />
+            <small>Distance from the EMA on the approaching side. Zero uses the EMA.</small>
+          </label>
           <label id="vwap_anchor_wrap">
             VWAP Anchor
             <select name="vwap_anchor" id="vwap_anchor">
@@ -732,10 +728,12 @@ FORM_HTML = """
             <label>
               Min Amend Ticks
               <input name="min_amend_ticks" value="{{ config.min_amend_ticks }}" />
+              <small>Minimum trigger movement before amending the order.</small>
             </label>
             <label>
               Min Gap Ticks
               <input name="min_gap_ticks" value="{{ config.min_gap_ticks }}" />
+              <small>Minimum separation between current price and the desired trigger.</small>
             </label>
           </div>
         </details>
@@ -826,6 +824,8 @@ FORM_HTML = """
 
           const emaLenWrap = document.getElementById('ema_len_wrap');
           const vwapAnchorWrap = document.getElementById('vwap_anchor_wrap');
+          const offsetWrap = document.getElementById('entry_offset_wrap');
+          if (offsetWrap) offsetWrap.style.display = strat === 'EMA' ? '' : 'none';
           if (emaLenWrap) emaLenWrap.style.display = (strat === 'EMA') ? '' : 'none';
           if (vwapAnchorWrap) vwapAnchorWrap.style.display = (strat === 'VWAP') ? '' : 'none';
 
@@ -846,6 +846,26 @@ FORM_HTML = """
         categorySelect?.addEventListener('change', schedulePreview);
         syncVisibility();
         schedulePreview();
+        async function refreshSessions() {
+          try {
+            const response = await fetch(appApiPath('/status'), {cache: 'no-store'});
+            if (!response.ok) return;
+            const {activity} = await response.json();
+            const body = document.querySelector('#bounce-session-status tbody');
+            body.replaceChildren(...activity.map(session => {
+              const row = document.createElement('tr');
+              for (const key of ['instrument', 'account', 'status', 'detail']) {
+                row.insertCell().textContent = session[key] || '';
+              }
+              return row;
+            }));
+          } catch (err) {
+            console.warn('Bounce session status unavailable', err);
+          } finally {
+            window.setTimeout(refreshSessions, 2500);
+          }
+        }
+        window.setTimeout(refreshSessions, 2500);
       </script>
     </div>
   </body>
