@@ -11367,6 +11367,10 @@ def _group_bybit_execution_history_rows_into_completed_trades(records: List[Dict
                 close_dt = _parse_iso_datetime(close_ts)
                 dur = _round_trade_duration_seconds((close_dt - open_dt).total_seconds()) if open_dt and close_dt else 1
                 net = gross - fees - funding_cost
+                opening_order_ids = sorted({str((leg.get("raw_refs") or {}).get("orderId") or "")
+                                            for leg in seg if str(leg.get("side", "")).casefold() == open_side.casefold()})
+                if "" in opening_order_ids:
+                    opening_order_ids = []  # Incomplete opening provenance cannot classify a grouped trade.
                 trades.append({
                     "id": f"bybit:{mode}:trade:{symbol}:{digest}", "row_type": "trade", "asset_class": "crypto", "account": account_label, "account_label": account_label,
                     "symbol": symbol, "side": open_side, "qty": closed, "entry_price": (entry_notional / open_qty) if open_qty else None, "exit_price": (exit_notional / close_qty) if close_qty else None,
@@ -11381,7 +11385,7 @@ def _group_bybit_execution_history_rows_into_completed_trades(records: List[Dict
                              "exec_id": (s.get("raw_refs") or {}).get("execId"),
                              "type": s.get("filled_type"), "currency": s.get("currency")}
                             for s in [*seg, *funding_seg]]},
-                    "raw_refs": {"source_file": source_path, "source_rows": src_rows, "order_ids": sorted({str(((s.get("raw_refs") or {}).get("orderId") or "")).strip() for s in seg if str(((s.get("raw_refs") or {}).get("orderId") or "")).strip()}), "exec_ids": exec_ids, "funding_exec_ids": funding_ids, "execution_count": len(seg), "funding_row_count": len(funding_seg), "parser": "bybit_execution_history_grouped"}
+                    "raw_refs": {"source_file": source_path, "source_rows": src_rows, "order_ids": sorted({str(((s.get("raw_refs") or {}).get("orderId") or "")).strip() for s in seg if str(((s.get("raw_refs") or {}).get("orderId") or "")).strip()}), "opening_order_ids": opening_order_ids, "exec_ids": exec_ids, "funding_exec_ids": funding_ids, "execution_count": len(seg), "funding_row_count": len(funding_seg), "parser": "bybit_execution_history_grouped"}
                 })
                 seg = []; funding_seg = []; pos = 0.0
         if seg:
@@ -23687,6 +23691,59 @@ def _classification_for_journal(row):
     return matches[0] if len(matches) == 1 else None
 
 
+def _bounce_test_context_for_journal(row):
+    """Resolve explicit Bounce intent through native execution identity, never account type or time alone."""
+    if APP_PROFILE != "local":
+        return None
+    from shared.bounce_sessions import session_view
+    from tools.master_journal_workbook import _trade_folder_identity
+
+    refs = row.get("raw_refs") if isinstance(row.get("raw_refs"), dict) else {}
+    scope, identities = _trade_folder_identity(row)
+    parent = str(row.get("parent_order_link_id") or refs.get("parentOrderLinkId") or
+                 refs.get("parent_order_link_id") or "").strip()
+    if parent:
+        identities.add(f"link:{parent}")
+    if scope[0] not in {"bybit", "oanda"} or scope[1] not in {"demo", "live"} or not identities:
+        return None
+    opened = {str(order) for order in (refs.get("opening_order_ids") or ()) if order}
+    if refs.get("opening_order_id"):
+        opened.add(str(refs["opening_order_id"]))
+    if row.get("source") == "bybit_execution_history_grouped" and not opened:
+        return None
+    side = _normalize_side_for_comparison(row.get("side"))
+    log_dir = BOUNCE_TRADERS_PATH.parent / "bounce_trader_session_logs"
+    matches = []
+    for saved in _load_bounce_traders():
+        if type(saved.get("is_test_trade")) is not bool:
+            continue
+        if (saved.get("broker"), saved.get("account"), saved.get("category"), saved.get("instrument")) != (
+                scope[0], scope[1], scope[3], scope[4]) or _normalize_side_for_comparison(saved.get("side")) != side:
+            continue
+        session = session_view(saved, log_dir)
+        if not session.get("submission_attempted"):
+            continue
+        context = {k: session[k] for k in ("broker", "account", "category", "instrument", "side", "is_test_trade",
+                                            "account_id", "order_id", "order_link_id", "trade_id") if k in session}
+        candidate_scope, candidate_ids = _trade_folder_identity(context)
+        if candidate_scope != scope or not identities.intersection(candidate_ids):
+            continue
+        if opened and opened != {str(context.get("order_id") or "")}:
+            continue
+        if scope[0] == "bybit":
+            native_id = str(context.get("order_id") or "")
+            direct = str(row.get("order_id") or refs.get("orderId") or refs.get("orderID") or "")
+            # A conflicting direct ID cannot be used with the same plain link.
+            # A proven opening or explicit parent link may accompany a closing ID.
+            if native_id and direct and direct != native_id and not opened:
+                linked = parent and parent == context.get("order_link_id")
+                grouped = native_id in {str(v) for v in (refs.get("order_ids") or [])}
+                if not linked and not grouped:
+                    continue
+        matches.append(dict(context, bounce_session_id=session["id"]))
+    return matches[0] if len(matches) == 1 else None
+
+
 def _apply_journal_classification(row):
     context = _classification_for_journal(row)
     overlay = context.get("classification_overrides") if context else None
@@ -23694,7 +23751,18 @@ def _apply_journal_classification(row):
     if not isinstance(overlay, dict):
         overlay = {}
     if not overlay and not proven_pepperstone:
-        return row
+        metrics = row.get("metrics") or {}
+        if (_normalize_test_trade_flag(row.get("is_test_trade")) is not None
+                or _normalize_test_trade_flag(metrics.get("is_test_trade")) is not None
+                or "is_test_trade" in (row.get("manual_override_fields") or ())
+                or "is_test_trade" in (row.get("manual_overrides") or {})):
+            return row
+        bounce = _bounce_test_context_for_journal(row)
+        if bounce is None:
+            return row
+        test = bounce["is_test_trade"]
+        refs = dict(row.get("raw_refs") or {}, bounce_session_id=bounce["bounce_session_id"])
+        return dict(row, is_test_trade=test, metrics=dict(metrics, is_test_trade=test), raw_refs=refs)
     updated = dict(row)
     updated.update(overlay)
     metrics = dict(row.get("metrics") or {})
@@ -24754,6 +24822,7 @@ def _resolve_bybit_closed_pnl_trade_context(
     trade_id: object = None,
     transaction_id: object = None,
     close_time: object = None,
+    category: str = "linear",
     max_lookback_seconds: int = 7 * 24 * 60 * 60,
 ) -> Optional[Dict[str, object]]:
     refs = {
@@ -24787,6 +24856,14 @@ def _resolve_bybit_closed_pnl_trade_context(
     side_norm = _normalize_side_for_comparison(side)
     if not close_ts or not instrument or not side_norm:
         return None
+
+    bounce = _bounce_test_context_for_journal({
+        "broker": "bybit", "account": account, "category": category, "instrument": instrument, "side": side_norm,
+        "order_id": refs["order_id"], "order_link_id": refs["order_link_id"],
+        "parent_order_link_id": refs["parent_order_link_id"], "trade_id": refs["trade_id"],
+    })
+    if bounce is not None:
+        return bounce
 
     candidates: List[Tuple[int, int, Dict[str, object]]] = []
     for ctx in contexts:
@@ -28783,6 +28860,7 @@ async def _sync_bybit_closed_pnl_window(
                 )
                 resolved_ctx = _resolve_bybit_closed_pnl_trade_context(
                     account_mode=mode,
+                    category="linear",
                     symbol=str(entry.get("symbol") or "").strip().upper(),
                     side=resolved_side,
                     order_id=order_id,

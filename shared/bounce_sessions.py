@@ -2,6 +2,7 @@
 from datetime import datetime
 from decimal import Decimal, ROUND_CEILING, ROUND_FLOOR
 import json
+import os
 import re
 import time
 
@@ -26,7 +27,8 @@ def entry_trigger(indicator, offset_ticks, tick, side):
 class WorkerStatus:
     def __init__(self, session_id):
         self.session_id = session_id
-        self.fields = {}
+        test = os.getenv("BOUNCE_TEST_TRADE")
+        self.fields = {"is_test_trade": test == "yes"} if test in {"yes", "no"} else {}
         self.last = 0
 
     def publish(self, state, **fields):
@@ -151,6 +153,14 @@ def publish_rows(sessions, items):
         exact = positions if len(positions) == 1 else orders
         if len(exact) == 1:
             exact[0].update(bounce_session_id=session["id"], display_id=ident)
+            test = session.get("is_test_trade")
+            row = exact[0]
+            refs = row.get("raw_refs") or {}
+            safe_position = (exact is orders or broker == "oanda"
+                             or (refs.get("order_ids_complete") is True
+                                 and set(map(str, refs.get("order_ids") or [])) == {order_id}))
+            if type(test) is bool and safe_position and row.get("is_test_trade") not in ("Yes", "No", True, False):
+                row["is_test_trade"] = "Yes" if test else "No"
             if positions and exact is positions:
                 for order in orders:
                     if state == "filled" or order.get("source_stale") or order.get("source_pending"):
@@ -163,5 +173,6 @@ def publish_rows(sessions, items):
                       "filled": "Filled; awaiting broker position"}[state]
             items.append(dict(id=ident, display_id=ident, bounce_session_id=session["id"], broker=broker.title(),
                               instrument=symbol, account=account, category=category, side=side.title(),
-                              type="Bounce", status=status, current_price=session.get("trigger")))
+                              type="Bounce", status=status, current_price=session.get("trigger"),
+                              is_test_trade={True: "Yes", False: "No"}.get(session.get("is_test_trade"))))
     return items

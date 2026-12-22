@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import atexit
 import json
+import math
 import os
 import subprocess
 import sys
@@ -42,6 +43,7 @@ APP_BASE_PATH = os.getenv("APP_BASE_PATH", "")
 DEFAULT_CONFIG: Dict[str, str] = {
     "market": "crypto",  # crypto|fx
     "account_mode": "demo",
+    "test_trade": "no",
     "symbols": "BTCUSDT",
     "strategy": "EMA",
     "side": "Buy",
@@ -282,6 +284,7 @@ def _build_bybit_env(config: Dict[str, str], *, symbol: str, session_id: str) ->
     env["BOUNCE_POLL_SECONDS"] = config["poll_seconds"]
     env["BOUNCE_SYMBOLS"] = symbol
     env["BOUNCE_SESSION_ID"] = session_id
+    env["BOUNCE_TEST_TRADE"] = config.get("test_trade", "no")
     env["BOUNCE_STRATEGIES"] = "ema" if (config.get("strategy") or "EMA").upper() == "EMA" else "vwap"
     env["BOUNCE_SIDE"] = (config.get("side") or "Buy").strip().title()
     env["EMA_LEN"] = config["ema_len"]
@@ -307,6 +310,7 @@ def _build_oanda_env(config: Dict[str, str], *, instrument: str, session_id: str
     env["BOUNCE_POLL_SECONDS"] = config["poll_seconds"]
     env["BOUNCE_SYMBOLS"] = instrument
     env["BOUNCE_SESSION_ID"] = session_id
+    env["BOUNCE_TEST_TRADE"] = config.get("test_trade", "no")
     env["BOUNCE_STRATEGIES"] = "ema" if (config.get("strategy") or "EMA").upper() == "EMA" else "vwap"
     env["BOUNCE_SIDE"] = (config.get("side") or "Buy").strip().title()
     env["EMA_LEN"] = config["ema_len"]
@@ -383,6 +387,7 @@ def _spawn_session(
         "order_link_id": (_session_order_link_id(session_id=session_id, symbol=symbol,
                                                 strategy=strategy_token, interval=config.get("interval", "1"))
                           if broker == "bybit" else f"{session_id}-{symbol}"[:64]),
+        "is_test_trade": config.get("test_trade") == "yes",
         "entry_offset_ticks": config.get("entry_offset_ticks", "0") if strategy_token == "ema" else "0",
         "poll_seconds": config["poll_seconds"],
         "lifecycle_version": 1,
@@ -461,6 +466,7 @@ def index() -> str:
         config = {
             "market": request.form.get("market", DEFAULT_CONFIG["market"]).strip().lower(),
             "account_mode": request.form.get("account_mode", "demo"),
+            "test_trade": request.form.get("test_trade", "no"),
             "symbols": request.form.get("symbols", DEFAULT_CONFIG["symbols"]).strip(),
             "strategy": request.form.get("strategy", DEFAULT_CONFIG["strategy"]).strip(),
             "side": request.form.get("side", DEFAULT_CONFIG["side"]).strip(),
@@ -489,7 +495,15 @@ def index() -> str:
         _save_config(config)
 
         if action == "arm":
-            if config["strategy"].upper() == "EMA" and (not config["entry_offset_ticks"].isascii()
+            try:
+                seconds = float(config["poll_seconds"])
+                if not math.isfinite(seconds) or seconds < 1:
+                    raise ValueError
+            except ValueError:
+                error = "Poll Seconds must be a finite number of at least 1."
+            if config["test_trade"] not in {"yes", "no"}:
+                error = "Select Yes or No for Test."
+            if not error and config["strategy"].upper() == "EMA" and (not config["entry_offset_ticks"].isascii()
                     or not config["entry_offset_ticks"].isdigit() or len(config["entry_offset_ticks"]) > 9):
                 error = "Entry Offset must be a nonnegative whole number of native ticks."
             if not error and config["risk_mode"] == "fixed_aud":
@@ -627,6 +641,13 @@ FORM_HTML = """
             </select>
           </label>
           <label>
+            Test
+            <select name="test_trade" id="bounce-test-trade">
+              <option value="no" {% if config.test_trade != "yes" %}selected{% endif %}>No</option>
+              <option value="yes" {% if config.test_trade == "yes" %}selected{% endif %}>Yes</option>
+            </select>
+          </label>
+          <label>
             Symbols / Instruments (comma separated)
             <input name="symbols" value="{{ config.symbols }}" />
           </label>
@@ -670,7 +691,7 @@ FORM_HTML = """
           </label>
           <label>
             Poll Seconds
-            <input name="poll_seconds" value="{{ config.poll_seconds }}" />
+            <input name="poll_seconds" type="number" min="1" step="any" value="{{ config.poll_seconds }}" />
           </label>
           <label id="ema_len_wrap">
             EMA Length

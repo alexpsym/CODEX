@@ -171,14 +171,53 @@ def _sign_v5(timestamp_ms: str, api_key: str, api_secret: str, body_or_query: st
     return hmac.new(api_secret.encode(), payload.encode(), hashlib.sha256).hexdigest()
 
 
+class BrokerRequestError(RuntimeError):
+    def __init__(self, message, *, retry_after=None):
+        super().__init__(message)
+        self.retry_after = retry_after
+
+
+def _broker_json(response, endpoint, *, read):
+    """Report status and numeric codes without logging arbitrary broker payloads."""
+    status = response.status_code
+    if status == 403 and "access too frequent" in response.text.lower():
+        raise BrokerRequestError(f"{endpoint}: Bybit IP rate limit. Wait at least 10 minutes before arming again.")
+    try:
+        payload = response.json()
+        raw = payload.get("retCode") if isinstance(payload, dict) else None
+        code = int(raw) if isinstance(raw, (int, str)) and str(raw).lstrip("-").isdigit() else None
+    except (ValueError, TypeError):
+        payload, code = None, None
+    if response.ok and code == 0:
+        return payload
+    limited = status == 429 or code in {429, 10006}
+    recoverable = limited or status in {408, 425, 500, 502, 503, 504} or code in {10000, 10016} or (response.ok and code is None)
+    pause = 2 if limited else 1
+    if limited:
+        try:
+            pause = max(pause, float(response.headers.get("Retry-After", 0)),
+                        int(response.headers.get("X-Bapi-Limit-Reset-Timestamp", 0)) / 1000 - time.time())
+        except (ValueError, OverflowError):
+            pass
+        if pause > 30:
+            raise BrokerRequestError(f"{endpoint}: Bybit rate limit exceeds the worker retry window. Check API usage.")
+    guidance = ("Rate limited; check aggregate API use." if limited else
+                "Check Demo API credentials, clock and permissions." if status in {401,403} or code in {10002,10003,10004,10005,10007,10010}
+                else "Check Bybit connectivity and market/account settings.")
+    raise BrokerRequestError(f"{endpoint}: HTTP {status}, Bybit code {code if code is not None else 'unavailable'}. {guidance}",
+                             retry_after=pause if read and recoverable else None)
+
+
+def _read_response(url, path, *, params=None, headers=None, timeout=10):
+    try:
+        response = session.get(url, params=params, headers=headers, timeout=timeout)
+    except (requests.Timeout, requests.ConnectionError):
+        raise BrokerRequestError(f"{path}: connection unavailable or timed out.", retry_after=1) from None
+    return _broker_json(response, path, read=True)
+
+
 def _public_get(path: str, params: Optional[dict] = None, timeout: float = 10.0) -> dict:
-    url = f"{BASE_URL}{path}"
-    r = session.get(url, params=params or {}, timeout=timeout)
-    r.raise_for_status()
-    j = r.json()
-    if j.get("retCode") not in (0, "0", None):
-        raise RuntimeError(f"Bybit error {j.get('retCode')}: {j.get('retMsg')}")
-    return j
+    return _read_response(f"{BASE_URL}{path}", path, params=params or {}, timeout=timeout)
 
 
 def _signed_post(path: str, body: dict, timeout: float = 10.0) -> dict:
@@ -194,12 +233,11 @@ def _signed_post(path: str, body: dict, timeout: float = 10.0) -> dict:
         "X-BAPI-SIGN-TYPE": "2",
         "Content-Type": "application/json",
     }
-    r = session.post(url, headers=headers, data=body_json, timeout=timeout)
-    r.raise_for_status()
-    j = r.json()
-    if j.get("retCode") not in (0, "0", None):
-        raise RuntimeError(f"Bybit error {j.get('retCode')}: {j.get('retMsg')}")
-    return j
+    try:
+        response = session.post(url, headers=headers, data=body_json, timeout=timeout)
+    except requests.RequestException:
+        raise BrokerRequestError(f"{path}: submission outcome unconfirmed. Check the existing order link before rearming.") from None
+    return _broker_json(response, path, read=False)
 
 
 # -----------------------------
@@ -270,7 +308,7 @@ def _normalize_runtime_symbols(raw_symbols: List[str]) -> List[str]:
         )
         symbol = str((resolved or {}).get("resolved_symbol") or "").strip().upper()
         if not symbol:
-            raise SystemExit(f"Unable to resolve Bybit symbol '{raw}' for category '{CATEGORY}'.")
+            raise BrokerRequestError(f"Unable to resolve Bybit symbol '{raw}' for category '{CATEGORY}'.")
         if symbol in seen:
             continue
         seen.add(symbol)
@@ -317,17 +355,33 @@ def _get_last_price(symbol: str) -> float:
     j = _public_get("/v5/market/tickers", params={"category": CATEGORY, "symbol": symbol}, timeout=10)
     lst = ((j.get("result") or {}).get("list") or [])
     if not lst:
-        raise RuntimeError(f"No tickers for {CATEGORY}:{symbol}")
+        raise BrokerRequestError(f"No ticker returned for {CATEGORY}:{symbol}.", retry_after=1)
     field = {"LastPrice": "lastPrice", "MarkPrice": "markPrice", "IndexPrice": "indexPrice"}.get(TRIGGER_BY)
     tick = lst[0]
-    if not field or tick.get("symbol") != symbol:
-        raise RuntimeError(f"Unavailable {TRIGGER_BY} quote for {symbol}")
-    if not 0 <= time.time() - int(j.get("time") or 0) / 1000 <= 15:
-        raise RuntimeError(f"Stale {TRIGGER_BY} quote for {symbol}")
-    last = float(tick.get(field) or 0.0)
+    if not field:
+        raise BrokerRequestError("Invalid trigger source. Select LastPrice, MarkPrice or IndexPrice.")
+    if tick.get("symbol") != symbol:
+        raise BrokerRequestError(f"Bybit ticker did not match {symbol}.", retry_after=1)
+    _fresh_exchange_time(j, f"{TRIGGER_BY} quote for {symbol}")
+    try:
+        last = float(tick.get(field) or 0.0)
+    except (ValueError, TypeError, OverflowError):
+        last = 0.0
     if not math.isfinite(last) or last <= 0:
-        raise RuntimeError(f"Bad {TRIGGER_BY} quote for {symbol}")
+        raise BrokerRequestError(f"Unavailable {TRIGGER_BY} quote for {symbol}.", retry_after=1)
     return last
+
+
+def _fresh_exchange_time(payload, description):
+    try:
+        stamp = int(payload.get("time") or 0) / 1000
+    except (ValueError, TypeError, OverflowError):
+        stamp = 0
+    age = time.time() - stamp
+    # Admit ordinary exchange/local skew while keeping stale and future data fenced.
+    if not -3 <= age <= 15:
+        raise BrokerRequestError(f"Stale {description} or clock skew exceeds 3 seconds.", retry_after=1)
+    return stamp
 
 
 def _parse_candles(raw: list) -> List[dict]:
@@ -367,8 +421,9 @@ def _get_klines(symbol: str, *, end_ms: Optional[int] = None, limit: int = KLINE
     out.sort(key=lambda x: x["ts"])
     if end_ms is None and out:
         span = int(INTERVAL) * 60 if INTERVAL.isdecimal() else {"D": 86400, "W": 604800, "M": 2678400}[INTERVAL]
-        if not 0 <= time.time() - out[-1]["ts"] / 1000 <= span + 30:
-            raise RuntimeError(f"Stale indicator candles for {symbol}")
+        exchange_now = _fresh_exchange_time(j, f"candle response for {symbol}")
+        if not 0 <= exchange_now - out[-1]["ts"] / 1000 <= span + 30:
+            raise BrokerRequestError(f"Stale indicator candles for {symbol}.", retry_after=1)
     return out
 
 
@@ -533,7 +588,7 @@ def _place_or_amend_conditional_market(
         )
         amended_order_id = str((amend_result or {}).get("orderId") or "")
         if amended_order_id != tracked_order_id:
-            raise RuntimeError("ambiguous Bybit amend response: missing orderId")
+            raise BrokerRequestError("Bybit amend acknowledgement did not confirm the owned order ID. Reconcile the existing order.")
         print(f"[AMEND] {symbol} {order_link_id} trigger={trigger_price}")
         return amended_order_id
 
@@ -559,7 +614,7 @@ def _place_or_amend_conditional_market(
     create_result = create_resp.get("result") if isinstance(create_resp, dict) else {}
     created_order_id = str((create_result or {}).get("orderId") or "")
     if not created_order_id:
-        raise RuntimeError("ambiguous Bybit create response: missing orderId")
+        raise BrokerRequestError("Bybit create acknowledgement lacked an order ID. Reconcile by the existing order link.")
     cache_bybit_demo_tpsl_request(
         order_id=created_order_id,
         order_link_id=order_link_id,
@@ -615,12 +670,7 @@ def _signed_get(path: str, params: dict, timeout: float = 10.0) -> dict:
         "X-BAPI-SIGN-TYPE": "2",
     }
     url = f"{BASE_URL}{path}?{query}"
-    r = session.get(url, headers=headers, timeout=timeout)
-    r.raise_for_status()
-    j = r.json()
-    if j.get("retCode") not in (0, "0", None):
-        raise RuntimeError(f"Bybit error {j.get('retCode')}: {j.get('retMsg')}")
-    return j
+    return _read_response(url, path, headers=headers, timeout=timeout)
 
 
 _balance_cache: Tuple[float, float] = (0.0, 0.0)
@@ -665,6 +715,8 @@ def _advance_tracked_entry(symbol: str, tracked: dict, reporter=None) -> str:
         return tracked["terminal"]
     try:
         state, row = _tracked_order_state(symbol, tracked["link"], tracked["id"])
+    except BrokerRequestError:
+        raise
     except (RuntimeError, ValueError, requests.RequestException):
         state, row = "unknown", None
     if state in {"unknown", "triggered"} or (state == "armed" and tracked.get("was_triggered")):
@@ -749,7 +801,7 @@ def _get_account_balance() -> float:
                 bal = float(raw)
                 _balance_cache = (now, bal)
                 return bal
-    raise RuntimeError(f"Wallet balance missing for {ACCOUNT_ASSET} ({ACCOUNT_TYPE}).")
+    raise BrokerRequestError(f"No {ACCOUNT_ASSET} balance was returned for {ACCOUNT_TYPE}. Check the selected account and funding.")
 
 
 def _risk_qty(
@@ -1036,40 +1088,45 @@ def main() -> None:
     if not API_KEY or not API_SECRET:
         reporter.publish("failed", detail="Bybit credentials are unavailable for the selected account.")
         return
-    symbols = _normalize_runtime_symbols(SYMBOLS)
+    if not math.isfinite(POLL_SECONDS) or POLL_SECONDS < 1:
+        reporter.publish("failed", detail="Poll Seconds must be a finite number of at least one second.")
+        return
     print(f"MODE={MODE} BASE={BASE_URL} CATEGORY={CATEGORY} INTERVAL={INTERVAL} TRIGGER_BY={TRIGGER_BY}")
-    print(f"SYMBOLS={symbols}")
+    print(f"SYMBOLS={SYMBOLS}")
     print(f"STRATEGIES={STRATEGIES}")
     print(f"POLL_SECONDS={POLL_SECONDS} EMA_LEN={EMA_LEN} VWAP_ANCHOR={VWAP_ANCHOR} SIDE={BOUNCE_SIDE} SESSION_ID={SESSION_ID or 'n/a'}")
-    print(f"RR_RATIO={RR_RATIO} SL_TICKS={SL_TICKS} RISK_MODE={RISK_MODE} RISK_PCT={RISK_PCT} BALANCE={ACCOUNT_BALANCE_RAW}")
+    print(f"RR_RATIO={RR_RATIO} SL_TICKS={SL_TICKS} RISK_MODE={RISK_MODE} RISK_PCT={RISK_PCT}")
 
-    # warm cache
-    for sym in symbols:
-        _get_instrument_filters(sym)
-
-    active_symbols = list(symbols)
-    tracked_orders: Dict[str, Dict[str, str]] = {}
-
+    active_symbols = None
+    tracked_orders: Dict[str, dict] = {}
+    consecutive_read_errors = 0
+    stage = "startup"
     while True:
         try:
+            if active_symbols is None:
+                active_symbols = _normalize_runtime_symbols(SYMBOLS)
             for sym in list(active_symbols):
                 tracked = tracked_orders.get(sym)
                 if tracked:
+                    stage = "order reconciliation"
                     state = _advance_tracked_entry(sym, tracked, reporter)
                     if state == "wait":
                         continue
                     if state != "armed":
                         return
 
+                stage = "instrument price grid"
                 filters = _get_instrument_filters(sym)
                 tick = filters.tick_size
 
+                stage = "selected market quote"
                 last = _get_last_price(sym)
 
                 for strat in STRATEGIES:
                     if tracked and strat != tracked["strategy"]:
                         continue
                     key = f"{sym}:{strat}"
+                    stage = "indicator candles"
                     desired = _desired_trigger_for_strategy(sym, strat)
                     if not desired:
                         reporter.publish("armed" if tracked else "monitoring", detail="Waiting for sufficient indicator candles.")
@@ -1088,6 +1145,7 @@ def main() -> None:
                         continue
 
                     fee_rate = _fee_rate_for_category(CATEGORY)
+                    stage = "risk sizing"
                     risk_qty = _risk_qty(
                         entry=trigger,
                         side=side,
@@ -1143,6 +1201,7 @@ def main() -> None:
                     _last_order_link_by_symbol[sym] = order_link_id
 
                     try:
+                        stage = "conditional order"
                         order_id = _place_or_amend_conditional_market(
                             symbol=sym, side=side, qty=qty, trigger_price=trigger, trigger_direction=trig_dir,
                             tp=tp, sl=sl, order_link_id=order_link_id, tracked_order_id=tracked["id"] if tracked else None,
@@ -1169,8 +1228,22 @@ def main() -> None:
                 print("No active instruments remaining (all triggered). Exiting.")
                 return
 
+            consecutive_read_errors = 0
             time.sleep(POLL_SECONDS)
 
+        except BrokerRequestError as exc:
+            submitted = bool(reporter.fields.get("submission_attempted"))
+            consecutive_read_errors += 1
+            if reporter.fields.get("state") == "filled":
+                reporter.publish("filled", detail=f"Post-fill verification: {exc}")
+                return
+            if exc.retry_after is None or consecutive_read_errors > 5:
+                reporter.publish("uncertain" if submitted else "failed",
+                                 detail=f"{exc}" + (" Read retry window exhausted." if exc.retry_after is not None else ""))
+                return
+            reporter.publish("reconciling" if submitted else "monitoring",
+                             detail=f"{exc} Retrying read only ({consecutive_read_errors}/5).")
+            time.sleep(max(POLL_SECONDS, exc.retry_after, min(16, 2 ** (consecutive_read_errors - 1))))
         except KeyboardInterrupt:
             print("Stopped.")
             return
@@ -1179,8 +1252,11 @@ def main() -> None:
                 reporter.publish("filled", detail="Filled; post-fill protection update could not be verified.")
             else:
                 reporter.publish("uncertain" if reporter.fields.get("submission_attempted") else "failed",
-                                 detail=f"Worker could not continue ({type(exc).__name__}). Check market data and the session log.")
-            print(f"[ONE_SHOT_TERMINAL] broker=bybit instrument={','.join(active_symbols)} session={SESSION_ID or 'n/a'} order=unknown state=uncertain error={type(exc).__name__}")
+                                 detail=f"{stage.capitalize()} failed ({type(exc).__name__}). Check that stage in the session log.")
+            state = reporter.fields.get("state", "failed")
+            print(f"[ONE_SHOT_TERMINAL] broker=bybit instrument={','.join(active_symbols or SYMBOLS)} "
+                  f"session={SESSION_ID or 'n/a'} order={reporter.fields.get('order_id') or 'unknown'} "
+                  f"state={state} error={type(exc).__name__}")
             return
 
 
