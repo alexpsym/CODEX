@@ -24,6 +24,34 @@ def entry_trigger(indicator, offset_ticks, tick, side):
     return float(price)
 
 
+def entry_approach(quote, indicator, trigger, tick, *, rising, source):
+    """A valid grid price must be strictly beyond the current executable quote."""
+    current, desired = Decimal(str(quote)), Decimal(str(trigger))
+    gap = desired - current if rising else current - desired
+    return dict(source=source, quote=float(current), indicator=float(indicator), desired=float(desired),
+                tick=float(tick), distance=float(gap))
+
+
+def entry_wait_detail(check, *, armed):
+    distance = check["distance"]
+    if distance > 0:
+        return ""
+    if armed:
+        return ("Desired trigger has already been crossed. Keeping the confirmed order." if distance < 0 else
+                "Selected quote is at the desired trigger. Keeping the confirmed order.")
+    return ("Trigger already crossed before arming. Waiting for a fresh approach." if distance < 0 else
+            "Selected quote is at the trigger. Waiting for price on the approaching side.")
+
+
+def _approach_summary(check, confirmed):
+    if not check:
+        return ""
+    summary = (f"{check['source']} {check['quote']:.12g} | Indicator {check['indicator']:.10g} | "
+               f"Desired {check['desired']:.10g} | Approach distance {check['distance']:.10g} "
+               f"(requires positive distance, grid {check['tick']:.10g})")
+    return summary if confirmed is None else f"{summary} | Confirmed {confirmed:.10g}"
+
+
 class WorkerStatus:
     def __init__(self, session_id):
         self.session_id = session_id
@@ -34,7 +62,8 @@ class WorkerStatus:
     def publish(self, state, **fields):
         record = dict(self.fields, state=state, **fields)
         now = time.time()
-        if self.session_id and (record != self.fields or now - self.last >= 12):
+        changed = any(record[key] != self.fields.get(key) for key in fields.keys() | {"state"} if key != "approach")
+        if self.session_id and (changed or now - self.last >= 12):
             print(_EVENT + json.dumps(dict(record, session=self.session_id, at=now), allow_nan=False), flush=True)
             self.last = now
         self.fields = record
@@ -95,7 +124,8 @@ def session_view(session, log_dir, *, now=None):
     if stored == "stopped":
         return dict(session, running=False, monitoring=False)
     state = event.get("state", "starting")
-    for key in ("detail", "account_id", "order_id", "trade_id", "trigger", "indicator", "submission_attempted"):
+    for key in ("detail", "account_id", "order_id", "trade_id", "trigger", "indicator", "submission_attempted",
+                "approach", "confirmed_trigger"):
         if key in event:
             session[key] = event[key]
     if state in ACTIVE:
@@ -108,6 +138,9 @@ def session_view(session, log_dir, *, now=None):
         if not fresh or (not event and stored != "starting"):
             state = "uncertain" if session.get("submission_attempted") else "failed"
             session["detail"] = "Worker heartbeat unavailable. Check the worker log and broker orders."
+    if event.get("approach") and state in ACTIVE:
+        summary = _approach_summary(event["approach"], event.get("confirmed_trigger"))
+        session["detail"] = " ".join(filter(None, (session.get("detail"), summary)))
     transition = state in {"triggered", "filled"} and bool(event) and at - event["at"] <= 60
     return dict(session, status=state, running=state in ACTIVE, monitoring=state in {"monitoring", "armed"},
                 transition_pending=transition, transition_until=event["at"] + 60 if transition else 0)
@@ -152,7 +185,7 @@ def publish_rows(sessions, items):
                 positions.append(row)
         exact = positions if len(positions) == 1 else orders
         if len(exact) == 1:
-            exact[0].update(bounce_session_id=session["id"], display_id=ident)
+            exact[0].update(bounce_session_id=session["id"], display_id=ident, bounce_detail=session.get("detail"))
             test = session.get("is_test_trade")
             row = exact[0]
             refs = row.get("raw_refs") or {}
@@ -171,8 +204,15 @@ def publish_rows(sessions, items):
                       "submitting": "Bounce waiting for acknowledgement", "armed": "Bounce waiting for broker row",
                       "reconciling": "Bounce waiting for broker status", "uncertain": "Bounce waiting for verification", "triggered": "Triggered; awaiting fill",
                       "filled": "Filled; awaiting broker position"}[state]
+            approach = session.get("approach") or {}
+            if state == "monitoring" and "distance" in approach:
+                if approach["distance"] < 0:
+                    status = "Bounce waiting for a fresh approach"
+                elif approach["distance"] == 0:
+                    status = "Bounce waiting for price off trigger"
             items.append(dict(id=ident, display_id=ident, bounce_session_id=session["id"], broker=broker.title(),
                               instrument=symbol, account=account, category=category, side=side.title(),
-                              type="Bounce", status=status, current_price=session.get("trigger"),
+                              type="Bounce", status=status, current_price=approach.get("quote", session.get("trigger")),
+                              order_price=session.get("confirmed_trigger"), bounce_detail=session.get("detail"),
                               is_test_trade={True: "Yes", False: "No"}.get(session.get("is_test_trade"))))
     return items

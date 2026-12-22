@@ -11,7 +11,7 @@ from typing import Dict, List, Optional
 import requests
 
 from shared import oanda_api, oanda_risk
-from shared.bounce_sessions import WorkerStatus, entry_trigger
+from shared.bounce_sessions import WorkerStatus, entry_approach, entry_trigger, entry_wait_detail
 
 MODE = (os.getenv("OANDA_MODE") or "demo").strip().lower()
 INSTRUMENT = (os.getenv("BOUNCE_OANDA_INSTRUMENT") or os.getenv("BOUNCE_SYMBOLS") or "EUR_USD").strip().upper().replace("/", "_")
@@ -27,7 +27,6 @@ RR_RATIO = float(os.getenv("BOUNCE_RR_RATIO", "0") or 0)
 SL_TICKS = float(os.getenv("BOUNCE_SL_TICKS", "0") or 0)
 MIN_AMEND_TICKS = float(os.getenv("BOUNCE_MIN_AMEND_TICKS", "1") or 1)
 ENTRY_OFFSET_TICKS = int(os.getenv("BOUNCE_ENTRY_OFFSET_TICKS", "0"))
-MIN_GAP_TICKS = Decimal(os.getenv("BOUNCE_MIN_GAP_TICKS", "2"))
 SESSION_ID = (os.getenv("BOUNCE_SESSION_ID") or "").strip()
 
 
@@ -299,7 +298,9 @@ def _terminal_log(order_id: str, state: str) -> None:
 
 
 class TriggerMoved(RuntimeError):
-    """The desired EMA entry is on the wrong side of the current quote."""
+    def __init__(self, message, approach):
+        super().__init__(message)
+        self.approach = approach
 
 
 def _current_entry_quote(instrument):
@@ -315,7 +316,7 @@ def _current_entry_quote(instrument):
     raise RuntimeError("OANDA executable quote unavailable or stale.")
 
 
-def _place_pending_order(instrument: str, trigger_price: float, *, tracked_id="", reporter=None) -> str:
+def _place_pending_order(instrument: str, trigger_price: float, *, tracked_id="", reporter=None, indicator=None) -> str:
     account_id = _oanda_account_id()
     ema_bounce = reporter is not None and STRATEGY == "ema"
     side = SIDE.lower()
@@ -377,13 +378,17 @@ def _place_pending_order(instrument: str, trigger_price: float, *, tracked_id=""
         order["takeProfitOnFill"] = {"price": _format_price(Decimal(str(tp_price)), display_precision)}
 
     payload = {"order": order}
+    approach = None
     if ema_bounce:
         current = _current_entry_quote(instrument)
-        gap = current - entry if side == "buy" else entry - current
-        if gap <= 0 or gap < tick * MIN_GAP_TICKS:
-            raise TriggerMoved("Desired trigger crossed or inside Min Gap. Check Entry Offset and the executable quote.")
+        approach = entry_approach(current, indicator if indicator is not None else entry,
+                                  entry, tick, rising=side == "sell", source="Ask" if side == "buy" else "Bid")
+        blocked = entry_wait_detail(approach, armed=bool(tracked_id))
+        if blocked:
+            raise TriggerMoved(blocked, approach)
     if reporter:
-        reporter.publish("submitting", detail="Waiting for broker acknowledgement.", submission_attempted=True)
+        reporter.publish("submitting", detail="Waiting for broker acknowledgement.", submission_attempted=True,
+                         approach=approach)
     if tracked_id:
         # Use OANDA's single replace request. Never create after a failed
         # cancellation, uncertain replace, or a concurrently filled order.
@@ -431,16 +436,24 @@ def main() -> None:
                     _terminal_log(tracked_order_id, state)
                     return
                 waiting_since = None
+                confirmed = float(_decimal(existing["price"], "confirmed entry price"))
+                reporter.publish("armed", order_id=tracked_order_id, trigger=confirmed, confirmed_trigger=confirmed,
+                                 detail=reporter.fields.get("detail", "") if reporter.fields.get("state") == "armed" else "")
 
             level = _trigger_price(INSTRUMENT)
             tick = _tick_size(INSTRUMENT)
             trigger = entry_trigger(level, ENTRY_OFFSET_TICKS, tick, SIDE) if STRATEGY == "ema" else level
             if existing is None or not _same(float(existing["price"]), trigger, tick):
-                tracked_order_id = _place_pending_order(INSTRUMENT, trigger, tracked_id=tracked_order_id, reporter=reporter)
-                print(f"[{_iso_now()}] owned pending order {tracked_order_id} trigger={trigger:.5f}")
-            reporter.publish("armed", order_id=tracked_order_id, trigger=trigger, indicator=level, detail="")
+                tracked_order_id = _place_pending_order(INSTRUMENT, trigger, tracked_id=tracked_order_id,
+                                                         reporter=reporter, indicator=level)
+                print(f"[{_iso_now()}] acknowledged pending order {tracked_order_id} requested trigger={trigger:.5f}")
+                reporter.publish("reconciling", order_id=tracked_order_id, indicator=level, trigger=None,
+                                 confirmed_trigger=None,
+                                 detail="Awaiting confirmation of the pending order.")
+            else:
+                reporter.publish("armed", indicator=level, detail="", approach=None)
         except TriggerMoved as exc:
-            reporter.publish("armed" if tracked_order_id else "monitoring", detail=str(exc))
+            reporter.publish("armed" if tracked_order_id else "monitoring", detail=str(exc), approach=exc.approach)
         except Exception as exc:
             state = "uncertain" if reporter.fields.get("submission_attempted") else "failed"
             reporter.publish(state, detail=f"Worker could not continue ({type(exc).__name__}). Check pricing and the session log.")

@@ -122,7 +122,9 @@ def test_bounce_dashboard_mounted_shows_managed_worker(monkeypatch, tmp_path):
         assert "already has" in client.post("/", data={"action":"arm","symbols":"ESPORTSUSDT","entry_offset_ticks":"80"}).get_data(as_text=True)
         reporter = WorkerStatus(launcher["sid"])
         with contextlib.redirect_stdout(launcher["stdout"]):
-            reporter.publish("armed", order_id="native-1", indicator=.00762, trigger=.0077, submission_attempted=True)
+            reporter.publish("armed", order_id="native-1", indicator=.00762, trigger=.0077, submission_attempted=True,
+                             confirmed_trigger=.0077, approach=dict(source="LastPrice", quote=.007701, indicator=.00762,
+                                                                   desired=.0077, tick=.000001, distance=.000001))
         snapshot = client.get("/status").json
         assert snapshot["running"] and snapshot["running_count"] == 1
         monkeypatch.setattr(service, "APP_PROFILE", "local")
@@ -153,7 +155,7 @@ setImmediate(()=>{
   const lines=ids['running-bounce-traders-body'].children;
   assert.equal(lines.length,1);
   assert(lines[0].children.some(td=>td.textContent==='ESPORTSUSDT'));
-  assert(lines[0].children.some(td=>td.textContent==='armed'));
+  assert(lines[0].children.some(td=>td.textContent==='armed' && td.children.some(x=>x.textContent.includes('Confirmed 0.0077'))));
 });
 """
         import os
@@ -250,8 +252,11 @@ def test_bounce_ema_offset_reaches_conditional_request_and_survives_amend(monkey
         expected_sl = Decimal(expected) + (Decimal("-.000250") if side=="Buy" else Decimal(".000250"))
         assert Decimal(create["stopLoss"]) == expected_sl
         assert Decimal(amend["stopLoss"])-Decimal(create["stopLoss"]) == Decimal(amended)-Decimal(expected)
-        assert not worker._gap_ok(float(expected),float(expected),.000001,direction)
-        assert not worker._gap_ok(float(expected) + (.000079 if direction==2 else -.000079),float(expected),.000001,direction)
+        equal = worker.entry_approach(expected, expected, expected, .000001, rising=direction == 1, source="LastPrice")
+        assert worker.entry_wait_detail(equal, armed=False)
+        approach_quote = Decimal(expected) + (Decimal(".000001") if direction == 2 else Decimal("-.000001"))
+        gap = worker.entry_approach(approach_quote, expected, expected, .000001, rising=direction == 1, source="LastPrice")
+        assert not worker.entry_wait_detail(gap, armed=False)
         worker.MIN_AMEND_TICKS=3
         assert not worker._should_amend(f"{symbol}:ema",float(amended)+.000002,.000001)
 
@@ -302,10 +307,16 @@ def test_bounce_open_orders_keeps_native_identity_across_fill(monkeypatch, tmp_p
 
 
 def test_bounce_oanda_uses_native_ema_points_without_chasing(monkeypatch):
+    _oanda_ema_approach(monkeypatch, "Buy", "1.10081", "1.10079", "1.10080")
+    _oanda_ema_approach(monkeypatch, "Sell", "1.09920", "1.09922", "1.09921")
+
+
+def _oanda_ema_approach(monkeypatch, side, eligible, crossed, expected):
     from datetime import datetime, timezone
     monkeypatch.setenv("BOUNCE_ENTRY_OFFSET_TICKS", "80")
     monkeypatch.setenv("BOUNCE_SESSION_ID", "oa-a1b2c3d4e5f6")
-    monkeypatch.setenv("BOUNCE_SIDE", "Buy")
+    monkeypatch.setenv("BOUNCE_SIDE", side)
+    monkeypatch.setenv("BOUNCE_MIN_GAP_TICKS", "40")
     monkeypatch.setenv("BOUNCE_STRATEGIES", "ema")
     worker = _load_module("job2_fx_offset", ROOT/"bybit_trigger_bounce_trader/oanda_trigger_bounce_trader.py")
     monkeypatch.setattr(worker,"_oanda_account_id",lambda:"demo")
@@ -317,11 +328,12 @@ def test_bounce_oanda_uses_native_ema_points_without_chasing(monkeypatch):
     monkeypatch.setattr(worker.oanda_api,"get_instrument_details",lambda *a,**k:dict(displayPrecision=5,tradeUnitsPrecision=0,
         minimumTradeSize="1",maximumOrderUnits="100000",maximumPositionSize="100000"))
     actions=[]
-    quote=["1.10200"]
+    quote=[eligible]
     def transport(method, endpoint, **kw):
         if endpoint.endswith("/pricing"):
             return {"prices":[dict(instrument=worker.INSTRUMENT,tradeable=True,time=datetime.now(timezone.utc).isoformat(),
-                                   asks=[{"price":quote[0]}],bids=[{"price":"1.1019"}])]}
+                                   asks=[{"price":quote[0] if side=="Buy" else "1.09945"}],
+                                   bids=[{"price":"1.10056" if side=="Buy" else quote[0]}])]}
         if method=="POST":
             actions.append(kw["json_body"]["order"])
             return {"orderCreateTransaction":{"id":"native"}}
@@ -329,11 +341,11 @@ def test_bounce_oanda_uses_native_ema_points_without_chasing(monkeypatch):
     monkeypatch.setattr(worker,"_request",transport)
     monkeypatch.setattr(worker.time,"sleep",lambda _:None)
     worker.main()
-    assert len(actions)==1 and actions[0]["price"]=="1.10080" and actions[0]["type"]=="LIMIT"
-    quote[0]="1.10079"
+    assert len(actions)==1 and actions[0]["price"]==expected and actions[0]["type"]=="LIMIT"
+    quote[0]=crossed
     from shared.bounce_sessions import WorkerStatus
     with pytest.raises(worker.TriggerMoved):
-        worker._place_pending_order(worker.INSTRUMENT,1.1008,reporter=WorkerStatus(worker.SESSION_ID))
+        worker._place_pending_order(worker.INSTRUMENT,float(expected),reporter=WorkerStatus(worker.SESSION_ID))
     assert len(actions)==1
 
 
@@ -471,7 +483,7 @@ def test_xrp_demo_worker_replays_clock_skew_and_polling(monkeypatch, tmp_path):
             monkeypatch.setenv("BYBIT_API_KEY","fixture-demo")
             monkeypatch.setenv("BYBIT_API_SECRET","fixture-secret")
             worker = _load_module(f"xrp_followup_{poll}",bounce.BYBIT_WORKER_PATH)
-            assert worker.MODE=="demo" and worker.EMA_LEN==9 and worker.MIN_GAP_TICKS==40
+            assert worker.MODE=="demo" and worker.EMA_LEN==9 and "BOUNCE_MIN_GAP_TICKS" not in next_proc["env"]
             clock = [1797931490.0]
             sleeps, requests, reads, quotes = [], [], [], []
             indicator = [.74502]
@@ -536,6 +548,160 @@ def test_xrp_demo_worker_replays_clock_skew_and_polling(monkeypatch, tmp_path):
             assert requests[0]["orderLinkId"]==requests[1]["orderLinkId"]
             assert len(requests)==2 and set(sleeps)=={float(poll)}
             assert quotes[-2]-quotes[0]>float(poll)
+
+
+def test_xrp_sell_arms_without_legacy_gap(monkeypatch, tmp_path):
+    _xrp_sell_automatic_approach(monkeypatch, tmp_path, fast_fill=False)
+
+
+def test_xrp_sell_crosses_before_ack_without_duplicate(monkeypatch, tmp_path):
+    _xrp_sell_automatic_approach(monkeypatch, tmp_path, fast_fill=True)
+
+
+def _xrp_sell_automatic_approach(monkeypatch, tmp_path, *, fast_fill):
+    import atexit
+    import contextlib
+    import json
+    import time
+    from types import SimpleNamespace
+    from urllib.parse import urlsplit
+
+    from shared.bounce_sessions import publish_rows
+
+    bounce = _load_module("xrp_automatic_gap_app", ROOT / "bybit_trigger_bounce_trader/app.py")
+    atexit.unregister(bounce._cleanup_process)
+    monkeypatch.setattr(bounce, "BOUNCE_TRADERS_PATH", tmp_path / "registry.json")
+    monkeypatch.setattr(bounce, "CONFIG_PATH", tmp_path / "config.json")
+    monkeypatch.setattr(bounce, "SESSION_LOG_DIR", tmp_path / "logs")
+    monkeypatch.setattr(bounce, "_fetch_bybit_symbols", lambda *_: ["XRPUSDT"])
+    saved = {
+        "market": "crypto", "account_mode": "demo", "category": "linear", "test_trade": "yes",
+        "symbols": "xrp", "side": "Sell", "strategy": "EMA", "interval": "1", "poll_seconds": "1",
+        "ema_len": "20", "entry_offset_ticks": "2", "risk_mode": "percent", "risk_pct": "1",
+        "rr_ratio": "1", "sl_ticks": "8", "min_gap_ticks": "40", "min_amend_ticks": "1",
+        "trigger_by": "LastPrice",
+    }
+    bounce.CONFIG_PATH.write_text(json.dumps(saved), encoding="utf-8")
+    monkeypatch.setenv("BOUNCE_MIN_GAP_TICKS", "40")
+    process = {"exit": None}
+
+    def spawn(_cmd, *, env, stdout, **_kw):
+        process.update(env=env, output=stdout)
+        return SimpleNamespace(poll=lambda: process["exit"])
+
+    monkeypatch.setattr(bounce, "subprocess", SimpleNamespace(Popen=spawn, STDOUT=-2))
+    with bounce.APP.test_client() as client:
+        form = client.get("/").get_data(as_text=True)
+        assert "ARM requested" in client.post("/", data=dict(saved, action="arm")).get_data(as_text=True)
+        assert client.get("/status").json["sessions"][0]["status"] == "starting"
+        for key, value in process["env"].items():
+            if key.startswith(("BOUNCE_", "BYBIT_")) or key == "EMA_LEN":
+                monkeypatch.setenv(key, value)
+        for key, val in (("API_KEY", "fixture-demo"), ("API_SECRET", "fixture-secret")):
+            monkeypatch.setenv(f"BYBIT_{key}", val)
+            monkeypatch.setenv(f"BYBIT_DEMO_{key}", val)
+        worker = _load_module("xrp_automatic_gap_worker", bounce.BYBIT_WORKER_PATH)
+        assert (worker.MODE, worker.EMA_LEN, worker.POLL_SECONDS, worker.SL_TICKS) == ("demo", 20, 1, 8)
+
+        # The submitted configuration is captured. These quote/candle sequences
+        # are deterministic and stand in for the missing historical samples.
+        quotes = [
+            ("0.7474",), ("0.7468", "0.7470"), ("0.7468", "0.7468"), (),
+            ("0.7468",), ("0.7468", "0.7468"), ("0.7468", "0.7468"), (),
+        ]
+        levels = {4: "0.74685", 5: "0.74735", 6: "0.74735"}
+        cycle, quote_reads, clock = [0], [0], [time.time()]
+        mutations, snapshots, waits = [], [], []
+
+        def sleep(seconds):
+            snapshot = client.get("/status").json["activity"][0]
+            snapshots.append(snapshot)
+            waits.append(seconds)
+            clock[0] += seconds
+            cycle[0] += 1
+            quote_reads[0] = 0
+            if cycle[0] >= 10:
+                raise KeyboardInterrupt
+
+        monkeypatch.setattr(worker, "time", SimpleNamespace(time=lambda: clock[0], monotonic=lambda: clock[0], sleep=sleep))
+        monkeypatch.setattr(worker, "cache_bybit_demo_tpsl_request", lambda **_kw: None)
+
+        def response(rows=(), *, code=0, result=None):
+            body = dict(retCode=code, time=int((clock[0] + .811) * 1000),
+                        result={"list": list(rows)} if result is None else result)
+            return SimpleNamespace(ok=True, status_code=200, headers={}, json=lambda: body)
+
+        def get(url, **kw):
+            part = urlsplit(url)
+            assert part.netloc == "api-demo.bybit.com"
+            here = cycle[0]
+            if part.path.endswith("instruments-info"):
+                return response([dict(symbol="XRPUSDT", priceFilter={"tickSize": "0.0001"},
+                                      lotSizeFilter={"qtyStep": "0.1", "minOrderQty": "1"})])
+            if part.path.endswith("tickers"):
+                samples = quotes[here] if here < len(quotes) else ()
+                quote = samples[min(quote_reads[0], len(samples) - 1)] if samples else "0.7474"
+                quote_reads[0] += 1
+                return response([dict(symbol="XRPUSDT", lastPrice=quote, markPrice="0.749")])
+            if part.path.endswith("kline"):
+                stamp = int(clock[0] // 60) * 60000
+                return response([[str(stamp - i * 60000), "0.74", "0.75", "0.73",
+                                  levels.get(here, "0.7470713"), "1"] for i in range(32)])
+            if part.path.endswith("wallet-balance"):
+                return response([{"coin": [{"coin": "USDT", "walletBalance": "1000"}]}])
+            if part.path.endswith(("/order/realtime", "/order/history")):
+                if here == 3:
+                    return response()
+                status = "Filled" if fast_fill or here >= 9 else "Triggered" if here == 8 else "Untriggered"
+                native_price = "0.7472" if here >= 8 else "0.7469"
+                return response([dict(symbol="XRPUSDT", orderId="owned-xrp", orderLinkId=mutations[0][2]["orderLinkId"],
+                                      orderStatus=status, triggerPrice=native_price)])
+            if part.path.endswith("/position/list"):
+                return response()
+            pytest.fail(f"Unexpected broker read {part.path}")
+
+        def post(url, *, data, **kw):
+            part = urlsplit(url)
+            assert part.netloc == "api-demo.bybit.com"
+            mutations.append((cycle[0], part.path, json.loads(data)))
+            if cycle[0] == 5:
+                return response(code=110092)
+            return response(result={"orderId": "owned-xrp"})
+
+        monkeypatch.setattr(worker, "session", SimpleNamespace(get=get, post=post))
+        with contextlib.redirect_stdout(process["output"]):
+            worker.main()
+
+        assert mutations, [row["detail"] for row in snapshots[:3]]
+        assert "min_gap_ticks" not in bounce._load_config() and 'name="min_gap_ticks"' not in form
+        assert "BOUNCE_MIN_GAP_TICKS" not in process["env"]
+        assert saved["poll_seconds"] == bounce._load_config()["poll_seconds"] == "1"
+        assert [c for c, _, _ in mutations] == ([2] if fast_fill else [2, 5, 6])
+        create = mutations[0][2]
+        assert (create["triggerPrice"], create["triggerDirection"], create["orderType"]) == ("0.7469", 1, "Market")
+        assert create["triggerBy"] == "LastPrice" and create["stopLoss"] == "0.7477"
+        assert snapshots[0]["status"] == snapshots[1]["status"] == "monitoring"
+        assert "crossed before arming" in snapshots[0]["detail"] and "LastPrice 0.7474" in snapshots[0]["detail"]
+        assert snapshots[1]["approach"]["quote"] == .7470 and "Final quote check" in snapshots[1]["detail"]
+        waiting = publish_rows([snapshots[0]], [])[0]
+        assert waiting["status"] == "Bounce waiting for a fresh approach" and waiting["order_price"] is None
+        assert waiting["current_price"] == .7474 and waiting["is_test_trade"] == "Yes"
+        assert snapshots[2]["status"] == snapshots[3]["status"] == "reconciling"
+        assert snapshots[2].get("confirmed_trigger") is None
+        if not fast_fill:
+            assert snapshots[4]["status"] == "armed"
+            assert snapshots[4]["approach"]["desired"] == .7467 and snapshots[4]["confirmed_trigger"] == .7469
+            assert "Keeping the confirmed order" in snapshots[4]["detail"]
+            assert snapshots[5]["status"] == "reconciling" and "Bybit rejected" in snapshots[5]["detail"]
+            assert all(body["orderId"] == "owned-xrp" and body["orderLinkId"] == create["orderLinkId"]
+                       for _, path, body in mutations[1:] if path == "/v5/order/amend")
+            assert [body["triggerPrice"] for _, _, body in mutations[1:]] == ["0.7472", "0.7472"]
+            assert snapshots[7]["confirmed_trigger"] == .7469 and "confirmed trigger price" in snapshots[7]["detail"]
+            assert "Triggered" in snapshots[8]["detail"]
+        process["exit"] = 0
+        final = client.get("/status").json["activity"][0]
+        assert final["status"] == "filled" and final["order_id"] == "owned-xrp" and final["is_test_trade"] is True
+        assert set(waits) == {1.0}
 
 
 def test_bybit_read_retry_is_bounded_and_submission_timeout_is_fenced(monkeypatch,capsys):

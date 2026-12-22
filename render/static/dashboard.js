@@ -621,6 +621,12 @@
       ['id', 'broker', 'instrument', 'side', 'strategy', 'account', 'started_at', 'status'].forEach((key) => {
         const td = document.createElement('td');
         td.textContent = String(session?.[key] ?? (key === 'broker' ? session?.market : '') ?? '');
+        if (key === 'status' && session?.detail) {
+          const detail = document.createElement('small');
+          detail.style.display = 'block';
+          detail.textContent = session.detail;
+          td.appendChild(detail);
+        }
         tr.appendChild(td);
       });
       const actionTd = document.createElement('td');

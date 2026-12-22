@@ -33,7 +33,7 @@ import time
 import hmac
 import hashlib
 from decimal import Decimal, ROUND_CEILING, ROUND_FLOOR
-from shared.bounce_sessions import WorkerStatus, entry_trigger
+from shared.bounce_sessions import WorkerStatus, entry_approach, entry_trigger, entry_wait_detail
 from datetime import datetime, timedelta, timezone
 from dataclasses import dataclass
 from pathlib import Path
@@ -128,7 +128,6 @@ POSITION_IDX = int(os.getenv("BOUNCE_POSITION_IDX", "0") or 0)
 MIN_AMEND_TICKS = int(os.getenv("BOUNCE_MIN_AMEND_TICKS", "1"))
 
 # Safety: do not arm if indicator too close to price (avoid immediate trigger)
-MIN_GAP_TICKS = int(os.getenv("BOUNCE_MIN_GAP_TICKS", "2"))
 ENTRY_OFFSET_TICKS = int(os.getenv("BOUNCE_ENTRY_OFFSET_TICKS", "0"))
 
 
@@ -172,9 +171,10 @@ def _sign_v5(timestamp_ms: str, api_key: str, api_secret: str, body_or_query: st
 
 
 class BrokerRequestError(RuntimeError):
-    def __init__(self, message, *, retry_after=None):
+    def __init__(self, message, *, retry_after=None, rejection_code=None):
         super().__init__(message)
         self.retry_after = retry_after
+        self.rejection_code = rejection_code
 
 
 def _broker_json(response, endpoint, *, read):
@@ -202,10 +202,12 @@ def _broker_json(response, endpoint, *, read):
         if pause > 30:
             raise BrokerRequestError(f"{endpoint}: Bybit rate limit exceeds the worker retry window. Check API usage.")
     guidance = ("Rate limited; check aggregate API use." if limited else
+                "Bybit rejected the trigger direction against its current price." if code in {110092, 110093} else
                 "Check Demo API credentials, clock and permissions." if status in {401,403} or code in {10002,10003,10004,10005,10007,10010}
                 else "Check Bybit connectivity and market/account settings.")
     raise BrokerRequestError(f"{endpoint}: HTTP {status}, Bybit code {code if code is not None else 'unavailable'}. {guidance}",
-                             retry_after=pause if read and recoverable else None)
+                             retry_after=pause if read and recoverable else None,
+                             rejection_code=code if response.ok else None)
 
 
 def _read_response(url, path, *, params=None, headers=None, timeout=10):
@@ -526,7 +528,10 @@ def _make_order_link_id(symbol: str, strategy: str) -> str:
 
 
 class TriggerMoved(RuntimeError):
-    """Fresh selected quote violates the trigger direction or minimum gap."""
+    def __init__(self, message, approach, *, broker_rejection=False):
+        super().__init__(message)
+        self.approach = approach
+        self.broker_rejection = broker_rejection
 
 
 def _place_or_amend_conditional_market(
@@ -541,6 +546,7 @@ def _place_or_amend_conditional_market(
     order_link_id: str,
     tracked_order_id: Optional[str] = None,
     reporter=None,
+    indicator=None,
 ) -> str:
     """
     Amend an already tracked order, or create the first session-owned order.
@@ -549,14 +555,14 @@ def _place_or_amend_conditional_market(
     filters = _get_instrument_filters(symbol)
     tick = filters.tick_size
 
-    # Bybit requires triggerPrice relationship vs market expectation:
-    # - rising trigger => triggerPrice should be above current market
-    # - falling trigger => triggerPrice should be below current market
-    # (we enforce this outside too, but keep it strict here)
+    if trigger_direction not in (1, 2):
+        raise ValueError("Invalid Bybit trigger direction.")
     last = _get_last_price(symbol)
-
-    if not _gap_ok(last, trigger_price, tick, trigger_direction):
-        raise TriggerMoved("Desired trigger crossed or inside Min Gap. Wait for price to approach from the correct side.")
+    approach = entry_approach(last, indicator if indicator is not None else trigger_price,
+                              trigger_price, tick, rising=trigger_direction == 1, source=TRIGGER_BY)
+    blocked = entry_wait_detail(approach, armed=bool(tracked_order_id))
+    if blocked:
+        raise TriggerMoved(f"Final quote check. {blocked}", approach)
 
     body_amend = {
         "category": CATEGORY,
@@ -566,7 +572,8 @@ def _place_or_amend_conditional_market(
     }
 
     if reporter:
-        reporter.publish("submitting", detail="Waiting for broker acknowledgement.", submission_attempted=True)
+        reporter.publish("submitting", detail="Waiting for broker acknowledgement.", submission_attempted=True,
+                         approach=approach)
     if tracked_order_id:
         body_amend["orderId"] = tracked_order_id
         body_amend["qty"] = qty
@@ -574,7 +581,15 @@ def _place_or_amend_conditional_market(
             body_amend["takeProfit"] = f"{tp:.12f}".rstrip("0").rstrip(".")
         if sl is not None:
             body_amend["stopLoss"] = f"{sl:.12f}".rstrip("0").rstrip(".")
-        amend_resp = _signed_post("/v5/order/amend", body_amend, timeout=10)
+        try:
+            amend_resp = _signed_post("/v5/order/amend", body_amend, timeout=10)
+        except BrokerRequestError as exc:
+            # These broker codes expressly reject the change for its direction.
+            # Reconcile the original ID on the next poll before considering an amend.
+            if exc.rejection_code == (110092 if trigger_direction == 1 else 110093):
+                raise TriggerMoved("Bybit rejected the amendment after price moved. Checking the existing order.",
+                                   approach, broker_rejection=True) from None
+            raise
         amend_result = amend_resp.get("result") if isinstance(amend_resp, dict) else {}
         cache_bybit_demo_tpsl_request(
             order_id=str((amend_result or {}).get("orderId") or ""),
@@ -733,18 +748,30 @@ def _advance_tracked_entry(symbol: str, tracked: dict, reporter=None) -> str:
         tracked.pop("waiting_since", None)
         # Amend acknowledgement is asynchronous. Wait for the exact price to
         # appear on the untriggered order before allowing another amendment.
-        if row.get("triggerPrice") and tracked.get("requested_trigger") is not None:
-            if Decimal(str(row["triggerPrice"])) != Decimal(str(tracked["requested_trigger"])):
-                since = tracked.setdefault("amend_wait_since", time.monotonic())
-                if time.monotonic() - since >= 60:
-                    tracked["terminal"] = "uncertain"
-                    if reporter:
-                        reporter.publish("uncertain", detail="Broker did not confirm the requested trigger. Check the original order.")
-                    return "uncertain"
+        try:
+            raw_price = float(row.get("triggerPrice") or 0)
+        except (TypeError, ValueError, OverflowError):
+            raw_price = 0
+        confirmed = raw_price if math.isfinite(raw_price) and raw_price > 0 else None
+        if confirmed is not None:
+            tracked["confirmed_trigger"] = confirmed
+        previous_confirmation = tracked.get("confirmed_trigger")
+        requested = tracked.get("requested_trigger")
+        if requested is not None and (confirmed is None or Decimal(str(confirmed)) != Decimal(str(requested))):
+            since = tracked.setdefault("amend_wait_since", time.monotonic())
+            if time.monotonic() - since >= 60:
+                tracked["terminal"] = "uncertain"
                 if reporter:
-                    reporter.publish("reconciling", detail="Awaiting the broker's amended trigger price.")
-                return "wait"
+                    reporter.publish("uncertain", detail="Broker did not confirm the requested trigger. Check the original order.",
+                                     confirmed_trigger=previous_confirmation)
+                return "uncertain"
+            if reporter:
+                reporter.publish("reconciling", detail="Awaiting the broker's confirmed trigger price.",
+                                 confirmed_trigger=previous_confirmation)
+            return "wait"
         tracked.pop("amend_wait_since", None)
+        if reporter and (reporter.fields.get("state") != "armed" or reporter.fields.get("confirmed_trigger") != previous_confirmation):
+            reporter.publish("armed", confirmed_trigger=previous_confirmation, trigger=previous_confirmation, detail="")
         return state
     tracked["terminal"] = state
     if reporter:
@@ -1013,21 +1040,6 @@ def _should_amend(key: str, new_trigger: float, tick: float) -> bool:
     return movement > 0 and movement >= Decimal(str(tick)) * MIN_AMEND_TICKS
 
 
-def _gap_ok(last: float, trigger: float, tick: float, direction: int) -> bool:
-    # avoid immediate trigger by requiring at least MIN_GAP_TICKS distance
-    gap = abs(Decimal(str(last)) - Decimal(str(trigger)))
-    if gap < Decimal(str(tick)) * MIN_GAP_TICKS:
-        return False
-    # enforce correct side by direction:
-    # 1: price must rise to trigger => trigger > last
-    # 2: price must fall to trigger => trigger < last
-    if direction == 1 and trigger <= last:
-        return False
-    if direction == 2 and trigger >= last:
-        return False
-    return True
-
-
 # -----------------------------
 # Main loop
 # -----------------------------
@@ -1129,19 +1141,20 @@ def main() -> None:
                     stage = "indicator candles"
                     desired = _desired_trigger_for_strategy(sym, strat)
                     if not desired:
-                        reporter.publish("armed" if tracked else "monitoring", detail="Waiting for sufficient indicator candles.")
+                        reporter.publish("armed" if tracked else "monitoring", detail="Waiting for sufficient indicator candles.", approach=None)
                         continue
 
                     side, trig_dir, raw_level = desired
 
                     offset = ENTRY_OFFSET_TICKS if strat.startswith("ema") else 0
                     trigger = entry_trigger(raw_level, offset, tick, side)
-                    if not _gap_ok(last, trigger, tick, trig_dir):
-                        detail = "Desired trigger crossed or inside Min Gap. Check the selected quote, Entry Offset and Min Gap."
-                        reporter.publish("armed" if tracked else "monitoring", detail=detail)
+                    approach = entry_approach(last, raw_level, trigger, tick, rising=trig_dir == 1, source=TRIGGER_BY)
+                    detail = entry_wait_detail(approach, armed=bool(tracked))
+                    if detail:
+                        reporter.publish("armed" if tracked else "monitoring", detail=detail, approach=approach)
                         continue
                     if not _should_amend(key, trigger, tick):
-                        reporter.publish("armed", detail="")
+                        reporter.publish("armed", detail="", approach=approach)
                         continue
 
                     fee_rate = _fee_rate_for_category(CATEGORY)
@@ -1205,10 +1218,11 @@ def main() -> None:
                         order_id = _place_or_amend_conditional_market(
                             symbol=sym, side=side, qty=qty, trigger_price=trigger, trigger_direction=trig_dir,
                             tp=tp, sl=sl, order_link_id=order_link_id, tracked_order_id=tracked["id"] if tracked else None,
-                            reporter=reporter,
+                            reporter=reporter, indicator=raw_level,
                         )
                     except TriggerMoved as exc:
-                        reporter.publish("armed" if tracked else "monitoring", detail=str(exc))
+                        state = "reconciling" if exc.broker_rejection else "armed" if tracked else "monitoring"
+                        reporter.publish(state, detail=str(exc), approach=exc.approach)
                         continue
 
                     if not order_id:
@@ -1219,7 +1233,7 @@ def main() -> None:
                         tracked = tracked_orders[sym]
 
                     tracked["requested_trigger"] = trigger
-                    reporter.publish("reconciling", order_id=order_id, trigger=trigger, indicator=raw_level,
+                    reporter.publish("reconciling", order_id=order_id, indicator=raw_level,
                                      detail="Awaiting confirmation of the conditional order.")
                     _last_armed_trigger[key] = trigger
                     break
@@ -1239,10 +1253,11 @@ def main() -> None:
                 return
             if exc.retry_after is None or consecutive_read_errors > 5:
                 reporter.publish("uncertain" if submitted else "failed",
-                                 detail=f"{exc}" + (" Read retry window exhausted." if exc.retry_after is not None else ""))
+                                 detail=f"{exc}" + (" Read retry window exhausted." if exc.retry_after is not None else ""),
+                                 approach=None)
                 return
             reporter.publish("reconciling" if submitted else "monitoring",
-                             detail=f"{exc} Retrying read only ({consecutive_read_errors}/5).")
+                             detail=f"{exc} Retrying read only ({consecutive_read_errors}/5).", approach=None)
             time.sleep(max(POLL_SECONDS, exc.retry_after, min(16, 2 ** (consecutive_read_errors - 1))))
         except KeyboardInterrupt:
             print("Stopped.")

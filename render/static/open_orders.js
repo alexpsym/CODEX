@@ -632,6 +632,7 @@
       entry.action.innerHTML='';renderActionCell(item,entry.action,{allowAction:true});
       const tr=entry.tr;tr.className=item.source_stale?'stale-row':'';
       tr.title=item.source_stale?safeDiagnostic(item.stale_reason||'Last-known-good broker state'):item.source_last_success_at?'Last successful source read: '+formatTimestamp(item.source_last_success_at):'';
+      if(item.bounce_detail)tr.title=[tr.title,item.bounce_detail].filter(Boolean).join(' | ');
       synchronizeDrafts(entry);
       rowValues(item).forEach((value,i)=>{const field=classificationColumns[i];if(field)renderClassificationCell(entry,entry.cells.get(field));else if(priceColumns[i]){
         const state=entry.prices.get(priceColumns[i]);const resume=Object.values(priceOperations).find(op=>op.target===item.price_edit?.target&&op.field===state.field);

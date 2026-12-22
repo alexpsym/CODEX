@@ -64,7 +64,6 @@ DEFAULT_CONFIG: Dict[str, str] = {
     "qty_map": "{}",
     "sl_ticks": "0",
     "min_amend_ticks": "1",
-    "min_gap_ticks": "2",
 }
 
 _process_lock = threading.Lock()
@@ -249,6 +248,7 @@ def _load_config() -> Dict[str, str]:
     config = dict(DEFAULT_CONFIG)
     if isinstance(payload, dict):
         config.update({k: str(v) for k, v in payload.items()})
+    config.pop("min_gap_ticks", None)
     market = (config.get("market") or "crypto").strip().lower()
     config["market"] = "fx" if market == "fx" else "crypto"
     side = (config.get("side") or "Buy").strip().title()
@@ -263,6 +263,7 @@ def _save_config(config: Dict[str, str]) -> None:
 
 def _worker_environment() -> Dict[str, str]:
     env = os.environ.copy()
+    env.pop("BOUNCE_MIN_GAP_TICKS", None)
     existing_entries = [entry for entry in env.get("PYTHONPATH", "").split(os.pathsep) if entry]
     root_text = str(ROOT_DIR)
     normalized_root = os.path.normcase(os.path.abspath(root_text))
@@ -300,7 +301,6 @@ def _build_bybit_env(config: Dict[str, str], *, symbol: str, session_id: str) ->
     env["BOUNCE_RR_RATIO"] = config.get("rr_ratio", "0")
     env["BOUNCE_SL_TICKS"] = config.get("sl_ticks", "0")
     env["BOUNCE_MIN_AMEND_TICKS"] = config["min_amend_ticks"]
-    env["BOUNCE_MIN_GAP_TICKS"] = config["min_gap_ticks"]
     return env
 
 
@@ -324,7 +324,6 @@ def _build_oanda_env(config: Dict[str, str], *, instrument: str, session_id: str
     env["BOUNCE_RR_RATIO"] = config.get("rr_ratio", "0")
     env["BOUNCE_SL_TICKS"] = config.get("sl_ticks", "0")
     env["BOUNCE_MIN_AMEND_TICKS"] = config["min_amend_ticks"]
-    env["BOUNCE_MIN_GAP_TICKS"] = config["min_gap_ticks"]
     env["BOUNCE_OANDA_INSTRUMENT"] = instrument
     return env
 
@@ -485,7 +484,6 @@ def index() -> str:
             "qty_map": request.form.get("qty_map", DEFAULT_CONFIG["qty_map"]).strip(),
             "sl_ticks": request.form.get("sl_ticks", DEFAULT_CONFIG["sl_ticks"]).strip(),
             "min_amend_ticks": request.form.get("min_amend_ticks", DEFAULT_CONFIG["min_amend_ticks"]).strip(),
-            "min_gap_ticks": request.form.get("min_gap_ticks", DEFAULT_CONFIG["min_gap_ticks"]).strip(),
         }
         config["market"] = "fx" if config["market"] == "fx" else "crypto"
         if config.get("risk_mode") not in {"fixed_qty", "percent", "fixed_aud"}:
@@ -750,11 +748,6 @@ FORM_HTML = """
               Min Amend Ticks
               <input name="min_amend_ticks" value="{{ config.min_amend_ticks }}" />
               <small>Minimum trigger movement before amending the order.</small>
-            </label>
-            <label>
-              Min Gap Ticks
-              <input name="min_gap_ticks" value="{{ config.min_gap_ticks }}" />
-              <small>Minimum separation between current price and the desired trigger.</small>
             </label>
           </div>
         </details>
