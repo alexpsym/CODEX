@@ -7,7 +7,6 @@ import math
 import os
 import subprocess
 import sys
-import tempfile
 import threading
 import time
 from decimal import Decimal, InvalidOperation
@@ -17,13 +16,15 @@ from typing import Dict, List, Optional
 from uuid import uuid4
 
 import requests
-from flask import Flask, jsonify, redirect, render_template_string, request
+from flask import Flask, jsonify, render_template_string, request
 
 ROOT_DIR = Path(__file__).resolve().parents[1]
 if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
 from shared.bounce_sessions import ACTIVE, TERMINAL, session_view
+from shared.bounce_control import SESSION_PATTERN, control_lock, load_sessions, reconcile_stop, save_sessions
+from shared.bounce_process import legacy_worker
 from shared.env_bootstrap import load_master_env
 from shared.symbol_resolution import normalize_oanda_symbol_query, resolve_bybit_symbol_from_choices
 
@@ -198,44 +199,27 @@ def _session_order_link_id(*, session_id: str, symbol: str, strategy: str, inter
 
 
 def _load_bounce_traders() -> List[Dict[str, object]]:
-    if not BOUNCE_TRADERS_PATH.exists():
-        return []
-    try:
-        payload = json.loads(BOUNCE_TRADERS_PATH.read_text(encoding="utf-8"))
-    except Exception:
-        return []
-    if not isinstance(payload, list):
-        return []
-    return [dict(entry) for entry in payload if isinstance(entry, dict)]
+    return load_sessions(BOUNCE_TRADERS_PATH)
 
 
 def _save_bounce_traders(items: List[Dict[str, object]]) -> None:
-    BOUNCE_TRADERS_PATH.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=BOUNCE_TRADERS_PATH.parent,
-                                     prefix=".bounce-", suffix=".tmp", delete=False) as stream:
-        path = Path(stream.name)
-        json.dump(items, stream, indent=2, sort_keys=True)
-    try:
-        os.replace(path, BOUNCE_TRADERS_PATH)
-    finally:
-        path.unlink(missing_ok=True)
+    save_sessions(BOUNCE_TRADERS_PATH, items)
 
 
-def _finish_session(session_id, *, stopped=False):
-    rows = _load_bounce_traders()
-    for row in rows:
-        if row.get("id") != session_id:
-            continue
-        state = session_view(row, SESSION_LOG_DIR)
-        if state["status"] not in TERMINAL:
-            attempted = state["status"] in {"submitting", "armed", "reconciling"} or state.get("submission_attempted")
-            state.update(status="stopped" if stopped else "uncertain" if attempted else "failed",
-                         detail=("Monitoring stopped. Check any existing broker order." if stopped and attempted
-                                 else "Worker stopped." if stopped else "Worker exited. Check the session log and broker orders."),
-                         running=False, monitoring=False)
-        row.update(state, updated_at=_utc_now_iso())
-        _save_bounce_traders(rows)
-        return
+def _finish_session(session_id):
+    with control_lock(BOUNCE_TRADERS_PATH):
+        rows = _load_bounce_traders()
+        for row in rows:
+            if row.get("id") != session_id or row.get("stop_status"):
+                continue
+            state = session_view(row, SESSION_LOG_DIR)
+            if state["status"] not in TERMINAL:
+                attempted = state.get("submission_attempted")
+                state.update(status="uncertain" if attempted else "failed", running=False, monitoring=False,
+                             detail="Worker exited. Check the session log and broker orders.")
+            row.update(state, updated_at=_utc_now_iso())
+            _save_bounce_traders(rows)
+            return
 
 
 def _load_config() -> Dict[str, str]:
@@ -273,6 +257,7 @@ def _worker_environment() -> Dict[str, str]:
     ):
         existing_entries.insert(0, root_text)
     env["PYTHONPATH"] = os.pathsep.join(existing_entries)
+    env["BOUNCE_CONTROL_PATH"] = str(BOUNCE_TRADERS_PATH.resolve())
     return env
 
 
@@ -389,21 +374,21 @@ def _spawn_session(
         "is_test_trade": config.get("test_trade") == "yes",
         "entry_offset_ticks": config.get("entry_offset_ticks", "0") if strategy_token == "ema" else "0",
         "poll_seconds": config["poll_seconds"],
-        "lifecycle_version": 1,
+        "lifecycle_version": 2,
         "status": "starting",
         "running": False,
         "log_path": str(log_path),
         "started_at": _utc_now_iso(),
     }
     _refresh_sessions()
-    with _process_lock:
+    with _process_lock, control_lock(BOUNCE_TRADERS_PATH):
         rows = _load_bounce_traders()
         scope = ("broker", "account", "category", "instrument")
         for row in rows:
             if not all(row.get(key) == session_row[key] for key in scope):
                 continue
             state = session_view(row, SESSION_LOG_DIR)
-            if (state["running"] or state["status"] in {"triggered", "uncertain"}
+            if (state.get("can_stop") or state["status"] in {"triggered", "uncertain", "stop_pending"}
                     or (state["status"] == "stopped" and state.get("submission_attempted"))
                     or row.get("id") in _session_processes):
                 raise RuntimeError(f"{symbol} already has a monitoring or unresolved {account} session. Check its broker order.")
@@ -433,35 +418,120 @@ def _start_session(config: Dict[str, str], symbol: str) -> str:
     return _start_bybit_session(config, symbol)
 
 
-def _stop_session(session_id: str) -> bool:
-    with _process_lock:
-        proc = _session_processes.get(session_id)
-        if proc is None:
-            return False
-        if proc.poll() is None:
-            proc.terminate()
-            _finish_session(session_id, stopped=True)
-        else:
-            _finish_session(session_id)
-        return True
+def _update_session(session_id, **updates):
+    with control_lock(BOUNCE_TRADERS_PATH):
+        rows = _load_bounce_traders()
+        row = next((r for r in rows if r["id"] == session_id), None)
+        if row is None:
+            raise ValueError("Bounce session is missing")
+        row.update(updates, updated_at=_utc_now_iso())
+        _save_bounce_traders(rows)
+        return row
 
 
-def _stop_all_sessions() -> int:
-    _refresh_sessions()
+def _stop_legacy_worker(row):
+    sid = row["id"]
     with _process_lock:
-        session_ids = list(_session_processes.keys())
-    for sid in session_ids:
-        _stop_session(sid)
-    return len(session_ids)
+        proc = _session_processes.get(sid)
+        if proc is not None:
+            if proc.poll() is None:
+                proc.terminate()
+                proc.wait(timeout=5)
+            return
+    worker_path = BYBIT_WORKER_PATH if row["broker"] == "bybit" else OANDA_WORKER_PATH
+    log = SESSION_LOG_DIR.resolve() / f"{sid}.log"
+    verified = legacy_worker(log, row["started_at"], Path(sys.executable), worker_path, stop=True)
+    if verified is None and session_view(row, SESSION_LOG_DIR, observe_worker=True)["running"]:
+        raise OSError("The legacy heartbeat is active but unequivocal process ownership is unavailable")
+
+
+def _stop_session(session_id: str):
+    if not SESSION_PATTERN.fullmatch(session_id):
+        return None
+    with control_lock(BOUNCE_TRADERS_PATH):
+        rows = _load_bounce_traders()
+        saved = next((row for row in rows if row.get("id") == session_id), None)
+        if saved is None:
+            return None
+        view = session_view(saved, SESSION_LOG_DIR)
+        if not view.get("can_stop"):
+            return view
+        if not saved.get("stop_status"):
+            saved.update(stop_status="stop_pending", stop_detail="Stopping worker and checking broker state.",
+                         stop_requested_at=_utc_now_iso())
+            _save_bounce_traders(rows)
+
+    try:
+        with control_lock(BOUNCE_TRADERS_PATH, session_id):
+            saved = next(row for row in _load_bounce_traders() if row["id"] == session_id)
+            if saved["stop_status"] != "stop_pending":
+                return session_view(saved, SESSION_LOG_DIR)
+            if not saved.get("worker_fenced"):
+                if saved.get("lifecycle_version", 0) < 2:
+                    _stop_legacy_worker(saved)
+                # New workers check the persisted stop under this same lock before any order mutation.
+                worker = session_view(saved, SESSION_LOG_DIR, observe_worker=True)
+                keys = ("submission_attempted", "order_id", "account_id", "execution_identity", "trade_id")
+                evidence = {key: worker[key] for key in keys if worker.get(key)}
+                saved = _update_session(session_id, worker_fenced=True, **evidence)
+
+            def record_attempt(order_id):
+                _update_session(session_id, cancel_attempted=True, cancel_order_id=order_id, order_id=order_id)
+
+            outcome = reconcile_stop(saved, record_attempt)
+            if outcome["stop_status"] == "filled":
+                outcome["transition_until"] = time.time() + 60
+            saved = _update_session(session_id, **outcome)
+    except TimeoutError:
+        saved = dict(saved, stop_detail="Stop is pending an in-flight worker operation. Check again.")
+    except (OSError, subprocess.TimeoutExpired):
+        saved = _update_session(session_id,
+            stop_detail="Legacy worker exit is unverified. Check the session log and broker exposure.")
+    return session_view(saved, SESSION_LOG_DIR)
+
+
+def _stop_all_sessions():
+    with control_lock(BOUNCE_TRADERS_PATH):
+        rows = _load_bounce_traders()
+        ids = [row["id"] for row in rows if session_view(row, SESSION_LOG_DIR).get("can_stop")]
+        if ids:
+            for row in rows:
+                if row["id"] in ids and not row.get("stop_status"):
+                    row.update(stop_status="stop_pending", stop_detail="Stopping worker and checking broker state.",
+                               stop_requested_at=_utc_now_iso())
+            _save_bounce_traders(rows)
+    results = []
+    for session_id in ids:
+        try:
+            result = _stop_session(session_id)
+        except (OSError, ValueError):
+            result = {"status": "stop_pending"}
+        if result is not None:
+            results.append(result)
+    return results
 
 
 @APP.route("/", methods=["GET", "POST"])
+@APP.post("/sessions/stop-all")
 def index() -> str:
     config = _load_config()
     error = ""
     message = ""
-    if request.method == "POST":
-        action = request.form.get("action")
+    action = request.form.get("action") if request.method == "POST" else None
+    if action in {"stop", "stop-one"}:
+        if action == "stop":
+            results = _stop_all_sessions()
+            stopped = sum(r["status"] in {"stopped", "cancelled"} for r in results)
+            pending = sum(r["status"] == "stop_pending" for r in results)
+            filled = sum(r["status"] in {"filled", "triggered"} for r in results)
+            message = f"Stopped or cancelled {stopped}. Pending verification {pending}. Filled or triggered {filled}."
+        else:
+            try:
+                result = _stop_session(request.form.get("session_id", ""))
+                message = (result.get("detail") or "Session is already finished.") if result else "Bounce session not found."
+            except (OSError, ValueError):
+                error = "Session stop could not be saved. Check the Bounce status and retry."
+    elif request.method == "POST":
         config = {
             "market": request.form.get("market", DEFAULT_CONFIG["market"]).strip().lower(),
             "account_mode": request.form.get("account_mode", "demo"),
@@ -532,9 +602,6 @@ def index() -> str:
                         break
                 if submitted:
                     message = f"ARM requested for {len(submitted)} session(s). Check the worker status below."
-        elif action == "stop":
-            stopped = _stop_all_sessions()
-            message = f"Stopped {stopped} running session(s)."
         else:
             message = "Configuration saved."
 
@@ -551,19 +618,29 @@ def index() -> str:
 
 @APP.post("/sessions/<session_id>/stop")
 def stop_session(session_id: str):
-    _stop_session(session_id)
-    return redirect(f"{APP_BASE_PATH}/")
+    try:
+        result = _stop_session(session_id)
+    except (OSError, ValueError, TimeoutError):
+        return jsonify(ok=False, message="Session stop could not be saved. Check the Bounce status and retry."), 503
+    if result is None:
+        return jsonify(ok=False, message="Bounce session not found."), 404
+    state = result["status"]
+    return jsonify(ok=True, status=state, pending=state == "stop_pending",
+                   message=result.get("detail") or "Session is already finished.")
 
 
 @APP.route("/status")
 def status() -> Dict[str, object]:
     config = _load_config()
     activity = _session_views()
+    for row in activity:
+        row.pop("execution_identity", None)
     sessions = [row for row in activity if row["running"]]
+    current = [row for row in activity if row.get("can_stop")]
     return {
         "running": any(row["monitoring"] for row in sessions),
         "running_count": sum(bool(row["monitoring"]) for row in sessions),
-        "activity": activity[:12],
+        "activity": current + [row for row in activity if not row.get("can_stop")][:12],
         "sessions": sessions,
         "market": config.get("market", "crypto"),
         "account_mode": config.get("account_mode", "demo"),
@@ -575,7 +652,9 @@ def status() -> Dict[str, object]:
 
 @atexit.register
 def _cleanup_process() -> None:
-    _stop_all_sessions()
+    # Managed workers can outlive the UI process and keep their inherited logs.
+    for stream in _session_logs.values():
+        stream.close()
 
 
 FORM_HTML = """
@@ -615,12 +694,6 @@ FORM_HTML = """
       <div class="muted" id="preview-canonical-symbol"></div>
       {% if error %}<div class="notice error">{{ error }}</div>{% endif %}
       {% if message %}<div class="notice ok">{{ message }}</div>{% endif %}
-
-      <table id="bounce-session-status" aria-label="Bounce Trader session status">
-        <thead><tr><th>Instrument</th><th>Account</th><th>Status</th><th>Details</th></tr></thead>
-        <tbody>{% for row in sessions[:12] %}<tr><td>{{ row.instrument }}</td><td>{{ row.account }}</td>
-        <td>{{ row.status }}</td><td>{{ row.detail or '' }}</td></tr>{% endfor %}</tbody>
-      </table>
 
       <form method="post">
         <div class="grid">
@@ -754,9 +827,23 @@ FORM_HTML = """
 
         <div class="actions">
           <button class="primary" type="submit" name="action" value="arm">ARM / START</button>
-          <button class="danger" type="submit" name="action" value="stop">Stop All</button>
+          <button class="danger" type="submit" name="action" value="stop" formaction="{{ app_root }}/sessions/stop-all" onclick="return confirm('Stop all Bounce sessions and cancel their pending entries if present?')">Stop All</button>
         </div>
       </form>
+
+      <h2>Sessions and history</h2>
+      <table id="bounce-session-status" aria-label="Bounce Trader session status">
+        <thead><tr><th>Instrument</th><th>Account</th><th>Status</th><th>Details</th><th>Action</th></tr></thead>
+        <tbody>{% for row in sessions %}<tr><td>{{ row.instrument }}</td><td>{{ row.account }}</td>
+        <td>{{ row.status }}</td><td>{{ row.detail or '' }}</td><td>
+        {% if row.can_stop %}
+          <form method="post" onsubmit="return confirm('Stop this Bounce session and cancel its pending entry if present?')">
+            <input type="hidden" name="session_id" value="{{ row.id }}" />
+            <button type="submit" name="action" value="stop-one" class="danger">{{ 'Check stop' if row.status == 'stop_pending' else 'Stop' }}</button>
+          </form>
+        {% endif %}
+        </td></tr>{% endfor %}</tbody>
+      </table>
 
       <script>
         const APP_ROOT = ({{ app_root|tojson }} || '').replace(/\\/$/, '');
@@ -870,6 +957,26 @@ FORM_HTML = """
               const row = document.createElement('tr');
               for (const key of ['instrument', 'account', 'status', 'detail']) {
                 row.insertCell().textContent = session[key] || '';
+              }
+              const action = row.insertCell();
+              if (session.can_stop) {
+                const form = document.createElement('form');
+                form.method = 'post';
+                form.addEventListener('submit', event => {
+                  if (!window.confirm('Stop this Bounce session and cancel its pending entry if present?')) event.preventDefault();
+                });
+                const id = document.createElement('input');
+                id.type = 'hidden';
+                id.name = 'session_id';
+                id.value = session.id;
+                const button = document.createElement('button');
+                button.type = 'submit';
+                button.name = 'action';
+                button.value = 'stop-one';
+                button.className = 'danger';
+                button.textContent = session.status === 'stop_pending' ? 'Check stop' : 'Stop';
+                form.append(id, button);
+                action.appendChild(form);
               }
               return row;
             }));

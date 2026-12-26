@@ -89,7 +89,6 @@ def test_oanda_worker_stops_after_tracked_entry_triggers_without_replacement(mon
 
 
 def test_bounce_dashboard_mounted_shows_managed_worker(monkeypatch, tmp_path):
-    from tools.run_ltt_regressions import NODE
     from shared.bounce_sessions import WorkerStatus
 
     bounce = _load_module("job2_bounce_dashboard_app", ROOT / "bybit_trigger_bounce_trader/app.py")
@@ -133,45 +132,13 @@ def test_bounce_dashboard_mounted_shows_managed_worker(monkeypatch, tmp_path):
         scripts = json.loads(asyncio.run(service.list_scripts()).body)
         assert any(x["name"]=="bounce-trader" and x["running"] for x in scripts)
         assert not any(x["name"]=="bybit_trigger_bounce_trader" for x in scripts)
-        # Run the entire mounted dashboard script with the real /scripts and
-        # ARM /status results, and a lightweight DOM/transport boundary.
-        javascript = r"""
-const assert=require('node:assert/strict'), fs=require('fs'),vm=require('vm');
-const data=JSON.parse(fs.readFileSync(0,'utf8'));
-function el(){return {style:{},dataset:{},children:[],appendChild(child){this.children.push(child);},
-  addEventListener(){},querySelectorAll(){return [];}};}
-const ids={}; for(const n of ['panel','status','body','empty'])ids['running-bounce-traders-'+n]=el();
-const body=el();body.dataset.dashboardProfile='local';const requests=[];
-const context={console, URL, Date, setInterval(){return 1;},clearInterval(){},
-  document:{body,getElementById:n=>ids[n]||null,querySelectorAll:()=>[],createElement:el,addEventListener(){}},
-  window:{addEventListener(){}}, fetch:async url=>{
-    requests.push(url);
-    const value=url==='/scripts'?data.scripts:data.snapshot;
-    return {ok:true,text:async()=>JSON.stringify(value)};
-  }};
-vm.runInNewContext(data.script,context);
-setImmediate(()=>{
-  assert(requests.includes('/apps/bybit_trigger_bounce_trader/status'));
-  const lines=ids['running-bounce-traders-body'].children;
-  assert.equal(lines.length,1);
-  assert(lines[0].children.some(td=>td.textContent==='ESPORTSUSDT'));
-  assert(lines[0].children.some(td=>td.textContent==='armed' && td.children.some(x=>x.textContent.includes('Confirmed 0.0077'))));
-});
-"""
-        import os
-        script = (ROOT / "render/static/dashboard.js").read_text(encoding="utf-8")
-        if os.environ.get("BOUNCE_BASELINE_DASHBOARD") == "1":
-            script = subprocess.check_output([r"C:\Program Files\Git\cmd\git.exe", "show",
-                                               "1230bed:render/static/dashboard.js"], text=True)
-        result = subprocess.run([str(NODE), "-e", javascript], input=json.dumps(dict(script=script, scripts=scripts, snapshot=snapshot)),
-                                text=True, capture_output=True, timeout=15)
-        # Close the simulated worker before reporting the browser assertion.
+        assert 'id="running-bounce-traders-panel"' not in service.HTML_TEMPLATE
+        assert '/merged/open-orders?_dashboard=1' in service.HTML_TEMPLATE
         launcher["exit"] = 0
         with contextlib.redirect_stdout(launcher["stdout"]):
             reporter.publish("filled")
         activity = client.get("/status").json
         assert activity["sessions"] == [] and activity["activity"][0]["status"] == "filled"
-        assert result.returncode == 0, result.stderr
 
 
 def test_bounce_arm_worker_exit_reports_failed(monkeypatch, tmp_path):

@@ -9,13 +9,7 @@
   const workspaceEmpty = document.getElementById('dashboard-workspace-empty');
   const workspaceFrame = document.getElementById('dashboard-workspace-frame');
 
-  const bounceTradersPanel = document.getElementById('running-bounce-traders-panel');
-  const bounceTradersStatus = document.getElementById('running-bounce-traders-status');
-  const bounceTradersBody = document.getElementById('running-bounce-traders-body');
-  const bounceTradersEmpty = document.getElementById('running-bounce-traders-empty');
   const LOCAL_DASHBOARD_PROFILE = document.body?.dataset?.dashboardProfile === 'local';
-  const BOUNCE_TRADER_LOCAL_ENABLED = LOCAL_DASHBOARD_PROFILE;
-  const BOUNCE_TRADER_BASE = '/apps/bybit_trigger_bounce_trader';
   const pineStatus = document.getElementById('pine-status');
   const pineFiles = document.getElementById('pine-files');
   const pineFallback = document.getElementById('pine-fallback');
@@ -41,7 +35,6 @@
 
   let scriptsInFlight = null;
   let oandaInFlight = null;
-  let bounceTradersInFlight = null;
 
   let scriptsTimer = null;
   let oandaTimer = null;
@@ -468,7 +461,6 @@
         const scripts = await fetchJson('/scripts');
         scriptsState = Array.isArray(scripts) ? scripts : [];
         renderScripts();
-        await refreshBounceTraders();
         setStatus(`Updated ${new Date().toLocaleTimeString()}`);
       } catch (err) {
         console.error(err);
@@ -604,95 +596,6 @@
       }
     })();
     return oandaInFlight;
-  };
-
-  const setBounceTradersStatus = (message, isError = false) => {
-    if (!bounceTradersStatus) return;
-    bounceTradersStatus.textContent = message || '';
-    bounceTradersStatus.style.color = isError ? '#fca5a5' : '#94a3b8';
-  };
-
-  const renderBounceTraders = (sessions) => {
-    if (!bounceTradersBody) return;
-    bounceTradersBody.innerHTML = '';
-    const rows = Array.isArray(sessions) ? sessions : [];
-    rows.forEach((session) => {
-      const tr = document.createElement('tr');
-      ['id', 'broker', 'instrument', 'side', 'strategy', 'account', 'started_at', 'status'].forEach((key) => {
-        const td = document.createElement('td');
-        td.textContent = String(session?.[key] ?? (key === 'broker' ? session?.market : '') ?? '');
-        if (key === 'status' && session?.detail) {
-          const detail = document.createElement('small');
-          detail.style.display = 'block';
-          detail.textContent = session.detail;
-          td.appendChild(detail);
-        }
-        tr.appendChild(td);
-      });
-      const actionTd = document.createElement('td');
-      const stopButton = document.createElement('button');
-      stopButton.type = 'button';
-      stopButton.className = 'action-btn danger';
-      stopButton.textContent = 'Stop';
-      stopButton.disabled = session?.running !== true;
-      stopButton.addEventListener('click', () => stopBounceTrader(session?.id, stopButton));
-      actionTd.appendChild(stopButton);
-      tr.appendChild(actionTd);
-      bounceTradersBody.appendChild(tr);
-    });
-    if (bounceTradersEmpty) bounceTradersEmpty.hidden = rows.length > 0;
-  };
-
-  const refreshBounceTraders = async (force = false) => {
-    if (!BOUNCE_TRADER_LOCAL_ENABLED || !bounceTradersPanel || !bounceTradersBody) return;
-    const script = scriptsState.find((item) => item?.name === 'bounce-trader');
-    if (script?.running !== true) {
-      renderBounceTraders([]);
-      setBounceTradersStatus('Bounce Trader is not running.');
-      return;
-    }
-    if (bounceTradersInFlight) {
-      if (!force) return bounceTradersInFlight;
-      await bounceTradersInFlight;
-    }
-    bounceTradersInFlight = (async () => {
-      setBounceTradersStatus('Loading running bounce traders...');
-      try {
-        const payload = await fetchJson(BOUNCE_TRADER_BASE + '/status');
-        renderBounceTraders(payload?.sessions);
-        const last = payload?.activity?.[0];
-        const problem = ['failed', 'triggered', 'uncertain'].includes(last?.status);
-        const note = problem ? (last?.detail || 'Check the latest Bounce Trader session.') : '';
-        setBounceTradersStatus(note || (payload?.sessions?.length ? '' : 'No active bounce trader sessions.'), problem);
-      } catch (err) {
-        console.error(err);
-        renderBounceTraders([]);
-        setBounceTradersStatus(err?.message || 'Failed to load running bounce traders.', true);
-      } finally {
-        bounceTradersInFlight = null;
-      }
-    })();
-    return bounceTradersInFlight;
-  };
-
-  const stopBounceTrader = async (sessionId, button) => {
-    const id = String(sessionId || '');
-    if (!id || !button || button.disabled) return;
-    button.disabled = true;
-    setBounceTradersStatus('Stopping bounce trader...');
-    try {
-      const response = await fetch(BOUNCE_TRADER_BASE + '/sessions/' + encodeURIComponent(id) + '/stop', {
-        cache: 'no-store',
-        method: 'POST',
-      });
-      if (!response.ok) throw new Error(`Request failed (${response.status})`);
-      renderBounceTraders([]);
-      await refreshBounceTraders(true);
-    } catch (err) {
-      console.error(err);
-      button.disabled = false;
-      setBounceTradersStatus(err?.message || 'Failed to stop bounce trader.', true);
-    }
   };
 
   const setPineStatus = (message, isErr = false) => {

@@ -394,6 +394,8 @@ class ExpiryQueue:
 
 class BybitTransport:
     """Only exact GET reconciliation and POST cancel are available; no write retries."""
+    categories = {"linear"}
+
     def __init__(self, scope):
         from bybit_credentials import resolve_bybit_credentials_for
         import httpx
@@ -406,7 +408,7 @@ class BybitTransport:
 
     def _request(self, method, path, params):
         allowed = {("GET", "/v5/order/realtime"), ("GET", "/v5/order/history"), ("POST", "/v5/order/cancel")}
-        if (method, path) not in allowed or params.get("category") != "linear" or not (params.get("orderId") or params.get("orderLinkId")):
+        if (method, path) not in allowed or params.get("category") not in self.categories or not (params.get("orderId") or params.get("orderLinkId")):
             raise ExpiryError("Only exact registered-order operations are allowed")
         stamp, window = str(utc_ms()), "5000"
         data = urlencode(sorted(params.items())) if method == "GET" else json.dumps(params, separators=(",", ":"))

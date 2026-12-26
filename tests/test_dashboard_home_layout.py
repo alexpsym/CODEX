@@ -50,9 +50,9 @@ def test_dashboard_home_removes_instrument_specs_recent_trades_open_orders() -> 
     assert 'id="dashboard-workspace-status"' in html
     assert 'id="dashboard-workspace-empty"' in html
     assert 'id="dashboard-workspace-frame"' in html
-    assert 'id="running-bounce-traders-panel"' in html
-    assert 'id="running-bounce-traders-body"' in html
-    assert 'id="running-bounce-traders-empty"' in html
+    assert 'id="running-bounce-traders-panel"' not in html
+    assert 'id="running-bounce-traders-body"' not in html
+    assert 'id="running-bounce-traders-empty"' not in html
     assert 'src="/merged/open-orders?_dashboard=1"' in html
     assert 'class="dashboard-main-content"' in html
     assert 'id="pine-scripts-panel"' in html
@@ -96,15 +96,12 @@ def test_dashboard_home_removes_instrument_specs_recent_trades_open_orders() -> 
     exit_slot_idx = html.find('id="exit-button-slot"')
     oanda_widget_idx = html.find('id="oanda-inactivity-widget"')
     workspace_idx = html.find('id="dashboard-workspace"')
-    bounce_idx = html.find('id="running-bounce-traders-panel"')
     equity_idx = html.find('id="journal-equity-panel"')
     pine_idx = html.find('id="pine-scripts-panel"')
     assert scripts_grid_idx != -1 and exit_slot_idx != -1
-    assert oanda_widget_idx != -1 and workspace_idx != -1 and bounce_idx != -1 and equity_idx != -1 and pine_idx != -1
+    assert oanda_widget_idx != -1 and workspace_idx != -1 and equity_idx != -1 and pine_idx != -1
     assert scripts_grid_idx < workspace_idx
-    assert workspace_idx < bounce_idx < equity_idx < pine_idx
-    assert '<section class="panel" id="running-bounce-traders-panel"' in html
-    assert html.count('id="running-bounce-traders-panel"') == 1
+    assert workspace_idx < equity_idx < pine_idx
 
     bounce_page = (ROOT / 'bybit_trigger_bounce_trader' / 'app.py').read_text(encoding='utf-8')
     assert 'Running bounce traders' not in bounce_page

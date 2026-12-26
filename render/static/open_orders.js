@@ -154,6 +154,30 @@
     }
   };
 
+  const bounceStopsInFlight = new Set();
+  const postBounceStop = async (row, button) => {
+    const id = row.bounce_session_id;
+    if (bounceStopsInFlight.has(id) ||
+        !window.confirm('Stop this Bounce session and cancel its pending entry if present?')) return;
+    bounceStopsInFlight.add(id);
+    button.disabled = true;
+    button.textContent = 'Stopping...';
+    try {
+      const result = await fetchJson('/apps/bybit_trigger_bounce_trader/sessions/' + encodeURIComponent(id) + '/stop',
+        95000, {method:'POST', headers:{Accept:'application/json'}});
+      if (result.ok !== true) throw new Error(result.message || 'Bounce stop was not verified.');
+      await refresh('manual');
+      setBadge(result.message || 'Check the Bounce session status.');
+    } catch (error) {
+      setBadge(safeDiagnostic(error?.message || error, 'Bounce stop could not be verified. Check broker exposure.'));
+    } finally {
+      bounceStopsInFlight.delete(id);
+      button.disabled = false;
+      button.textContent = 'Close';
+      render(window.__openOrdersItems || [], window.__openOrdersErrors || [], window.__openOrdersWarnings || []);
+    }
+  };
+
   const postClose = async (row, btn) => {
     btn.disabled = true; const prev = btn.textContent; btn.textContent = 'Submitting...';
     const key = brokerObjectKey(row); const action = actionLabelFor(row)?.toLowerCase() === 'cancel' ? 'cancel' : 'close';
@@ -240,6 +264,19 @@
       btn.title=localRemovalDescription;btn.setAttribute('aria-label','Remove from LTT. '+localRemovalDescription);
       btn.addEventListener('click',()=>postLocalRemoval(row,btn));cell.appendChild(btn);
       if(state?.error){const error=document.createElement('span');error.setAttribute('role','alert');error.textContent=state.error;cell.appendChild(error);}
+      return;
+    }
+    const kind = String(row.type || '').toLowerCase();
+    if (row.bounce_session_id && ['bounce', 'order'].includes(kind)) {
+      if (!allowAction || row.bounce_can_stop !== true) { cell.textContent = '?'; return; }
+      const button = document.createElement('button');
+      button.type = 'button';
+      button.className = 'action-btn';
+      button.disabled = bounceStopsInFlight.has(row.bounce_session_id);
+      button.textContent = button.disabled ? 'Stopping...' : 'Close';
+      button.title = 'Stop Bounce Trader and verify its pending entry';
+      button.addEventListener('click', () => postBounceStop(row, button));
+      cell.appendChild(button);
       return;
     }
     const label=actionLabelFor(row); if(!allowAction||!label||!isActionableRow(row)){cell.textContent='—';return;} const required=['broker','account','category','instrument','id','type']; const missing=required.some((k)=>!String(row[k]??'').trim()); if(missing){cell.textContent='—';return;} const key=brokerObjectKey(row); const state=pendingManualActions.get(key); if(state&&['submitting','accepted_verifying'].includes(state.verifyStatus)){cell.textContent='Verifying...'; return;} const btn=document.createElement('button'); btn.type='button'; btn.className='action-btn'; btn.textContent=label; btn.addEventListener('click',()=>postClose(row,btn)); cell.appendChild(btn);

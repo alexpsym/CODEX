@@ -11,6 +11,7 @@ from typing import Dict, List, Optional
 import requests
 
 from shared import oanda_api, oanda_risk
+from shared.bounce_control import StopRequested, record_submission, worker_checkpoint, worker_mutation
 from shared.bounce_sessions import WorkerStatus, entry_approach, entry_trigger, entry_wait_detail
 
 MODE = (os.getenv("OANDA_MODE") or "demo").strip().lower()
@@ -386,6 +387,7 @@ def _place_pending_order(instrument: str, trigger_price: float, *, tracked_id=""
         blocked = entry_wait_detail(approach, armed=bool(tracked_id))
         if blocked:
             raise TriggerMoved(blocked, approach)
+    record_submission(SESSION_ID, account_id=account_id)
     if reporter:
         reporter.publish("submitting", detail="Waiting for broker acknowledgement.", submission_attempted=True,
                          approach=approach)
@@ -418,6 +420,7 @@ def main() -> None:
     waiting_since = None
     while True:
         try:
+            worker_checkpoint(SESSION_ID)
             existing = None
             if tracked_order_id:
                 try:
@@ -444,8 +447,9 @@ def main() -> None:
             tick = _tick_size(INSTRUMENT)
             trigger = entry_trigger(level, ENTRY_OFFSET_TICKS, tick, SIDE) if STRATEGY == "ema" else level
             if existing is None or not _same(float(existing["price"]), trigger, tick):
-                tracked_order_id = _place_pending_order(INSTRUMENT, trigger, tracked_id=tracked_order_id,
-                                                         reporter=reporter, indicator=level)
+                with worker_mutation(SESSION_ID):
+                    tracked_order_id = _place_pending_order(INSTRUMENT, trigger, tracked_id=tracked_order_id,
+                                                             reporter=reporter, indicator=level)
                 print(f"[{_iso_now()}] acknowledged pending order {tracked_order_id} requested trigger={trigger:.5f}")
                 reporter.publish("reconciling", order_id=tracked_order_id, indicator=level, trigger=None,
                                  confirmed_trigger=None,
@@ -454,6 +458,8 @@ def main() -> None:
                 reporter.publish("armed", indicator=level, detail="", approach=None)
         except TriggerMoved as exc:
             reporter.publish("armed" if tracked_order_id else "monitoring", detail=str(exc), approach=exc.approach)
+        except StopRequested:
+            return
         except Exception as exc:
             state = "uncertain" if reporter.fields.get("submission_attempted") else "failed"
             reporter.publish(state, detail=f"Worker could not continue ({type(exc).__name__}). Check pricing and the session log.")

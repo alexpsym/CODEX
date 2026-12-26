@@ -17608,22 +17608,6 @@ HTML_TEMPLATE = """<!DOCTYPE html>
                     ></iframe>
                 </section>
 
-                <section class="panel" id="running-bounce-traders-panel" aria-label="Running Bounce Traders">
-                    <div class="panel-header">
-                        <div>
-                            <h2>Running Bounce Traders</h2>
-                            <p id="running-bounce-traders-status">Loading running bounce traders...</p>
-                        </div>
-                    </div>
-                    <div class="table-wrap">
-                        <table id="running-bounce-traders-table">
-                            <thead><tr><th>Session</th><th>Broker</th><th>Instrument</th><th>Side</th><th>Strategy</th><th>Account</th><th>Started</th><th>Status</th><th>Action</th></tr></thead>
-                            <tbody id="running-bounce-traders-body"></tbody>
-                        </table>
-                    </div>
-                    <p class="meta" id="running-bounce-traders-empty" hidden>No active bounce trader sessions.</p>
-                </section>
-
                 <section class="panel" id="journal-equity-panel" aria-label="Account equity curve">
                     <div class="panel-header">
                         <div>
@@ -18209,6 +18193,9 @@ def _app_proxy_timeout_seconds(
         and str(method).strip().upper() == "POST"
     ):
         return FXWEEKEND_RUN_NOW_PROXY_TIMEOUT_SECONDS
+    if (script_name == "bybit_trigger_bounce_trader" and method.upper() == "POST"
+            and re.fullmatch(r"sessions/(?:stop-all|(?:bb|oa)-[0-9a-f]{12}/stop)", path.strip("/"))):
+        return 90.0
     return 30.0
 
 
@@ -41613,6 +41600,8 @@ async def close_open_order(item: Dict[str, Any] = Body(...)) -> JSONResponse:
 
     if not broker or not item_type or not item_id:
         raise HTTPException(status_code=400, detail="Missing broker/type/id in request.")
+    if item.get("bounce_session_id") and item_type in {"bounce", "order"}:
+        raise HTTPException(status_code=409, detail="Use the Bounce session Close action to stop its worker and pending entry.")
 
     action = "cancel" if item_type == "order" else "close"
     action_requested = False

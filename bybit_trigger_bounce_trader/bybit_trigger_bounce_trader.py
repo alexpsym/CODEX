@@ -40,6 +40,7 @@ from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
 import requests
+from shared.bounce_control import StopRequested, execution_identity, record_submission, worker_checkpoint, worker_mutation
 from bybit_demo_tpsl_cache import cache_bybit_demo_tpsl_request
 
 ROOT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -571,6 +572,7 @@ def _place_or_amend_conditional_market(
         "triggerPrice": f"{trigger_price:.12f}".rstrip("0").rstrip("."),
     }
 
+    record_submission(SESSION_ID, execution_identity=execution_identity(MODE, BASE_URL, API_KEY))
     if reporter:
         reporter.publish("submitting", detail="Waiting for broker acknowledgement.", submission_attempted=True,
                          approach=approach)
@@ -781,7 +783,8 @@ def _advance_tracked_entry(symbol: str, tracked: dict, reporter=None) -> str:
         # A symbol match alone does not identify a position safe to modify.
         pos = _get_open_position(symbol)
         if pos is not None and _owns_filled_position(symbol, pos, row):
-            _apply_trading_stop_from_fill(symbol=symbol, tick=_get_instrument_filters(symbol).tick_size, position=pos)
+            with worker_mutation(SESSION_ID):
+                _apply_trading_stop_from_fill(symbol=symbol, tick=_get_instrument_filters(symbol).tick_size, position=pos)
     _terminal_log(symbol, tracked["link"], tracked["id"], state)
     return state
 
@@ -1113,8 +1116,10 @@ def main() -> None:
     tracked_orders: Dict[str, dict] = {}
     consecutive_read_errors = 0
     stage = "startup"
+    reporter.publish("starting", execution_identity=execution_identity(MODE, BASE_URL, API_KEY))
     while True:
         try:
+            worker_checkpoint(SESSION_ID)
             if active_symbols is None:
                 active_symbols = _normalize_runtime_symbols(SYMBOLS)
             for sym in list(active_symbols):
@@ -1215,11 +1220,12 @@ def main() -> None:
 
                     try:
                         stage = "conditional order"
-                        order_id = _place_or_amend_conditional_market(
-                            symbol=sym, side=side, qty=qty, trigger_price=trigger, trigger_direction=trig_dir,
-                            tp=tp, sl=sl, order_link_id=order_link_id, tracked_order_id=tracked["id"] if tracked else None,
-                            reporter=reporter, indicator=raw_level,
-                        )
+                        with worker_mutation(SESSION_ID):
+                            order_id = _place_or_amend_conditional_market(
+                                symbol=sym, side=side, qty=qty, trigger_price=trigger, trigger_direction=trig_dir,
+                                tp=tp, sl=sl, order_link_id=order_link_id, tracked_order_id=tracked["id"] if tracked else None,
+                                reporter=reporter, indicator=raw_level,
+                            )
                     except TriggerMoved as exc:
                         state = "reconciling" if exc.broker_rejection else "armed" if tracked else "monitoring"
                         reporter.publish(state, detail=str(exc), approach=exc.approach)
@@ -1259,7 +1265,7 @@ def main() -> None:
             reporter.publish("reconciling" if submitted else "monitoring",
                              detail=f"{exc} Retrying read only ({consecutive_read_errors}/5).", approach=None)
             time.sleep(max(POLL_SECONDS, exc.retry_after, min(16, 2 ** (consecutive_read_errors - 1))))
-        except KeyboardInterrupt:
+        except (StopRequested, KeyboardInterrupt):
             print("Stopped.")
             return
         except Exception as exc:

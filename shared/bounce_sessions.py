@@ -87,16 +87,22 @@ def _legacy_activity(lines, session):
     return {}
 
 
-def session_view(session, log_dir, *, now=None):
+def session_view(session, log_dir, *, now=None, observe_worker=False):
     session = dict(session)
     sid = session.get("id")
     at = time.time() if now is None else now
     stored = session.get("status", "")
     if not isinstance(sid, str) or not re.fullmatch(r"(bb|oa)-[0-9a-f]{12}", sid):
         return dict(session, status="failed", running=False)
+    if session.get("stop_status") and not observe_worker:
+        state = session["stop_status"]
+        return dict(session, status=state, running=False, monitoring=False, detail=session.get("stop_detail", ""),
+                    can_stop=state == "stop_pending",
+                    transition_pending=state == "filled" and at < session.get("transition_until", 0))
     legacy_row = not session.get("lifecycle_version") and stored in {"running", "stopped"}
     if stored in TERMINAL and not legacy_row:
-        return dict(session, running=False, monitoring=False,
+        return dict(session, running=False, monitoring=False, can_stop=stored in {"uncertain", "triggered"} or
+                    (stored == "stopped" and bool(session.get("submission_attempted"))),
                     transition_pending=stored in {"triggered", "filled"} and at < session.get("transition_until", 0))
     event = {}
     legacy = {}
@@ -120,12 +126,12 @@ def session_view(session, log_dir, *, now=None):
     except OSError:
         pass
     if legacy:
-        return {**session, **legacy, "running": False, "monitoring": False}
-    if stored == "stopped":
-        return dict(session, running=False, monitoring=False)
+        return {**session, **legacy, "running": False, "monitoring": False, "can_stop": True}
+    if stored == "stopped" and not observe_worker:
+        return dict(session, running=False, monitoring=False, can_stop=bool(session.get("submission_attempted")))
     state = event.get("state", "starting")
     for key in ("detail", "account_id", "order_id", "trade_id", "trigger", "indicator", "submission_attempted",
-                "approach", "confirmed_trigger"):
+                "approach", "confirmed_trigger", "execution_identity"):
         if key in event:
             session[key] = event[key]
     if state in ACTIVE:
@@ -143,6 +149,7 @@ def session_view(session, log_dir, *, now=None):
         session["detail"] = " ".join(filter(None, (session.get("detail"), summary)))
     transition = state in {"triggered", "filled"} and bool(event) and at - event["at"] <= 60
     return dict(session, status=state, running=state in ACTIVE, monitoring=state in {"monitoring", "armed"},
+                can_stop=state in ACTIVE | {"uncertain", "triggered"} or (state == "failed" and stored in ACTIVE),
                 transition_pending=transition, transition_until=event["at"] + 60 if transition else 0)
 
 
@@ -150,7 +157,7 @@ def publish_rows(sessions, items):
     """Decorate native rows and bridge acknowledgements using the same local display identity."""
     for session in sessions:
         state = session["status"]
-        if state not in ACTIVE | {"uncertain", "filled", "triggered"}:
+        if state not in ACTIVE | {"uncertain", "filled", "triggered", "stop_pending", "cancelled"} and not session.get("can_stop"):
             continue
         broker, account, category = (str(session.get(k, "")).casefold() for k in ("broker", "account", "category"))
         symbol = str(session.get("instrument", "")).upper()
@@ -160,7 +167,6 @@ def publish_rows(sessions, items):
         trade = str(session.get("trade_id") or "")
         ident = f"bounce:{session['id']}"
         orders, positions = [], []
-        scoped_position = False
         for row in items:
             if (str(row.get("broker", "")).casefold(), str(row.get("account", "")).casefold(),
                     str(row.get("category", "")).casefold(), str(row.get("instrument", "")).upper()) != (broker, account, category, symbol):
@@ -171,10 +177,11 @@ def publish_rows(sessions, items):
             if row_side != side or row.get("bounce_session_id"):
                 continue
             kind = str(row.get("type", "")).casefold()
-            if kind in {"position", "trade"}:
-                scoped_position = True
             refs = row.get("raw_refs") or {}
-            if kind == "order" and ((order_id and order_id == str(row.get("id"))) or (link and link == row.get("order_link_id"))):
+            native_id, native_link = str(row.get("id") or ""), str(row.get("order_link_id") or "")
+            link_matches = link and (link == native_link or (broker == "oanda" and native_link.startswith(link + "-")))
+            if kind == "order" and ((order_id and order_id == native_id and (not native_link or link_matches))
+                    or (not order_id and link and link == native_link)):
                 orders.append(row)
             if kind in {"position", "trade"} and (
                 (broker == "oanda" and trade and trade == str(row.get("id")))
@@ -183,9 +190,17 @@ def publish_rows(sessions, items):
                     (refs.get("order_ids_complete") is True and order_id in (refs.get("order_ids") or []))))
             ):
                 positions.append(row)
+        if state == "cancelled":
+            if len(orders) == 1:
+                items.remove(orders[0])
+            continue
         exact = positions if len(positions) == 1 else orders
         if len(exact) == 1:
             exact[0].update(bounce_session_id=session["id"], display_id=ident, bounce_detail=session.get("detail"))
+            if exact is orders:
+                exact[0]["bounce_can_stop"] = session.get("can_stop", state in ACTIVE | {"uncertain", "stop_pending"})
+                if state == "stop_pending":
+                    exact[0]["status"] = "Bounce stop awaiting verification"
             test = session.get("is_test_trade")
             row = exact[0]
             refs = row.get("raw_refs") or {}
@@ -198,12 +213,19 @@ def publish_rows(sessions, items):
                 for order in orders:
                     if state == "filled" or order.get("source_stale") or order.get("source_pending"):
                         items.remove(order)
-        elif not exact and not scoped_position and (state in ACTIVE | {"uncertain"}
+                    else:
+                        # A real remaining entry after a partial fill is distinct
+                        # from the position. Its cancel still needs the worker fence.
+                        order.update(bounce_session_id=session["id"], bounce_detail=session.get("detail"),
+                                     bounce_can_stop=session.get("can_stop", state in ACTIVE | {"uncertain", "stop_pending"}))
+        elif not exact and (state in ACTIVE | {"uncertain", "stop_pending"} or session.get("can_stop")
                 or (state in {"triggered", "filled"} and session.get("transition_pending"))):
             status = {"starting": "Bounce waiting for worker", "monitoring": "Bounce waiting to arm",
+                      "stop_pending": "Bounce stop awaiting verification", "failed": "Bounce worker unverified",
+                      "stopped": "Bounce order awaiting verification",
                       "submitting": "Bounce waiting for acknowledgement", "armed": "Bounce waiting for broker row",
                       "reconciling": "Bounce waiting for broker status", "uncertain": "Bounce waiting for verification", "triggered": "Triggered; awaiting fill",
-                      "filled": "Filled; awaiting broker position"}[state]
+                      "filled": "Filled; awaiting broker position"}.get(state, "Bounce awaiting verification")
             approach = session.get("approach") or {}
             if state == "monitoring" and "distance" in approach:
                 if approach["distance"] < 0:
@@ -214,5 +236,6 @@ def publish_rows(sessions, items):
                               instrument=symbol, account=account, category=category, side=side.title(),
                               type="Bounce", status=status, current_price=approach.get("quote", session.get("trigger")),
                               order_price=session.get("confirmed_trigger"), bounce_detail=session.get("detail"),
+                              bounce_can_stop=session.get("can_stop", state in ACTIVE | {"uncertain", "stop_pending"}),
                               is_test_trade={True: "Yes", False: "No"}.get(session.get("is_test_trade"))))
     return items
