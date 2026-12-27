@@ -163,7 +163,7 @@ def publish_rows(sessions, items):
         symbol = str(session.get("instrument", "")).upper()
         side = str(session.get("side", "")).casefold()
         order_id = str(session.get("order_id") or "")
-        link = str(session.get("order_link_id") or "")
+        link = str(session.get("verified_order_link_id") or session.get("order_link_id") or "")
         trade = str(session.get("trade_id") or "")
         ident = f"bounce:{session['id']}"
         orders, positions = [], []

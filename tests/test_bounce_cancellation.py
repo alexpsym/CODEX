@@ -350,6 +350,7 @@ def test_bounce_mounted_edge_stop_controls(monkeypatch, tmp_path):
                              session(id=last, instrument="THIRDUSDT")])
     for sid in (SID, other, last):
         event(app, sid)
+    native_broker = control.broker_orders
     monkeypatch.setattr(control, "broker_orders", lambda _: BrokerFixture())
     received = []
     errors = []
@@ -495,6 +496,10 @@ def test_bounce_mounted_edge_stop_controls(monkeypatch, tmp_path):
             wait_for("document.querySelector('.notice.ok')?.textContent.includes('Stopped or cancelled 1')")
             assert ("POST", "/bounce/sessions/stop-all") in received
             assert all(r["status"] == "stopped" for r in app._session_views())
+            from test_bounce_terminal_history import check_mounted_history
+            # Switch from the managed-worker fixture to terminal legacy entries.
+            monkeypatch.setattr(control, "broker_orders", native_broker)
+            check_mounted_history(app, monkeypatch, origin, devtools, wait_for, evaluate, received)
             assert not errors
             got_browser = True
             try:

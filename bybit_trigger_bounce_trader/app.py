@@ -23,7 +23,7 @@ if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
 from shared.bounce_sessions import ACTIVE, TERMINAL, session_view
-from shared.bounce_control import SESSION_PATTERN, control_lock, load_sessions, reconcile_stop, save_sessions
+from shared.bounce_control import SESSION_PATTERN, control_lock, legacy_terminal, load_sessions, reconcile_stop, save_sessions
 from shared.bounce_process import legacy_worker
 from shared.env_bootstrap import load_master_env
 from shared.symbol_resolution import normalize_oanda_symbol_query, resolve_bybit_symbol_from_choices
@@ -325,7 +325,31 @@ def _refresh_sessions() -> None:
 
 def _session_views():
     _refresh_sessions()
-    return [session_view(row, SESSION_LOG_DIR) for row in reversed(_load_bounce_traders())]
+    views = [session_view(row, SESSION_LOG_DIR) for row in reversed(_load_bounce_traders()) if not row.get("history_dismissed_at")]
+    for view in views:
+        view["can_dismiss"] = _can_dismiss(view)
+    return views
+
+
+def _can_dismiss(view):
+    if view.get("can_stop") or view.get("running"):
+        return False
+    if view.get("worker_fenced") and view.get("stop_status") in {"stopped", "cancelled", "filled"}:
+        return True
+    return bool(view.get("lifecycle_version") and view.get("order_id") and
+                view.get("submission_attempted") and view.get("status") in {"cancelled", "filled"})
+
+
+def _dismiss_history(session_id):
+    with control_lock(BOUNCE_TRADERS_PATH):
+        rows = _load_bounce_traders()
+        row = next((r for r in rows if r.get("id") == session_id), None)
+        if row is None or not _can_dismiss(session_view(row, SESSION_LOG_DIR)):
+            return False
+        if not row.get("history_dismissed_at"):
+            row["history_dismissed_at"] = _utc_now_iso()
+            _save_bounce_traders(rows)
+        return True
 
 
 def _start_bybit_session(config: Dict[str, str], symbol: str) -> str:
@@ -478,8 +502,9 @@ def _stop_session(session_id: str):
             def record_attempt(order_id):
                 _update_session(session_id, cancel_attempted=True, cancel_order_id=order_id, order_id=order_id)
 
-            outcome = reconcile_stop(saved, record_attempt)
-            if outcome["stop_status"] == "filled":
+            historical = legacy_terminal(saved, SESSION_LOG_DIR)
+            outcome = reconcile_stop(saved, record_attempt, historical=historical)
+            if outcome["stop_status"] == "filled" and not historical:
                 outcome["transition_until"] = time.time() + 60
             saved = _update_session(session_id, **outcome)
     except TimeoutError:
@@ -518,17 +543,29 @@ def index() -> str:
     error = ""
     message = ""
     action = request.form.get("action") if request.method == "POST" else None
-    if action in {"stop", "stop-one"}:
+    if action == "dismiss":
+        try:
+            if _dismiss_history(request.form.get("session_id", "")):
+                message = "Dismissed from history. The session record is preserved."
+            else:
+                error = "Only a resolved terminal session can be dismissed."
+        except (OSError, ValueError, TimeoutError):
+            error = "History dismissal could not be saved."
+    elif action in {"stop", "stop-one"}:
         if action == "stop":
             results = _stop_all_sessions()
             stopped = sum(r["status"] in {"stopped", "cancelled"} for r in results)
             pending = sum(r["status"] == "stop_pending" for r in results)
             filled = sum(r["status"] in {"filled", "triggered"} for r in results)
             message = f"Stopped or cancelled {stopped}. Pending verification {pending}. Filled or triggered {filled}."
+            if pending:
+                error, message = message, ""
         else:
             try:
                 result = _stop_session(request.form.get("session_id", ""))
                 message = (result.get("detail") or "Session is already finished.") if result else "Bounce session not found."
+                if not result or result["status"] == "stop_pending":
+                    error, message = message, ""
             except (OSError, ValueError):
                 error = "Session stop could not be saved. Check the Bounce status and retry."
     elif request.method == "POST":
@@ -841,6 +878,11 @@ FORM_HTML = """
             <input type="hidden" name="session_id" value="{{ row.id }}" />
             <button type="submit" name="action" value="stop-one" class="danger">{{ 'Check stop' if row.status == 'stop_pending' else 'Stop' }}</button>
           </form>
+        {% elif row.can_dismiss %}
+          <form method="post">
+            <input type="hidden" name="session_id" value="{{ row.id }}" />
+            <button type="submit" name="action" value="dismiss">Dismiss from history</button>
+          </form>
         {% endif %}
         </td></tr>{% endfor %}</tbody>
       </table>
@@ -959,11 +1001,11 @@ FORM_HTML = """
                 row.insertCell().textContent = session[key] || '';
               }
               const action = row.insertCell();
-              if (session.can_stop) {
+              if (session.can_stop || session.can_dismiss) {
                 const form = document.createElement('form');
                 form.method = 'post';
                 form.addEventListener('submit', event => {
-                  if (!window.confirm('Stop this Bounce session and cancel its pending entry if present?')) event.preventDefault();
+                  if (session.can_stop && !window.confirm('Stop this Bounce session and cancel its pending entry if present?')) event.preventDefault();
                 });
                 const id = document.createElement('input');
                 id.type = 'hidden';
@@ -972,9 +1014,9 @@ FORM_HTML = """
                 const button = document.createElement('button');
                 button.type = 'submit';
                 button.name = 'action';
-                button.value = 'stop-one';
-                button.className = 'danger';
-                button.textContent = session.status === 'stop_pending' ? 'Check stop' : 'Stop';
+                button.value = session.can_stop ? 'stop-one' : 'dismiss';
+                if (session.can_stop) button.className = 'danger';
+                button.textContent = session.can_stop ? (session.status === 'stop_pending' ? 'Check stop' : 'Stop') : 'Dismiss from history';
                 form.append(id, button);
                 action.appendChild(form);
               }

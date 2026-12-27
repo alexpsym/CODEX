@@ -406,17 +406,20 @@ class BybitTransport:
         self.scope, self.key, self.secret = current, key, secret
         self.client = httpx.Client(timeout=5., follow_redirects=False)
 
-    def _request(self, method, path, params):
+    def _operation(self, method, path, params):
         allowed = {("GET", "/v5/order/realtime"), ("GET", "/v5/order/history"), ("POST", "/v5/order/cancel")}
         if (method, path) not in allowed or params.get("category") not in self.categories or not (params.get("orderId") or params.get("orderLinkId")):
             raise ExpiryError("Only exact registered-order operations are allowed")
+        return {"/v5/order/realtime": "realtime", "/v5/order/history": "history", "/v5/order/cancel": "cancel"}[path]
+
+    def _request(self, method, path, params):
+        operation = self._operation(method, path, params)
         stamp, window = str(utc_ms()), "5000"
         data = urlencode(sorted(params.items())) if method == "GET" else json.dumps(params, separators=(",", ":"))
         signature = hmac.new(self.secret.encode(), (stamp + self.key + window + data).encode(), hashlib.sha256).hexdigest()
         headers = {"X-BAPI-API-KEY": self.key, "X-BAPI-TIMESTAMP": stamp, "X-BAPI-RECV-WINDOW": window,
                    "X-BAPI-SIGN": signature, "X-BAPI-SIGN-TYPE": "2", "Content-Type": "application/json"}
         url = self.scope.environment + path
-        operation = {"/v5/order/realtime": "realtime", "/v5/order/history": "history", "/v5/order/cancel": "cancel"}[path]
         try:
             response = self.client.request(method, url + ("?" + data if method == "GET" else ""),
                                            headers=headers, **({"content": data} if method == "POST" else {}))
