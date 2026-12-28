@@ -21787,6 +21787,8 @@ def _trade_log_header_map(ws):
     for r in header_rows:
         for c in columns:
             label = str(ws.cell(r, c).value or '').strip()
+            if label == 'Target Distance (%)':
+                label = 'Target Distance'
             if label in TRADE_LOG_HEADERS:
                 if label in actual and actual[label] != c:
                     raise ValueError('Ambiguous saved Trade Log header: ' + label)
@@ -21848,6 +21850,50 @@ def read_master_journal_source(
         wb = load_workbook(source, data_only=True)
         try:
             result = _read_master_journal_source(wb)
+            ownership = _saved_journal_ownership(wb)
+            bindings = ownership.get("bounce_openings") or {}
+            if bindings:
+                ws = wb[TRADE_LOG_SHEET]
+                columns = _trade_log_header_map(ws)
+                id_column = columns['Row ID']
+                row_numbers = {str(cell.value): cell.row for (cell,) in ws.iter_rows(min_col=id_column, max_col=id_column)
+                               if cell.value is not None}
+            for item in result.get("items", []):
+                binding = bindings.get(str(item.get("id") or ""))
+                if not isinstance(binding, dict):
+                    continue
+                opening = binding["opening"]
+                label = str(item.get("account") or "").strip().lower()
+                account = {"oanda demo":"demo", "oanda live":"live"}.get(label, label) if opening["broker"] == "oanda" else label
+                row_scope, _ = _trade_folder_identity(dict(item, broker=opening["broker"], account=account,
+                                          category=opening["category"], account_id=opening.get("account_id")))
+                expected_scope, _ = _trade_folder_identity(opening)
+                if row_scope == expected_scope and str(item.get("side") or "").casefold() == str(opening["side"]).casefold():
+                    item["broker"] = opening["broker"]
+                    item["category"] = opening["category"]
+                    if opening.get("account_id"):
+                        item["account_id"] = opening["account_id"]
+                    refs = dict(item.get("raw_refs") or {}, bounce_session_id=binding["session"])
+                    if opening.get("order_id"):
+                        refs["opening_order_ids"] = [opening["order_id"]]
+                    if opening.get("trade_id"):
+                        refs["tradeID"] = opening["trade_id"]
+                    if opening.get("order_link_id"):
+                        refs["orderLinkId"] = opening["order_link_id"]
+                    item["raw_refs"] = refs
+                    authored = set(item.get("manual_override_fields") or ())
+                    for header, field in {**QUALITY_ANALYSIS_FIELD_MAP, "Test":"is_test_trade", "Setup":"setup",
+                            "Timeframe":"timeframe", "Order":"order_type", "Stop Loss Price":"stop_loss",
+                            "Target Price":"take_profit", "R-Multiple":"r_multiple"}.items():
+                        key = json.dumps([TRADE_LOG_SHEET, str(item["id"]), header])
+                        if header not in columns:
+                            continue
+                        cell = ws.cell(row_numbers[str(item["id"])], columns[header])
+                        previous = ownership["cells"].get(key)
+                        if key in ownership.get("protected", {}) or (previous is not None and _saved_journal_value(cell) != previous):
+                            authored.add(field)
+                    if authored:
+                        item["manual_override_fields"] = sorted(authored)
             overrides = _journal_manual_overrides(wb)
         finally:
             wb.close()
@@ -24328,6 +24374,22 @@ def _remove_saved_test_folder_links(candidate, source, ownership, source_rows, t
             resealed.unlink(missing_ok=True)
 
 
+def _saved_bounce_bindings(incoming, previous, eligible_ids):
+    bindings = dict(previous)
+    for row in incoming:
+        rid = str(row.get('id') or '')
+        refs = row.get('raw_refs') or {}
+        opening = refs.get('bounce_opening') or {}
+        if (rid not in eligible_ids or not refs.get('bounce_session_id') or opening.get('broker') not in {'bybit', 'oanda'}
+                or not (opening.get('order_id') or opening.get('trade_id'))):
+            continue
+        binding = dict(session=refs['bounce_session_id'], opening=opening)
+        if rid in bindings and bindings[rid] != binding:
+            raise ValueError('Bounce execution ownership changed for an existing journal row')
+        bindings[rid] = binding
+    return bindings
+
+
 def _saved_journal_update(path, snapshot, *, incremental, account_balance=None,
                           expected_survivor_row_ids=None, statistics_builder=None, new_row_ids=None,
                           stop_resync=False):
@@ -24349,11 +24411,54 @@ def _saved_journal_update(path, snapshot, *, incremental, account_balance=None,
             raise ValueError('; '.join(issues) or 'Trade Log identity mapping unavailable')
         incoming = [dict(r) for r in snapshot.get('items', [])]
         snapshot = deepcopy(snapshot)
-        numbering = assign_trade_numbers_and_create_folders(incoming, workbook_path=path) if incremental else {}
+        numbering = {}
         balance_expected, balance_metadata = None, {}
         if incremental:
             saved = read_master_journal_source(path, workbook_bytes=original)
             by_id = {str(r.get('id')): r for r in saved.get('items', [])}
+            # A replay can contribute exact opening provenance while leaving every
+            # journal value untouched. Preserve the complete saved package in that case.
+            ids = {str(r.get('id')) for r in incoming}
+            bindings = _saved_bounce_bindings(incoming, record.get('bounce_openings') or {}, by_id)
+            same = bool(incoming and account_balance is None and ids <= by_id.keys() and ids <= bindings.keys())
+            for row in incoming if same else ():
+                rid = str(row['id'])
+                stored = by_id[rid]
+                if not (row.get('raw_refs') or {}).get('bounce_opening'):
+                    same = False
+                    break
+                current = _trade_log_row_values(row)
+                prior = _trade_log_row_values(stored)
+                same = (all(_incremental_value_equal(current[key], prior[key]) for key in current)
+                        and all((cell := old.get(json.dumps([TRADE_LOG_SHEET, rid, header]))) is not None
+                                and _incremental_value_equal(current[header], cell.value) for header in ('Stop Loss Distance', 'Target Distance', 'R-Multiple')))
+                if not same:
+                    break
+            if same:
+                if bindings != record.get('bounce_openings'):
+                    protected = dict(record.get('protected') or {})
+                    for key, cell in old.items():
+                        previous = protected.get(key, record['cells'].get(key))
+                        current_value = _saved_journal_value(cell)
+                        if previous is not None and previous != current_value:
+                            protected[key] = current_value
+                    next_record = dict(record, protected=protected, bounce_openings=bindings)
+                    _saved_journal_patch(original, candidate, source, {}, next_record, compact_trade_rows=False)
+                    with zipfile.ZipFile(BytesIO(original)) as prior_zip, zipfile.ZipFile(candidate) as new_zip:
+                        if (prior_zip.namelist() != new_zip.namelist() or any(prior_zip.read(name) != new_zip.read(name)
+                                for name in prior_zip.namelist() if name != 'xl/workbook.xml')):
+                            raise ValueError('Execution binding changed another workbook part')
+                    verification = verify_saved_journal_workbook(candidate)
+                    if not verification or not verification.get('ok'):
+                        raise ValueError('Execution binding candidate failed verification: ' + str(verification))
+                if _saved_journal_identity(path) != original_identity or path.read_bytes() != original:
+                    raise RuntimeError('Saved journal changed during execution binding')
+                if candidate.exists():
+                    os.replace(candidate, path)
+                return dict(ok=True, path=str(path), affected_row_ids=sorted(ids), updated_row_ids=[], inserted_row_ids=[],
+                            published_sha256=hashlib.sha256(path.read_bytes()).hexdigest(), deferred_derived_refresh=True,
+                            diagnostics=dict(preservation_contract_verified=True, trade_numbering=numbering, changed_cells=[]))
+            numbering = assign_trade_numbers_and_create_folders(incoming, workbook_path=path)
             by_id.update({str(r.get('id')): r for r in incoming})
             snapshot = dict(saved, items=list(by_id.values()))
             if account_balance is not None:
@@ -24410,7 +24515,13 @@ def _saved_journal_update(path, snapshot, *, incremental, account_balance=None,
                         # Keep the number and relationship together until the
                         # audited package step can remove the exact owned link.
                         preprotected.add(json.dumps([TRADE_LOG_SHEET, identity, TRADE_NUMBER_HEADER]))
-                for header, field in field_map.items():
+                fields = field_map
+                if (row.get('raw_refs') or {}).get('bounce_session_id'):
+                    fields = {**field_map, 'Test':'is_test_trade', 'Setup':'setup', 'Pattern':'pattern', 'EMA':'ema',
+                              'VWAP':'vwap', 'ATHS/ATLS':'aths_atls', 'Round Number':'round_number',
+                              'Order':'order_type', 'Timeframe':'timeframe', 'Target Price':'take_profit',
+                              'Target Distance':'target_distance_pct'}
+                for header, field in fields.items():
                     key = json.dumps([TRADE_LOG_SHEET, identity, header]); cell = old.get(key)
                     if cell is None or field not in saved:
                         continue
@@ -24666,6 +24777,9 @@ def _saved_journal_update(path, snapshot, *, incremental, account_balance=None,
                                preserved=True, balance_metadata=balance_metadata,
                                ranges=deepcopy(record.get('ranges', {})),
                                legacy=record.get('legacy', not bool(record['cells'])))
+            bindings = _saved_bounce_bindings(incoming, record.get('bounce_openings') or {}, seen)
+            if bindings:
+                next_record['bounce_openings'] = bindings
             if saved_stop_metrics:
                 next_record['saved_stop_metrics'] = sorted(saved_stop_metrics)
             if authored_stop_metrics:
@@ -24678,6 +24792,8 @@ def _saved_journal_update(path, snapshot, *, incremental, account_balance=None,
             test_ids = {rid for rid, row in saved_rows.items()
                         if rid.startswith('pepperstone_mt5:') and row.get('row_type') == 'trade'
                         and row.get('is_test_trade') is True}
+            test_ids.update(str(row['id']) for row in effective if row.get('id') in bindings
+                            and row.get('is_test_trade') is True and row.get('row_type') == 'trade')
             if test_ids and not stop_repair_only:
                 _remove_saved_test_folder_links(candidate, source, record, row_index[TRADE_LOG_SHEET], test_ids)
                 filled = proposal.with_suffix('.test-fill.xlsx')

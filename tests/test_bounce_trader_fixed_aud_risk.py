@@ -67,10 +67,22 @@ def test_oanda_fixed_aud_sizing_uses_shared_rules_and_fails_closed(monkeypatch) 
     assert precision == 5
     assert worker._place_pending_order("EUR_USD", 1.1) == "order-1"
     assert len(posts) == 1
+    # Run the managed polling loop with an explicit budget revision. A USD home
+    # account requires Decimal AUD conversion before the order can be requested.
+    monkeypatch.setattr(worker, "worker_checkpoint", lambda _: {"worker_settings":{"risk_value":5},"worker_revision":1})
+    monkeypatch.setattr(worker, "_tracked_order_state", lambda _: ("filled", {"tradeOpenedID":"fx-trade"}))
+    monkeypatch.setattr(worker, "_tick_size", lambda _: .00001)
+    monkeypatch.setattr(worker, "_trigger_price", lambda _: 1.1)
+    monkeypatch.setattr(worker, "_current_entry_quote", lambda _: 1.1002)
+    monkeypatch.setattr(worker, "INSTRUMENT", "EUR_USD")
+    monkeypatch.setattr(worker, "STRATEGY", "ema")
+    monkeypatch.setattr(worker.time, "sleep", lambda _: None)
+    worker.main()
+    assert len(posts) == 2 and posts[-1][1]["order"]["units"] == "10000"
     missing_conversion["value"] = True
     with pytest.raises(RuntimeError, match=r"Fixed Risk \(AUD\) sizing unavailable"):
         worker._place_pending_order("EUR_USD", 1.1)
-    assert len(posts) == 1
+    assert len(posts) == 2
 
 
 def _capture_order(monkeypatch, *, instrument: str, side: str, display_precision: int, trigger: str, current: str, loss_factor: str, risk_mode: str):

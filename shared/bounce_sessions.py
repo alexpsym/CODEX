@@ -6,6 +6,8 @@ import os
 import re
 import time
 
+from shared.bounce_particulars import decorate, legacy_settings
+
 _EVENT = "[BOUNCE_STATE] "
 ACTIVE = {"starting", "monitoring", "submitting", "armed", "reconciling"}
 TERMINAL = {"failed", "uncertain", "filled", "triggered", "cancelled", "stopped"}
@@ -94,6 +96,8 @@ def session_view(session, log_dir, *, now=None, observe_worker=False):
     stored = session.get("status", "")
     if not isinstance(sid, str) or not re.fullmatch(r"(bb|oa)-[0-9a-f]{12}", sid):
         return dict(session, status="failed", running=False)
+    if not session.get("launch_settings") and session.get("strategy") and session.get("instrument"):
+        session.update(legacy_settings(session, log_dir))
     if session.get("stop_status") and not observe_worker:
         state = session["stop_status"]
         return dict(session, status=state, running=False, monitoring=False, detail=session.get("stop_detail", ""),
@@ -155,7 +159,15 @@ def session_view(session, log_dir, *, now=None, observe_worker=False):
 
 def publish_rows(sessions, items):
     """Decorate native rows and bridge acknowledgements using the same local display identity."""
+    from collections import Counter
+    def keys(session):
+        scope = tuple(str(session.get(key) or "").casefold() for key in ("broker", "account", "account_id", "category", "instrument", "side"))
+        return [(scope, kind, str(value)) for kind, value in (("order", session.get("order_id")),
+                ("link", session.get("verified_order_link_id") or session.get("order_link_id")), ("trade", session.get("trade_id"))) if value]
+    sessions = list(sessions)
+    owners = Counter(key for session in sessions for key in keys(session))
     for session in sessions:
+        ambiguous = any(owners[key] != 1 for key in keys(session))
         state = session["status"]
         if state not in ACTIVE | {"uncertain", "filled", "triggered", "stop_pending", "cancelled"} and not session.get("can_stop"):
             continue
@@ -176,6 +188,8 @@ def publish_rows(sessions, items):
             row_side = {"long": "buy", "short": "sell"}.get(str(row.get("side", "")).casefold(), str(row.get("side", "")).casefold())
             if row_side != side or row.get("bounce_session_id"):
                 continue
+            if ambiguous or (session.get("account_id") and row.get("account_id") and str(row["account_id"]) != str(session["account_id"])):
+                continue
             kind = str(row.get("type", "")).casefold()
             refs = row.get("raw_refs") or {}
             native_id, native_link = str(row.get("id") or ""), str(row.get("order_link_id") or "")
@@ -183,6 +197,9 @@ def publish_rows(sessions, items):
             if kind == "order" and ((order_id and order_id == native_id and (not native_link or link_matches))
                     or (not order_id and link and link == native_link)):
                 orders.append(row)
+            proven_link = (refs.get("order_link_ids") or {}).get(order_id)
+            if proven_link and link and proven_link != link:
+                continue
             if kind in {"position", "trade"} and (
                 (broker == "oanda" and trade and trade == str(row.get("id")))
                 or (broker == "bybit" and order_id and (
@@ -207,6 +224,8 @@ def publish_rows(sessions, items):
             safe_position = (exact is orders or broker == "oanda"
                              or (refs.get("order_ids_complete") is True
                                  and set(map(str, refs.get("order_ids") or [])) == {order_id}))
+            if safe_position and not row.get("calculation_context_id"):
+                decorate(row, session)
             if type(test) is bool and safe_position and row.get("is_test_trade") not in ("Yes", "No", True, False):
                 row["is_test_trade"] = "Yes" if test else "No"
             if positions and exact is positions:
@@ -238,4 +257,5 @@ def publish_rows(sessions, items):
                               order_price=session.get("confirmed_trigger"), bounce_detail=session.get("detail"),
                               bounce_can_stop=session.get("can_stop", state in ACTIVE | {"uncertain", "stop_pending"}),
                               is_test_trade={True: "Yes", False: "No"}.get(session.get("is_test_trade"))))
+            decorate(items[-1], session)
     return items

@@ -74,12 +74,14 @@ def _check_entry(path, session_id):
     rows = [row for row in load_sessions(path) if row.get("id") == session_id]
     if len(rows) != 1 or rows[0].get("stop_status"):
         raise StopRequested("Bounce session has been stopped")
+    return rows[0]
 
 
 def worker_checkpoint(session_id):
     path = os.getenv("BOUNCE_CONTROL_PATH")
     if path:
-        _check_entry(path, session_id)
+        return _check_entry(path, session_id)
+    return {}
 
 
 @contextmanager
@@ -112,6 +114,25 @@ def record_submission(session_id, **scope):
             row.update(scope, submission_attempted=True)
             save_sessions(path, rows)
 
+
+
+def record_entry_plan(session_id, order_id, *, filled=False, **plan):
+    """Called under worker_mutation after the exact create/amend acknowledgement."""
+    path = os.getenv("BOUNCE_CONTROL_PATH")
+    if not path:
+        return
+    with control_lock(path):
+        rows = load_sessions(path)
+        row = next(r for r in rows if r.get("id") == session_id)
+        if filled:
+            if not order_id or row.get("order_id") != order_id:
+                raise StopRequested("Fill protection differs from the recorded native order")
+            row.setdefault("fill_protection", plan)
+        else:
+            plan["risk_settings"] = dict(row.get("worker_settings") or {})
+            row.setdefault("first_entry_plan", plan)
+            row.update(entry_plan=plan, order_id=order_id)
+        save_sessions(path, rows)
 
 
 def execution_identity(mode, base_url, key):

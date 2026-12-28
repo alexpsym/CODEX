@@ -929,6 +929,8 @@ TRADING_JOURNAL_RESYNC_IMPLEMENTATION_SCHEMA_VERSION = 1
 TRADING_JOURNAL_RESYNC_IMPLEMENTATION_FILES = (
     "render/master_service.py",
     "tools/master_journal_workbook.py",
+    "shared/bounce_particulars.py",
+    "shared/bounce_sessions.py",
     "shared/oanda_risk.py",
 )
 TRADING_JOURNAL_RESYNC_CACHE_PATH = BASE_DIR / "render" / "data" / "trading_journal_resync_cache.json"
@@ -23678,7 +23680,7 @@ def _classification_for_journal(row):
     return matches[0] if len(matches) == 1 else None
 
 
-def _bounce_test_context_for_journal(row):
+def _bounce_context_for_journal(row):
     """Resolve explicit Bounce intent through native execution identity, never account type or time alone."""
     if APP_PROFILE != "local":
         return None
@@ -23686,7 +23688,17 @@ def _bounce_test_context_for_journal(row):
     from tools.master_journal_workbook import _trade_folder_identity
 
     refs = row.get("raw_refs") if isinstance(row.get("raw_refs"), dict) else {}
-    scope, identities = _trade_folder_identity(row)
+    scoped_row = row
+    if row.get("source") == "oanda_transaction_export":
+        account_id = row.get("account_id") or refs.get("account_id")
+        opening_trade = refs.get("open_ticket")
+        if not account_id or not opening_trade:
+            return None
+        scoped_row = dict(row, broker="oanda", account_id=account_id, trade_id=str(opening_trade))
+    if str(scoped_row.get("broker") or "").lower() == "oanda":
+        label = str(scoped_row.get("account") or "").strip().lower()
+        scoped_row = dict(scoped_row, account={"oanda demo":"demo", "oanda live":"live"}.get(label, label))
+    scope, identities = _trade_folder_identity(scoped_row)
     parent = str(row.get("parent_order_link_id") or refs.get("parentOrderLinkId") or
                  refs.get("parent_order_link_id") or "").strip()
     if parent:
@@ -23701,9 +23713,8 @@ def _bounce_test_context_for_journal(row):
     side = _normalize_side_for_comparison(row.get("side"))
     log_dir = BOUNCE_TRADERS_PATH.parent / "bounce_trader_session_logs"
     matches = []
+    scoped_claims = None
     for saved in _load_bounce_traders():
-        if type(saved.get("is_test_trade")) is not bool:
-            continue
         if (saved.get("broker"), saved.get("account"), saved.get("category"), saved.get("instrument")) != (
                 scope[0], scope[1], scope[3], scope[4]) or _normalize_side_for_comparison(saved.get("side")) != side:
             continue
@@ -23712,12 +23723,48 @@ def _bounce_test_context_for_journal(row):
             continue
         context = {k: session[k] for k in ("broker", "account", "category", "instrument", "side", "is_test_trade",
                                             "account_id", "order_id", "order_link_id", "trade_id") if k in session}
+        if session.get("verified_order_link_id"):
+            context["order_link_id"] = session["verified_order_link_id"]
         candidate_scope, candidate_ids = _trade_folder_identity(context)
-        if candidate_scope != scope or not identities.intersection(candidate_ids):
+        if candidate_scope != scope:
             continue
+        if not identities.intersection(candidate_ids):
+            # Old workbook rows carry the grouped execution ID but lack native columns.
+            # Require the existing allocator's unique row/number/native ownership and
+            # the reconciled legacy opening's full lot and fill basis on the same side.
+            from shared.bounce_particulars import positive
+            if (row.get("source") != "master_journal" or scope[0] != "bybit"
+                    or not session.get("position_flat") or session.get("stop_status") != "filled"
+                    or not session.get("verified_order_link_id") or not session.get("worker_fenced")):
+                continue
+            basis = session.get("fill_protection") or {}
+            if (not positive(basis.get("requested_qty")) or positive(basis.get("requested_qty")) != positive(row.get("qty"))
+                    or not positive(basis.get("entry")) or positive(basis.get("entry")) != positive(row.get("entry_price"))):
+                continue
+            if scoped_claims is None:
+                from tools.master_journal_workbook import _load_trade_allocations
+                scoped_claims = [v for v in _load_trade_allocations().values() if tuple(v.get("scope") or ()) == scope]
+            archived_claim = [v for v in scoped_claims if v.get("row_id") == row.get("id")
+                              or "order:" + str(context.get("order_id")) in (v.get("identities") or ())]
+            if len(archived_claim) != 1:
+                continue
+            claim = archived_claim[0]
+            aliases = claim.get("identities") or []
+            if (claim.get("status") != "ready" or claim.get("row_id") != row.get("id") or not row.get("trade_number")
+                    or claim.get("trade_number") != row["trade_number"] or len(set(aliases)) != 2
+                    or not all(ref.startswith("order:") for ref in aliases) or "order:" + str(context.get("order_id")) not in aliases):
+                continue
         if opened and opened != {str(context.get("order_id") or "")}:
             continue
+        if scope[0] == "oanda" and (not scope[2] or (scoped_row.get("trade_id") and
+                str(scoped_row["trade_id"]) != str(context.get("trade_id") or ""))):
+            continue
+        if refs.get("bounce_session_id") and refs["bounce_session_id"] != session["id"]:
+            continue
         if scope[0] == "bybit":
+            plain_link = str(row.get("order_link_id") or refs.get("orderLinkId") or "")
+            if plain_link and not parent and context.get("order_link_id") and plain_link != context["order_link_id"]:
+                continue
             native_id = str(context.get("order_id") or "")
             direct = str(row.get("order_id") or refs.get("orderId") or refs.get("orderID") or "")
             # A conflicting direct ID cannot be used with the same plain link.
@@ -23727,8 +23774,50 @@ def _bounce_test_context_for_journal(row):
                 grouped = native_id in {str(v) for v in (refs.get("order_ids") or [])}
                 if not linked and not grouped:
                     continue
-        matches.append(dict(context, bounce_session_id=session["id"]))
+        from shared.bounce_particulars import particulars
+        values = particulars(session)
+        matches.append(dict(context, **{"bounce_session_id": session["id"], "particulars": values,
+                            "is_test_trade": values.get("is_test_trade"), "fill_protection": session.get("fill_protection"),
+                            "entry_plan": session.get("entry_plan"), "overridden": list(session.get("particular_overrides") or {})}))
     return matches[0] if len(matches) == 1 else None
+
+
+def _bounce_test_context_for_journal(row):
+    context = _bounce_context_for_journal(row)
+    return context if context and type(context.get("is_test_trade")) is bool else None
+
+
+def _inherit_bounce_particulars(row, context):
+    from shared.bounce_particulars import positive
+    result = dict(row)
+    metrics = dict(row.get("metrics") or {})
+    manual = set(row.get("manual_overrides") or {}) | set(row.get("manual_override_fields") or ())
+    refs = dict(row.get("raw_refs") or {}, bounce_session_id=context["bounce_session_id"])
+    for field, value in context["particulars"].items():
+        if field in manual:
+            continue
+        edited = field in context["overridden"]
+        if not edited and (value is None or row.get(field) not in (None, "") or metrics.get(field) not in (None, "")):
+            continue
+        result[field] = value
+        if field in {"is_test_trade", "timeframe"}:
+            metrics[field] = value
+    basis = context.get("fill_protection") or {}
+    if context.get("broker") == "oanda":
+        basis = context.get("entry_plan") or {}
+    elif positive(row.get("entry_price")) != positive(basis.get("entry")):
+        basis = {}
+    if positive(basis.get("stop")) and positive(basis.get("target")) and positive(row.get("entry_price")):
+        refs["bounce_initial_stop"] = float(basis["stop"])
+        for field, level in (("stop_loss", "stop"), ("take_profit", "target")):
+            if field not in manual and result.get(field) in (None, ""):
+                result[field] = float(basis[level])
+    refs["bounce_opening"] = {key: context[key] for key in ("broker", "account", "account_id", "category", "instrument",
+                                "side", "order_id", "order_link_id", "trade_id") if context.get(key)}
+    result.update(metrics=metrics, raw_refs=refs)
+    if result.get("r_multiple") in (None, "") and "r_multiple" not in manual:
+        result["r_multiple"] = _enrich_trade_row_metrics([result])[0].get("r_multiple")
+    return result
 
 
 def _apply_journal_classification(row):
@@ -23738,18 +23827,8 @@ def _apply_journal_classification(row):
     if not isinstance(overlay, dict):
         overlay = {}
     if not overlay and not proven_pepperstone:
-        metrics = row.get("metrics") or {}
-        if (_normalize_test_trade_flag(row.get("is_test_trade")) is not None
-                or _normalize_test_trade_flag(metrics.get("is_test_trade")) is not None
-                or "is_test_trade" in (row.get("manual_override_fields") or ())
-                or "is_test_trade" in (row.get("manual_overrides") or {})):
-            return row
-        bounce = _bounce_test_context_for_journal(row)
-        if bounce is None:
-            return row
-        test = bounce["is_test_trade"]
-        refs = dict(row.get("raw_refs") or {}, bounce_session_id=bounce["bounce_session_id"])
-        return dict(row, is_test_trade=test, metrics=dict(metrics, is_test_trade=test), raw_refs=refs)
+        bounce = _bounce_context_for_journal(row) if context is None else None
+        return _inherit_bounce_particulars(row, bounce) if bounce else row
     updated = dict(row)
     updated.update(overlay)
     metrics = dict(row.get("metrics") or {})
@@ -24283,6 +24362,77 @@ async def _amend_open_order(payload):
         return _price_response(operation)
 
 
+def _save_bounce_particulars(payload, *, configure=False):
+    from shared.bounce_control import SESSION_PATTERN, control_lock, load_sessions, save_sessions
+    from shared.bounce_particulars import DESCRIPTIVE, decorate, normalize_particular
+    from shared.bounce_sessions import session_view
+
+    if APP_PROFILE != "local":
+        raise HTTPException(403, "Bounce editing is local only")
+    target = str(payload.get("target") or "")
+    sid = target.removeprefix("bounce-session:")
+    if target == sid or not SESSION_PATTERN.fullmatch(sid):
+        raise HTTPException(400, "Invalid Bounce session")
+    changes = payload.get("changes")
+    allowed = {"stop_loss_ticks", "risk_reward", "risk_value"} if configure else DESCRIPTIVE
+    if (type(payload.get("version")) is not int or not isinstance(changes, dict)
+            or not changes or changes.keys() - allowed):
+        raise HTTPException(400, "Invalid Bounce edit")
+    try:
+        values = {}
+        for key, value in changes.items():
+            if isinstance(value, (dict, list)):
+                raise ValueError("Trade particulars must be scalar")
+            values[key] = _CLASSIFICATION_FIELDS[key](value) if key in _CLASSIFICATION_FIELDS else normalize_particular(key, value)
+            if key == "is_test_trade" and value not in (None, "") and values[key] is None:
+                raise ValueError("Invalid Test classification")
+    except (TypeError, ValueError) as exc:
+        raise HTTPException(400, str(exc)) from exc
+    path = BOUNCE_TRADERS_PATH
+    with control_lock(path, sid), control_lock(path):
+        rows = load_sessions(path)
+        matches = [r for r in rows if r.get("id") == sid]
+        if len(matches) != 1:
+            raise HTTPException(409, "Session no longer identifiable. Refresh the dashboard.")
+        saved = matches[0]
+        version = saved.get("particular_version", 0)
+        if version != payload["version"]:
+            raise HTTPException(409, "Trade particulars changed. Reload before saving.")
+        current = session_view(saved, path.parent / "bounce_trader_session_logs")
+        if configure:
+            state = current.get("status")
+            if (current.get("lifecycle_version", 0) < 3 or current.get("stop_status")
+                    or state not in {"starting", "monitoring", "armed"} or state != payload["state"]
+                    or str(current.get("order_id") or "") != payload["order_id"]
+                    or (state != "armed" and current.get("submission_attempted"))
+                    or (state == "armed" and not current.get("order_id"))):
+                raise HTTPException(409, "Setup has changed. Refresh and use the current broker position controls after fill.")
+            mode = (saved.get("launch_settings") or {}).get("risk_mode")
+            if (any(v is None for v in values.values())
+                    or ("stop_loss_ticks" in values and not values["stop_loss_ticks"].is_integer())
+                    or ("risk_value" in values and ((saved.get("broker"), mode) not in {("bybit", "percent"), ("oanda", "fixed_aud")}
+                        or (mode == "percent" and values["risk_value"] > 100)))):
+                raise HTTPException(400, "Check stop ticks and risk against the configured sizing mode.")
+            saved["worker_settings"] = {**saved.get("worker_settings", {}), **values}
+            saved["worker_revision"] = saved.get("worker_revision", 0) + 1
+        else:
+            saved["particular_overrides"] = {**saved.get("particular_overrides", {}), **values}
+        saved["particular_version"] = version + 1
+        save_sessions(path, rows)
+        item = decorate({}, {**current, **saved, "status": current["status"]})
+    service = _OPEN_ORDERS_SERVICES.get(asyncio.get_running_loop())
+    if service and service.job and service.job.authoritative:
+        service.job.publish()
+    return {"ok": True, "saved_target": target, "version": version + 1, "values": item["classification_values"], "item": item}
+
+
+@app.post("/api/open-orders/bounce-risk")
+async def configure_bounce_risk(payload: Dict[str, object]) -> Dict[str, object]:
+    if set(payload) != {"target", "version", "state", "order_id", "changes", "confirmed"} or payload["confirmed"] is not True:
+        raise HTTPException(400, "Explicit setup risk confirmation is required")
+    return _save_bounce_particulars(payload, configure=True)
+
+
 @app.post("/api/open-orders/classification")
 async def save_open_order_classification(payload: Dict[str, object]) -> Dict[str, object]:
     if APP_PROFILE == "render":
@@ -24290,6 +24440,8 @@ async def save_open_order_classification(payload: Dict[str, object]) -> Dict[str
     if set(payload) != {"target", "version", "changes"}:
         raise HTTPException(status_code=400, detail="Expected target, version and classification changes only")
     changes = payload.get("changes")
+    if str(payload.get("target") or "").startswith("bounce-session:"):
+        return _save_bounce_particulars(payload)
     if not isinstance(changes, dict) or not changes or set(changes) - _CLASSIFICATION_FIELDS.keys():
         raise HTTPException(status_code=400, detail="Only classification fields may be changed")
     if type(payload.get("version")) is not int:
@@ -24437,6 +24589,21 @@ def _lookup_trade_context_for_open_item(item: Dict[str, object], contexts=None) 
         if exact or linked_orders:
             matched.append(ctx)
             covered.update(linked_orders)
+    if not matched and APP_PROFILE == "local" and len(order_ids) == 1 and refs.get("order_ids_complete") is True:
+        from shared.bounce_sessions import publish_rows, session_view
+        candidates = []
+        log_dir = BOUNCE_TRADERS_PATH.parent / "bounce_trader_session_logs"
+        for saved in _load_bounce_traders():
+            if str(saved.get("instrument") or "").upper() != str(item.get("instrument") or "").upper():
+                continue
+            owned = {key: value for key, value in item.items() if key not in {"bounce_session_id", "classification_target_kind"}}
+            session = session_view(saved, log_dir)
+            publish_rows([session], [owned])
+            if owned.get("classification_target_kind") == "bounce":
+                candidates.append(owned)
+        if len(candidates) == 1:
+            item.pop("context_link_reason", None)
+            return candidates[0]
     if order_ids and covered != order_ids:
         item["context_link_reason"] = "Execution provenance includes unlinked orders"
         return None
@@ -24464,6 +24631,11 @@ def _enrich_open_item_with_trade_context(
     """Attach calculator intent without inventing it for broker-originated rows."""
 
     accepted = context if isinstance(context, dict) else _lookup_trade_context_for_open_item(item)
+    if isinstance(accepted, dict) and accepted.get("classification_target_kind") == "bounce":
+        # The final combined snapshot attaches the display/session identity once,
+        # after comparing native orders and positions together.
+        item.update({key: value for key, value in accepted.items() if key not in {"display_id", "bounce_session_id"}})
+        return item
     ctx = dict(accepted, **accepted.get("classification_overrides", {})) if isinstance(accepted, dict) else None
     unit = _calculator_context_distance_unit(ctx) if ctx else None
     item["_price_distance_unit"] = _fmt_dec(unit) if unit else None
@@ -28058,6 +28230,8 @@ def _backfill_trade_row_context_fields(row: Dict[str, object]) -> Dict[str, obje
     if not isinstance(row, dict):
         return row
     row = _apply_journal_classification(row)
+    if (row.get("raw_refs") or {}).get("bounce_session_id"):
+        return row
     current_timeframe = _normalize_timeframe(
         row.get("timeframe")
         or ((row.get("metrics") or {}).get("timeframe") if isinstance(row.get("metrics"), dict) else "")
@@ -36296,6 +36470,8 @@ def _enrich_trade_row_metrics(rows: List[Dict[str, object]]) -> List[Dict[str, o
 
         entry = _to_float(r.get("entry_price"))
         sl = _to_float(r.get("stop_loss"))
+        if "stop_loss" not in (r.get("manual_overrides") or {}) and "stop_loss" not in (r.get("manual_override_fields") or ()):
+            sl = _to_float((r.get("raw_refs") or {}).get("bounce_initial_stop")) or sl
         pnl = _row_pnl(r)
         move = _signed_price_move(r)
 
@@ -36306,6 +36482,12 @@ def _enrich_trade_row_metrics(rows: List[Dict[str, object]]) -> List[Dict[str, o
         risk_amount = None
         for k in ("risk_amount", "risk", "risk_aud", "risk_usd"):
             rv = _to_float(metrics.get(k) if k in metrics else r.get(k))
+            if (r.get("raw_refs") or {}).get("bounce_session_id"):
+                currency = str(r.get("result_currency") or r.get("currency") or "").upper()
+                risk_currency = {"risk_aud":"AUD", "risk_usd":"USD"}.get(k) or str(
+                    metrics.get("risk_currency") or r.get("risk_currency") or "").upper()
+                if not currency or risk_currency != currency:
+                    continue
             if rv and rv > 0:
                 risk_amount = rv
                 break
@@ -36344,7 +36526,8 @@ def _enrich_trade_row_metrics(rows: List[Dict[str, object]]) -> List[Dict[str, o
         r["equity_return_basis"] = equity_return_basis
         r["price_move_pct"] = price_move_pct
         r["profit_pct"] = result_pct
-        r["r_multiple"] = r_multiple
+        if "r_multiple" not in (r.get("manual_override_fields") or ()) and "r_multiple" not in (r.get("manual_overrides") or {}):
+            r["r_multiple"] = r_multiple
         r["trade_duration_seconds"] = _trade_duration_seconds(r)
         out.append(r)
     return out
@@ -48515,6 +48698,7 @@ def _resync_source_fingerprint(path: Path) -> Dict[str, object]:
         _source_file_fingerprint(path),
         _source_file_fingerprint(MONTHLY_AUD_REVALUATION_PATH),
         _source_file_fingerprint(MONTHLY_AUD_REVALUATION_STATE_PATH),
+        _source_file_fingerprint(BOUNCE_TRADERS_PATH),
         *_trade_context_source_fingerprint(),
     ]
     return {

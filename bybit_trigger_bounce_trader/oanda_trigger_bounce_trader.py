@@ -11,7 +11,7 @@ from typing import Dict, List, Optional
 import requests
 
 from shared import oanda_api, oanda_risk
-from shared.bounce_control import StopRequested, record_submission, worker_checkpoint, worker_mutation
+from shared.bounce_control import StopRequested, record_entry_plan, record_submission, worker_checkpoint, worker_mutation
 from shared.bounce_sessions import WorkerStatus, entry_approach, entry_trigger, entry_wait_detail
 
 MODE = (os.getenv("OANDA_MODE") or "demo").strip().lower()
@@ -384,6 +384,7 @@ def _place_pending_order(instrument: str, trigger_price: float, *, tracked_id=""
         current = _current_entry_quote(instrument)
         approach = entry_approach(current, indicator if indicator is not None else entry,
                                   entry, tick, rising=side == "sell", source="Ask" if side == "buy" else "Bid")
+        approach.update(stop=order.get("stopLossOnFill", {}).get("price"), target=order.get("takeProfitOnFill", {}).get("price"))
         blocked = entry_wait_detail(approach, armed=bool(tracked_id))
         if blocked:
             raise TriggerMoved(blocked, approach)
@@ -404,6 +405,9 @@ def _place_pending_order(instrument: str, trigger_price: float, *, tracked_id=""
     order_id = str(created.get("id") or "")
     if not order_id:
         raise RuntimeError("ambiguous OANDA create response: missing order id")
+    record_entry_plan(SESSION_ID, order_id, entry=order["price"], tick=str(tick), qty=order["units"],
+                      stop=(order.get("stopLossOnFill") or {}).get("price"),
+                      target=(order.get("takeProfitOnFill") or {}).get("price"), order_type=order_type.lower())
     return order_id
 
 
@@ -413,14 +417,22 @@ def _same(a: float, b: float, tick: float) -> bool:
 
 
 def main() -> None:
+    global SL_TICKS, RR_RATIO, RISK_AUD
     print(f"[{_iso_now()}] OANDA bounce trader started mode={MODE} instrument={INSTRUMENT} side={SIDE}")
     tracked_order_id = ""
     reporter = WorkerStatus(SESSION_ID)
     reporter.publish("starting", account_id=_oanda_account_id())
     waiting_since = None
+    original_risk = SL_TICKS, RR_RATIO, RISK_AUD
+    applied_revision = 0
     while True:
         try:
-            worker_checkpoint(SESSION_ID)
+            session = worker_checkpoint(SESSION_ID) or {}
+            revision = session.get("worker_revision", 0)
+            settings = session.get("worker_settings") or {}
+            SL_TICKS = float(settings.get("stop_loss_ticks", original_risk[0]))
+            RR_RATIO = float(settings.get("risk_reward", original_risk[1]))
+            RISK_AUD = Decimal(str(settings.get("risk_value", original_risk[2])))
             existing = None
             if tracked_order_id:
                 try:
@@ -446,10 +458,13 @@ def main() -> None:
             level = _trigger_price(INSTRUMENT)
             tick = _tick_size(INSTRUMENT)
             trigger = entry_trigger(level, ENTRY_OFFSET_TICKS, tick, SIDE) if STRATEGY == "ema" else level
-            if existing is None or not _same(float(existing["price"]), trigger, tick):
+            if existing is None or revision != applied_revision or not _same(float(existing["price"]), trigger, tick):
                 with worker_mutation(SESSION_ID):
+                    if (worker_checkpoint(SESSION_ID) or {}).get("worker_revision", 0) != revision:
+                        continue
                     tracked_order_id = _place_pending_order(INSTRUMENT, trigger, tracked_id=tracked_order_id,
                                                              reporter=reporter, indicator=level)
+                applied_revision = revision
                 print(f"[{_iso_now()}] acknowledged pending order {tracked_order_id} requested trigger={trigger:.5f}")
                 reporter.publish("reconciling", order_id=tracked_order_id, indicator=level, trigger=None,
                                  confirmed_trigger=None,

@@ -22,6 +22,7 @@ ROOT_DIR = Path(__file__).resolve().parents[1]
 if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
+from shared.bounce_particulars import launch_settings
 from shared.bounce_sessions import ACTIVE, TERMINAL, session_view
 from shared.bounce_control import SESSION_PATTERN, control_lock, legacy_terminal, load_sessions, reconcile_stop, save_sessions
 from shared.bounce_process import legacy_worker
@@ -398,7 +399,8 @@ def _spawn_session(
         "is_test_trade": config.get("test_trade") == "yes",
         "entry_offset_ticks": config.get("entry_offset_ticks", "0") if strategy_token == "ema" else "0",
         "poll_seconds": config["poll_seconds"],
-        "lifecycle_version": 2,
+        "lifecycle_version": 3,
+        "launch_settings": launch_settings(config, symbol),
         "status": "starting",
         "running": False,
         "log_path": str(log_path),

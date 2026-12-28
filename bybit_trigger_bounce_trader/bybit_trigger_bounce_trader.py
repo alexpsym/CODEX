@@ -33,6 +33,7 @@ import time
 import hmac
 import hashlib
 from decimal import Decimal, ROUND_CEILING, ROUND_FLOOR
+from shared.bounce_particulars import positive as positive_decimal
 from shared.bounce_sessions import WorkerStatus, entry_approach, entry_trigger, entry_wait_detail
 from datetime import datetime, timedelta, timezone
 from dataclasses import dataclass
@@ -40,7 +41,7 @@ from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
 import requests
-from shared.bounce_control import StopRequested, execution_identity, record_submission, worker_checkpoint, worker_mutation
+from shared.bounce_control import StopRequested, execution_identity, record_entry_plan, record_submission, worker_checkpoint, worker_mutation
 from bybit_demo_tpsl_cache import cache_bybit_demo_tpsl_request
 
 ROOT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -607,6 +608,7 @@ def _place_or_amend_conditional_market(
         if amended_order_id != tracked_order_id:
             raise BrokerRequestError("Bybit amend acknowledgement did not confirm the owned order ID. Reconcile the existing order.")
         print(f"[AMEND] {symbol} {order_link_id} trigger={trigger_price}")
+        record_entry_plan(SESSION_ID, amended_order_id, entry=trigger_price, stop=sl, target=tp, tick=tick, qty=qty)
         return amended_order_id
 
     body_create = {
@@ -644,6 +646,7 @@ def _place_or_amend_conditional_market(
     )
     _last_order_link_by_symbol[symbol] = order_link_id
     print(f"[CREATE] {symbol} {order_link_id} side={side} trigger={trigger_price} qty={qty}")
+    record_entry_plan(SESSION_ID, created_order_id, entry=trigger_price, stop=sl, target=tp, tick=tick, qty=qty)
     return created_order_id
 
 
@@ -759,7 +762,10 @@ def _advance_tracked_entry(symbol: str, tracked: dict, reporter=None) -> str:
             tracked["confirmed_trigger"] = confirmed
         previous_confirmation = tracked.get("confirmed_trigger")
         requested = tracked.get("requested_trigger")
-        if requested is not None and (confirmed is None or Decimal(str(confirmed)) != Decimal(str(requested))):
+        expected = tracked.get("requested_protection", {})
+        pending_protection = any(positive_decimal(row.get(k)) != positive_decimal(v)
+                                 for k, v in expected.items() if v is not None)
+        if pending_protection or (requested is not None and (confirmed is None or Decimal(str(confirmed)) != Decimal(str(requested)))):
             since = tracked.setdefault("amend_wait_since", time.monotonic())
             if time.monotonic() - since >= 60:
                 tracked["terminal"] = "uncertain"
@@ -772,6 +778,7 @@ def _advance_tracked_entry(symbol: str, tracked: dict, reporter=None) -> str:
                                  confirmed_trigger=previous_confirmation)
             return "wait"
         tracked.pop("amend_wait_since", None)
+        tracked.pop("requested_protection", None)
         if reporter and (reporter.fields.get("state") != "armed" or reporter.fields.get("confirmed_trigger") != previous_confirmation):
             reporter.publish("armed", confirmed_trigger=previous_confirmation, trigger=previous_confirmation, detail="")
         return state
@@ -782,7 +789,9 @@ def _advance_tracked_entry(symbol: str, tracked: dict, reporter=None) -> str:
     if state == "filled":
         # A symbol match alone does not identify a position safe to modify.
         pos = _get_open_position(symbol)
-        if pos is not None and _owns_filled_position(symbol, pos, row):
+        confirmed_settings = all(positive_decimal(row.get(k)) == positive_decimal(v)
+                                 for k, v in tracked.get("requested_protection", {}).items() if v is not None) if row else False
+        if pos is not None and confirmed_settings and _owns_filled_position(symbol, pos, row):
             with worker_mutation(SESSION_ID):
                 _apply_trading_stop_from_fill(symbol=symbol, tick=_get_instrument_filters(symbol).tick_size, position=pos)
     _terminal_log(symbol, tracked["link"], tracked["id"], state)
@@ -1017,6 +1026,9 @@ def _apply_trading_stop_from_fill(*, symbol: str, tick: float, position: Optiona
         return False
 
     _set_trading_stop(symbol=symbol, tp=tp, sl=sl)
+    saved = worker_checkpoint(SESSION_ID) or {}
+    if saved.get("order_id"):
+        record_entry_plan(SESSION_ID, saved["order_id"], filled=True, entry=entry, stop=sl, target=tp, tick=tick, qty=qty)
     cache_bybit_demo_tpsl_request(
         order_id="",
         order_link_id=_last_order_link_by_symbol.get(symbol, ""),
@@ -1099,6 +1111,7 @@ def _desired_trigger_for_strategy(symbol: str, strategy: str) -> Optional[Tuple[
 
 
 def main() -> None:
+    global SL_TICKS, RR_RATIO, RISK_PCT
     reporter = WorkerStatus(SESSION_ID)
     if not API_KEY or not API_SECRET:
         reporter.publish("failed", detail="Bybit credentials are unavailable for the selected account.")
@@ -1117,9 +1130,16 @@ def main() -> None:
     consecutive_read_errors = 0
     stage = "startup"
     reporter.publish("starting", execution_identity=execution_identity(MODE, BASE_URL, API_KEY))
+    original_risk = SL_TICKS, RR_RATIO, RISK_PCT
+    accepted_risk = original_risk
+    applied_revision = 0
     while True:
         try:
-            worker_checkpoint(SESSION_ID)
+            session = worker_checkpoint(SESSION_ID) or {}
+            revision = session.get("worker_revision", 0)
+            settings = session.get("worker_settings") or {}
+            # Any fill is handled with the last acknowledged order's risk settings.
+            SL_TICKS, RR_RATIO, RISK_PCT = accepted_risk
             if active_symbols is None:
                 active_symbols = _normalize_runtime_symbols(SYMBOLS)
             for sym in list(active_symbols):
@@ -1132,6 +1152,9 @@ def main() -> None:
                     if state != "armed":
                         return
 
+                SL_TICKS = int(settings.get("stop_loss_ticks", original_risk[0]))
+                RR_RATIO = float(settings.get("risk_reward", original_risk[1]))
+                RISK_PCT = float(settings.get("risk_value", original_risk[2]))
                 stage = "instrument price grid"
                 filters = _get_instrument_filters(sym)
                 tick = filters.tick_size
@@ -1154,11 +1177,13 @@ def main() -> None:
                     offset = ENTRY_OFFSET_TICKS if strat.startswith("ema") else 0
                     trigger = entry_trigger(raw_level, offset, tick, side)
                     approach = entry_approach(last, raw_level, trigger, tick, rising=trig_dir == 1, source=TRIGGER_BY)
+                    tp, sl = _compute_tp_sl(trigger, tick, side)
+                    approach.update(stop=sl, target=tp)
                     detail = entry_wait_detail(approach, armed=bool(tracked))
                     if detail:
                         reporter.publish("armed" if tracked else "monitoring", detail=detail, approach=approach)
                         continue
-                    if not _should_amend(key, trigger, tick):
+                    if revision == applied_revision and not _should_amend(key, trigger, tick):
                         reporter.publish("armed", detail="", approach=approach)
                         continue
 
@@ -1189,7 +1214,6 @@ def main() -> None:
 
                     qty = f"{qty_f:.12f}".rstrip("0").rstrip(".")
 
-                    tp, sl = _compute_tp_sl(trigger, tick, side)
                     if RISK_MODE == "percent" and RISK_PCT > 0 and RR_RATIO > 0:
                         balance = _get_account_balance()
                         risk_pct, reward_pct = _evaluate_constraints(
@@ -1221,6 +1245,8 @@ def main() -> None:
                     try:
                         stage = "conditional order"
                         with worker_mutation(SESSION_ID):
+                            if (worker_checkpoint(SESSION_ID) or {}).get("worker_revision", 0) != revision:
+                                continue
                             order_id = _place_or_amend_conditional_market(
                                 symbol=sym, side=side, qty=qty, trigger_price=trigger, trigger_direction=trig_dir,
                                 tp=tp, sl=sl, order_link_id=order_link_id, tracked_order_id=tracked["id"] if tracked else None,
@@ -1238,6 +1264,10 @@ def main() -> None:
                         tracked_orders[sym] = {"id": order_id, "link": order_link_id, "strategy": strat}
                         tracked = tracked_orders[sym]
 
+                    if revision != applied_revision:
+                        tracked["requested_protection"] = {"stopLoss": sl, "takeProfit": tp, "qty": qty}
+                    applied_revision = revision
+                    accepted_risk = SL_TICKS, RR_RATIO, RISK_PCT
                     tracked["requested_trigger"] = trigger
                     reporter.publish("reconciling", order_id=order_id, indicator=raw_level,
                                      detail="Awaiting confirmation of the conditional order.")

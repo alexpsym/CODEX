@@ -292,6 +292,13 @@
     aths_atls:'ATH / ATL',round_number:'Round Number',is_test_trade:'Test',webhook_classification:'Webhook classification'};
   // Explicit zero-based header positions: the new annotation follows Mode/Status.
   const classificationColumns = {13:'timeframe',14:'is_test_trade',15:'setup',16:'pattern',17:'ema',18:'vwap',19:'aths_atls',20:'round_number',23:'webhook_classification'};
+  const bounceColumns = {7:'stop_loss_ticks',8:'target_mode',9:'take_profit_ticks',10:'risk_mode',11:'risk_value',
+    12:'risk_reward',24:'planned_entry_price',25:'planned_stop_price',26:'planned_target_price'};
+  const columnField = (item,i) => classificationColumns[i] || (item.classification_target_kind==='bounce' && bounceColumns[i]);
+  Object.assign(classificationLabels,{stop_loss_ticks:'Stop Loss Ticks',target_mode:'Target Mode',take_profit_ticks:'Take Profit Ticks',
+    risk_mode:'Risk Mode',risk_value:'Risk Value',risk_reward:'Risk / Reward',planned_entry_price:'Planned Entry',
+    planned_stop_price:'Planned Stop',planned_target_price:'Planned Target'});
+  Object.assign(classificationOptions,{target_mode:['','rr','ticks'],risk_mode:['','percent','fixed_aud','fixed_qty']});
   const timeframeLabels = {'1m':'1MIN','5m':'5MIN','15m':'15MIN','30m':'30MIN','1h':'1H','4h':'4H','1d':'1D','1w':'1W','1mo':'1MO'};
   const classificationRows = new Map();
   const classificationKey = item => item.display_id && item.trendline_plan_id ? rowKey(item) : rowKey(item)+'|'+(item.price_edit?.target||'')+'|'+(item.classification_target||'unlinked');
@@ -517,7 +524,7 @@
     return text;
   };
   const fieldValue = (item,field) => choiceValue(field,Object.prototype.hasOwnProperty.call(item.classification_values||{},field)?item.classification_values[field]:item[field]);
-  const displayChoice = (field,value) => !value?'\u2014':field==='timeframe'?(timeframeLabels[value]||value):field==='pattern'?value[0].toUpperCase()+value.slice(1):value;
+  const displayChoice = (field,value) => !value?'\u2014':field==='timeframe'?(timeframeLabels[value]||value):field==='risk_mode'?({percent:'Percent',fixed_aud:'Fixed AUD',fixed_qty:'Fixed quantity'}[value]||value):field==='target_mode'?({rr:'Risk/Reward',ticks:'Ticks'}[value]||value):field==='pattern'?value[0].toUpperCase()+value.slice(1):value;
   const button = (label, action) => {const el=document.createElement('button');el.type='button';el.className='action-btn';el.textContent=label;el.addEventListener('click',action);return el;};
   const classificationAllowed = (item,field) => {
     if(item?.local_tracking && String(item.broker||'').toLowerCase()==='pepperstone') {
@@ -624,10 +631,13 @@
     const base=fieldValue(entry.item,state.field);
     state.draft={base,target:entry.item.classification_target,version:Number(entry.item.classification_version||0),conflict:false,dirty:false,message:''};state.savedUntil=0;
     state.td.innerHTML='';state.valueButton=null;
-    const select=document.createElement('select');state.select=select;select.dataset.field=state.field;
+    const choices=classificationOptions[state.field];
+    const select=document.createElement(choices?'select':'input');state.select=select;select.dataset.field=state.field;
     select.setAttribute('aria-label',classificationLabels[state.field]);
-    for(const value of classificationOptions[state.field]){const option=document.createElement('option');option.value=value;option.textContent=value?displayChoice(state.field,value):'None';select.appendChild(option);}
-    select.value=classificationOptions[state.field].includes(base)?base:'';
+    if(choices){
+      for(const value of choices.includes(base)||!base?choices:[...choices,base]){const option=document.createElement('option');option.value=value;option.textContent=value?displayChoice(state.field,value):'None';select.appendChild(option);}
+    }else{select.type='number';select.min='0';select.step='any';select.addEventListener('input',()=>{state.draft.dirty=select.value!==base;updateCellAvailability(entry,state);});}
+    select.value=base;
     select.addEventListener('change',()=>{state.draft.dirty=select.value!==state.draft.base;updateCellAvailability(entry,state);});state.td.appendChild(select);
     state.save=button('Save',()=>saveClassificationCell(entry,state));state.cancel=button('Cancel',()=>cancelClassificationCell(entry,state));
     state.reload=button('Reload',async()=>{
@@ -638,6 +648,32 @@
       state.draft=null;openClassificationCell(entry,state);
     });
     state.td.appendChild(state.save);state.td.appendChild(state.cancel);state.td.appendChild(state.reload);
+    if(entry.item.classification_target_kind==='bounce'){
+      state.save.title='Save trade particulars only. Broker orders and worker settings are unchanged.';
+      if(['stop_loss_ticks','risk_reward','risk_value'].includes(state.field)){
+        const draftTarget=entry.item.classification_target, setupState=entry.item.bounce_worker_state, setupOrder=entry.item.bounce_order_id;
+        const apply=button('Apply to setup',async()=>{
+          if(!entry.item.bounce_worker_editable||entry.saving||!select.reportValidity()||!Number(select.value)||state.draft.conflict)return;
+          if(setupState!==entry.item.bounce_worker_state||setupOrder!==entry.item.bounce_order_id||draftTarget!==entry.item.classification_target){
+            state.draft.message='Setup state changed. Reload this field before applying.';state.draft.conflict=true;updateCellAvailability(entry,state);return;
+          }
+          if(!confirm('Apply this setting to the active setup? It may change pending entry quantity and protection.'))return;
+          entry.saving=state.field;apply.disabled=true;
+          try{
+            const response=await fetch('/api/open-orders/bounce-risk',{method:'POST',headers:{'Content-Type':'application/json'},
+              body:JSON.stringify({target:draftTarget,version:state.draft.version,order_id:entry.item.bounce_order_id,
+                state:entry.item.bounce_worker_state,confirmed:true,changes:{[state.field]:select.value}})});
+            const data=await response.json();if(!response.ok)throw new Error(parseApiError(data,response));
+            state.draft.message='Worker settings saved. Broker confirmation is pending.';state.draft.version=data.version;
+            await refresh('progress');
+          }catch(error){state.draft.message=safeDiagnostic(error.message||error);}
+          finally{entry.saving=null;apply.disabled=!entry.item.bounce_worker_editable;updateCellAvailability(entry,state);}
+        });
+        apply.disabled=!entry.item.bounce_worker_editable;
+        apply.title=apply.disabled?'Setup changes require an active, identifiable worker. Use position protection controls after fill.':'Update worker risk settings on the next eligible broker request';
+        state.td.appendChild(apply);
+      }
+    }
     state.feedback=document.createElement('span');state.feedback.className='classification-feedback';state.feedback.setAttribute('role','status');state.td.appendChild(state.feedback);
     updateCellAvailability(entry,state);select.focus?.();
   };
@@ -655,7 +691,7 @@
       if(pendingManualActions.has(brokerObjectKey(item)))continue;
       const key=classificationKey(item);let entry=classificationRows.get(key);
       if(!entry){const tr=document.createElement('tr');entry={key,tr,item,present:true,cells:new Map(),prices:new Map(),saving:null};classificationRows.set(key,entry);
-        rowValues(item).forEach((_,i)=>{const td=document.createElement('td');tr.appendChild(td);const field=classificationColumns[i];if(field){
+        rowValues(item).forEach((_,i)=>{const td=document.createElement('td');tr.appendChild(td);const field=columnField(item,i);if(field){
           td.className='classification-cell';td.dataset.field=field;const state={field,td,draft:null};entry.cells.set(field,state);
           td.addEventListener('keydown',event=>{if(event.key==='Escape'&&state.draft&&entry.saving!==field){event.preventDefault();cancelClassificationCell(entry,state);}});
         }else if(priceColumns[i]){const priceField=priceColumns[i];td.className='classification-cell price-cell';const state={field:priceField,td,draft:null};entry.prices.set(priceField,state);}});
@@ -671,7 +707,7 @@
       tr.title=item.source_stale?safeDiagnostic(item.stale_reason||'Last-known-good broker state'):item.source_last_success_at?'Last successful source read: '+formatTimestamp(item.source_last_success_at):'';
       if(item.bounce_detail)tr.title=[tr.title,item.bounce_detail].filter(Boolean).join(' | ');
       synchronizeDrafts(entry);
-      rowValues(item).forEach((value,i)=>{const field=classificationColumns[i];if(field)renderClassificationCell(entry,entry.cells.get(field));else if(priceColumns[i]){
+      rowValues(item).forEach((value,i)=>{const field=columnField(item,i);if(field)renderClassificationCell(entry,entry.cells.get(field));else if(priceColumns[i]){
         const state=entry.prices.get(priceColumns[i]);const resume=Object.values(priceOperations).find(op=>op.target===item.price_edit?.target&&op.field===state.field);
         if(resume&&!state.draft)openPriceCell(entry,state,resume);renderPriceCell(entry,state);
       }else if(i===30&&item.local_tracking){renderReferencePriceCell(tr.children[i],item);

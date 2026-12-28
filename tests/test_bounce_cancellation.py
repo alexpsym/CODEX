@@ -346,10 +346,18 @@ def test_bounce_mounted_edge_stop_controls(monkeypatch, tmp_path):
     app = app_at(monkeypatch, tmp_path)
     monkeypatch.setattr(app, "APP_BASE_PATH", "/bounce")
     other, last = "bb-a1b2c3d4e5f6", "bb-1a2b3c4d5e6f"
-    app._save_bounce_traders([session(), session(id=other, instrument="DIAUSDT"),
+    app._save_bounce_traders([session(interval="1", lifecycle_version=3,
+                                      launch_settings={"ema_len":20, "risk_mode":"percent", "risk_value":1,
+                                                       "sl_ticks":8, "rr_ratio":1}), session(id=other, instrument="DIAUSDT"),
                              session(id=last, instrument="THIRDUSDT")])
     for sid in (SID, other, last):
         event(app, sid)
+    monkeypatch.setattr(service, "BOUNCE_TRADERS_PATH", app.BOUNCE_TRADERS_PATH)
+    monkeypatch.setattr(service, "APP_PROFILE", "local")
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    api = FastAPI()
+    api.post("/api/open-orders/classification")(service.save_open_order_classification)
     native_broker = control.broker_orders
     monkeypatch.setattr(control, "broker_orders", lambda _: BrokerFixture())
     received = []
@@ -377,6 +385,11 @@ def test_bounce_mounted_edge_stop_controls(monkeypatch, tmp_path):
                 elif path == "/static/open_orders.js":
                     body = (ROOT / "render/static/open_orders.js").read_text(encoding="utf-8")
                     mime = "text/javascript"
+                elif path == "/api/open-orders/classification" and self.command == "POST":
+                    raw = self.rfile.read(int(self.headers["Content-Length"]))
+                    with TestClient(api) as client:
+                        result = client.post(path, json=json.loads(raw))
+                    status, mime, body = result.status_code, "application/json", result.text
                 elif path.startswith("/api/open-orders"):
                     session_rows = app._session_views()
                     items = publish_rows(session_rows, [])
@@ -480,6 +493,8 @@ def test_bounce_mounted_edge_stop_controls(monkeypatch, tmp_path):
             assert not navigation.get("errorText"), navigation
             wait_for("!!document.getElementById('dashboard-workspace-frame')?.contentDocument?.querySelector('button[title^=\"Stop Bounce Trader\"]')")
             assert evaluate("!document.getElementById('running-bounce-traders-panel')")
+            from test_bounce_particulars import check_mounted_edit
+            check_mounted_edit(app, origin, devtools, wait_for, evaluate, SID)
             evaluate("""setTimeout(() => {
               const doc = document.getElementById('dashboard-workspace-frame').contentDocument;
               const row = [...doc.querySelectorAll('tbody tr')].find(r => r.textContent.includes('XRPUSDT'));
