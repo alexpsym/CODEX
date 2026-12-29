@@ -46257,6 +46257,18 @@ def _import_uploaded_trading_journal_file(
                     lock_status.get("error"),
                 )
                 return _excel_workbook_open_payload(extra={"uploaded_name": name, "file_type": suffix, "rows_parsed": 0, "rows_upserted": 0, "warnings": [], "lock_status": lock_status, "import_timings": timings})
+        cashflow_identity_repairs = ()
+        if workbook_path_for_preflight.is_file():
+            from tools.master_journal_workbook import manual_cashflow_preflight
+            from tools.journal_cashflow_identity import JournalIdentityError
+            try:
+                cashflow_identity_repairs = manual_cashflow_preflight(workbook_path_for_preflight.read_bytes())
+            except JournalIdentityError as exc:
+                return dict(ok=False, status_code=422, code="JOURNAL_IDENTITY_CONFLICT",
+                            uploaded_name=name, message=str(exc), rows_parsed=0, rows_upserted=0,
+                            rows_persisted=False, balance_applied=False, snapshot_visible=False,
+                            errors=[str(exc)], blocked_stage="preflight",
+                            import_timings={"preflight":round(time.perf_counter() - import_started, 6)})
         timings["preflight"] = round(time.perf_counter() - import_started, 6)
         t0 = time.perf_counter()
         _update_trading_journal_import_status(stage="parse", message="Parsing uploaded file")
@@ -46857,6 +46869,7 @@ def _import_uploaded_trading_journal_file(
                     or isinstance(oanda_transaction_export_balance, dict)
                 )
                 and not preflight_replaced_oanda_ids
+                and not cashflow_identity_repairs
                 and all(
                 (rid in workbook_map)
                 and _uploaded_projection_matches_workbook(

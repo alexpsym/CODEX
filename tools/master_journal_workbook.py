@@ -21841,14 +21841,55 @@ def read_master_journal_manual_overrides(path: Path) -> Dict[str, Dict[str, Any]
             wb.close()
 
 
+from functools import lru_cache
+
+
+@lru_cache(maxsize=1)
+def manual_cashflow_preflight(payload):
+    """Validate the exact saved revision, including formulas rather than cached results."""
+    from tools.journal_cashflow_identity import JournalIdentityError, plan_cashflow_identities
+    with BytesIO(payload) as stream:
+        raw = load_workbook(stream, read_only=True, data_only=False)
+        preview = Workbook()
+        try:
+            ws = _get_all_trades_sheet(raw)
+            header = preview.active
+            for row in ws.iter_rows(max_row=3, values_only=True):
+                header.append(row)
+            first = _trade_log_data_start_row(header)
+            if first <= header.max_row:
+                header.delete_rows(first, header.max_row - first + 1)
+            columns = _trade_log_header_map(header)
+            repairs = plan_cashflow_identities(ws, columns, first)
+            return tuple((get_column_letter(columns[key]) + str(number), value)
+                         for number, fields in repairs.items() for key, value in fields.items())
+        except (ValueError, RuntimeError) as exc:
+            raise JournalIdentityError(str(exc)) from exc
+        finally:
+            raw.close()
+            preview.close()
+
+
+def _apply_manual_cashflow_identities(wb, payload):
+    ws = _get_all_trades_sheet(wb)
+    patch = {}
+    for coordinate, value in manual_cashflow_preflight(payload):
+        cell = ws[coordinate]
+        cell.value = value
+        patch[coordinate] = (cell, cell)
+    return patch
+
+
 def read_master_journal_source(
     path: Path, *, workbook_bytes: Optional[bytes] = None
 ) -> Dict[str, Any]:
     # Both projections must use the same saved revision. A materialized
     # worksheet also avoids re-parsing its XML on every dashboard cell lookup.
-    with BytesIO(path.read_bytes() if workbook_bytes is None else workbook_bytes) as source:
+    payload = path.read_bytes() if workbook_bytes is None else workbook_bytes
+    with BytesIO(payload) as source:
         wb = load_workbook(source, data_only=True)
         try:
+            _apply_manual_cashflow_identities(wb, payload)
             result = _read_master_journal_source(wb)
             ownership = _saved_journal_ownership(wb)
             bindings = ownership.get("bounce_openings") or {}
@@ -24405,6 +24446,7 @@ def _saved_journal_update(path, snapshot, *, incremental, account_balance=None,
     candidate = (path.with_name('.' + path.stem + '.saved-edits-' + uuid4().hex + '.xlsx')
                  if incremental else path.with_suffix('.update-candidate.tmp.xlsx'))
     try:
+        identity_repairs = _apply_manual_cashflow_identities(source, original)
         record = _saved_journal_ownership(source)
         old, row_index, headers, issues = _saved_journal_map(source)
         if TRADE_LOG_SHEET not in row_index:
@@ -24420,7 +24462,7 @@ def _saved_journal_update(path, snapshot, *, incremental, account_balance=None,
             # journal value untouched. Preserve the complete saved package in that case.
             ids = {str(r.get('id')) for r in incoming}
             bindings = _saved_bounce_bindings(incoming, record.get('bounce_openings') or {}, by_id)
-            same = bool(incoming and account_balance is None and ids <= by_id.keys() and ids <= bindings.keys())
+            same = bool(not identity_repairs and incoming and account_balance is None and ids <= by_id.keys() and ids <= bindings.keys())
             for row in incoming if same else ():
                 rid = str(row['id'])
                 stored = by_id[rid]
@@ -24633,6 +24675,21 @@ def _saved_journal_update(path, snapshot, *, incremental, account_balance=None,
                 if demo_import.get('verified_replacement'):
                     confirmed_balance_cells = {json.dumps([STATS2_SHEET, 'balance:' + label, field])
                                                for field in ('balance', 'as_of')}
+            from tools.journal_cashflow_identity import reconciled_cashflow_balances
+            for balance in reconciled_cashflow_balances(saved_rows.values(), _read_stats2_account_balances(source),
+                                                       snapshot.get('balances') or []):
+                label = _incremental_account_balance_label(balance)
+                keys = {json.dumps([STATS2_SHEET, 'balance:' + label, field]) for field in ('balance', 'as_of')}
+                keys.intersection_update(old)
+                # Preserve any formula, or an edit since the last saved observation.
+                if not keys or any(old[k].data_type == 'f' or any(k in fields and
+                        fields[k] != _saved_journal_value(old[k]) for fields in
+                        (record['cells'], record.get('protected', {}))) for k in keys):
+                    continue
+                _incremental_update_account_balance(desired_book, balance)
+                name = _account_balance_source_defined_name(label)
+                balance_metadata[name] = desired_book.defined_names[name].attr_text
+                confirmed_balance_cells.update(keys)
             desired, projected_rows, projected_headers, _ = _saved_journal_map(desired_book)
             operations, protected, inserted, updated = {}, [], [], []
             append_donor_rows = {}
@@ -24784,6 +24841,8 @@ def _saved_journal_update(path, snapshot, *, incremental, account_balance=None,
                 next_record['saved_stop_metrics'] = sorted(saved_stop_metrics)
             if authored_stop_metrics:
                 next_record['authored_stop_metrics'] = sorted(authored_stop_metrics)
+            if identity_repairs:
+                operations.setdefault(TRADE_LOG_SHEET, {}).update(identity_repairs)
             audit = _saved_journal_patch(original, candidate, source, operations, next_record,
                 append_donor_rows=append_donor_rows, monthly_donor_rows=monthly_donors,
                 stats1_link_updates=statistic_links, compact_trade_rows=not stop_repair_only)
@@ -24809,7 +24868,7 @@ def _saved_journal_update(path, snapshot, *, incremental, account_balance=None,
         if _saved_journal_identity(path) != original_identity or path.read_bytes() != original:
             raise RuntimeError('Source workbook changed during candidate preparation; latest Excel save retained')
         diagnostics = dict(saved_edits=dict(protected=protected, mapping_issues=issues,
-                            changed_cells=audit, source_sha256=source_hash,
+                            changed_cells=audit, manual_cashflow_cells=sorted(identity_repairs), source_sha256=source_hash,
                             candidate_sha256=hashlib.sha256(candidate.read_bytes()).hexdigest()),
                            trade_numbering=numbering,
                            recalculated_stop_row_ids=sorted({json.loads(key)[1] for key in recalculated}),
