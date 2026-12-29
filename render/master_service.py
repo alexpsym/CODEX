@@ -6274,6 +6274,105 @@ def _find_journal_row_index(row_id: str) -> int:
     return -1
 
 
+def _validate_journal_trade_match(existing, incoming):
+    """A saved Row ID locates a record. Only corroborating fields authorize its reuse."""
+    rid = str(incoming.get("id") or "").strip()
+
+    def reject(field):
+        raise ValueError(
+            f"Journal Row ID conflict ({field}) for {rid[:120]}. "
+            "Check the broker statement, account mode, instrument and execution references "
+            "against the saved Trade Log row before retrying. Keep the original Row ID."
+        )
+
+    def scope(row):
+        refs = row.get("raw_refs") if isinstance(row.get("raw_refs"), dict) else {}
+        source = str(row.get("source") or "").lower()
+        labels = [str(row.get(k) or "").strip().lower() for k in ("account", "account_label", "account_mode")]
+        explicit = str(row.get("broker") or "").strip().lower()
+        brokers = set()
+        modes = set()
+        accounts = set()
+        for label in [*labels, explicit]:
+            if not label:
+                continue
+            tokens = re.split(r"[ _/-]+", label)
+            if tokens[0] in {"pepperstone", "oanda", "bybit", "binance"}:
+                brokers.add(tokens.pop(0))
+
+            for token in tokens:
+                if token in {"practice", "demo", "live", "real", "paper"}:
+                    modes.add("live" if token in {"real", "live"} else "demo")
+                elif token:
+                    accounts.add(token)
+        if source.split("_")[0] in {"bybit", "oanda", "pepperstone", "binance"}:
+            brokers.add(source.split("_")[0])
+        if not modes and brokers == {"bybit"} and "bybit" in labels:
+            modes.add("live")
+        instruments = {_canonical_symbol(str(row[k])) for k in ("symbol", "instrument")
+                       if str(row.get(k) or "").strip()}
+        if len(instruments) > 1:
+            reject("inconsistent instrument")
+        symbol = next(iter(instruments), "")
+        asset = str(row.get("asset_class") or "").strip().lower()
+        asset = {"forex": "fx", "cryptocurrency": "crypto"}.get(asset, asset)
+        if brokers == {"bybit"} and not asset:
+            asset = "crypto"
+        result = {"broker": brokers, "mode": modes, "account": accounts,
+                  "instrument": {symbol} if symbol else set(), "asset class": {asset} if asset else set()}
+        for kind, names in (("account ID", ("account_id", "accountId", "accountID")),
+                            ("account fingerprint", ("account_fingerprint",)),
+                            ("position ID", ("position_id", "positionId", "positionID", "provider_position_id")),
+                            ("position ticket", ("position_ticket", "positionTicket")),
+                            ("order ID", ("order_id", "orderId", "orderID")),
+                            ("execution ID", ("execId", "exec_id", "execution_id")),
+                            ("trade ID", ("tradeId", "tradeID", "trade_id")),
+                            ("transaction ID", ("transactionId", "transactionID", "transaction_id"))):
+            result[kind] = {str(obj[n]).strip() for obj in (row, refs) for n in names
+                            if obj.get(n) is not None and str(obj[n]).strip()}
+        for name in ("exec_ids", "opening_order_ids", "order_ids"):
+            result[name] = {str(value).strip() for obj in (row, refs)
+                            if isinstance(obj.get(name), (tuple, list))
+                            for value in obj[name] if value is not None and str(value).strip()}
+        return result
+
+    types = {str(r.get("row_type") or "trade").strip().lower() for r in (existing, incoming)}
+    if types == {"cashflow"}:
+        return
+    if "cashflow" in types:
+        reject("cashflow versus trade")
+    left, right = scope(existing), scope(incoming)
+    for field, values in left.items():
+        other = right[field]
+        if values and other and values != other:
+            reject(field)
+        if field in {"broker", "mode"} and len(values | other) > 1:
+            reject(field)
+    if "trade" in types:
+        for field in ("broker", "instrument"):
+            if not left[field] or not right[field]:
+                reject("missing " + field)
+        if bool(left["mode"]) != bool(right["mode"]):
+            reject("missing mode")
+        if not any(left[f] and right[f] for f in ("mode", "account ID", "account")):
+            reject("missing account")
+
+
+def _preflight_journal_trade_matches(existing, incoming):
+    index = {}
+    for row in existing:
+        if isinstance(row, dict):
+            index.setdefault(str(row.get("id") or "").strip(), []).append(row)
+    for row in incoming:
+        if not isinstance(row, dict):
+            continue
+        key = str(row.get("id") or "").strip()
+        if key:
+            for saved in index.get(key, ()):
+                _validate_journal_trade_match(saved, row)
+            index.setdefault(key, []).append(row)
+
+
 def _upsert_trading_journal_rows(
     rows: Iterable[Dict[str, object]],
     *,
@@ -6301,6 +6400,7 @@ def _upsert_trading_journal_rows(
             return 0
     with _TRADING_JOURNAL_ROWS_LOCK:
         existing = _get_trading_journal_rows()
+        _preflight_journal_trade_matches(existing, incoming_rows)
         incoming_rows, stale_oanda_ids = _prepare_oanda_canonical_replacements(existing, incoming_rows)
         if preserve_unaffected_rows:
             incoming_ids = {
@@ -6371,6 +6471,7 @@ def _upsert_trading_journal_rows(
 def _merge_trading_journal_row(
     existing: Dict[str, object], incoming: Dict[str, object]
 ) -> Dict[str, object]:
+    _validate_journal_trade_match(existing, incoming)
     incoming_status = str(incoming.get("status") or "").strip().lower()
     incoming_type = str(incoming.get("row_type") or "").strip().lower()
     existing_status = str(existing.get("status") or "").strip().lower()
@@ -28945,6 +29046,11 @@ async def _sync_bybit_closed_pnl_window(
     rows: List[Dict[str, object]] = []
     dropped_invalid_rows: List[Dict[str, object]] = []
     tpsl_cache = load_bybit_demo_tpsl_cache() if mode == "demo" else {}
+    pending_context = []
+    saved_by_execution = defaultdict(list)
+    for saved in _get_trading_journal_rows():
+        if isinstance(saved, dict):
+            saved_by_execution[str(saved.get("id") or "").strip()].append(saved)
     max_seen = start_time
     for chunk_start, chunk_end in _iter_bybit_time_chunks(start_time, end_time):
         cursor: Optional[str] = None
@@ -29109,6 +29215,11 @@ async def _sync_bybit_closed_pnl_window(
                         )
                         continue
                     refs = row.get("raw_refs") if isinstance(row.get("raw_refs"), dict) else {}
+                    # Reject scope conflicts before closing execution contexts.
+                    key = str(row.get("id") or "").strip()
+                    for saved in saved_by_execution[key]:
+                        _validate_journal_trade_match(saved, row)
+                    saved_by_execution[key].append(row)
                     unresolved_key = _stable_registry_key(
                         [
                             mode,
@@ -29120,15 +29231,15 @@ async def _sync_bybit_closed_pnl_window(
                         ]
                     )
                     if tpsl_source != "unresolved":
-                        _update_unresolved_registry(
+                        pending_context.append(("registry", dict(
                             family="bybit_demo_tpsl",
                             key=unresolved_key,
                             details={"status": "resolved"},
                             resolved=True,
                             resolution_source=tpsl_source,
-                        )
+                        )))
                     else:
-                        should_warn, _ = _update_unresolved_registry(
+                        pending_context.append(("registry", dict(
                             family="bybit_demo_tpsl",
                             key=unresolved_key,
                             details={
@@ -29138,20 +29249,14 @@ async def _sync_bybit_closed_pnl_window(
                                 "context_fallback_matched": bool(refs.get("trade_context_tpsl_fallback_matched")),
                             },
                             resolved=False,
-                        )
-                        if _STARTUP_STATE_RESTORE_DONE.is_set() and should_warn:
-                            BYBIT_LOGGER.warning(
-                                "BYBIT_DEMO_TPSL unresolved order_id=%s order_link_id=%s parent_order_link_id=%s stop_order_type=%s cache_hit=%s cache_match_type=%s context_fallback_attempted=%s context_fallback_matched=%s",
-                                order_id,
-                                order_link_id,
-                                parent_link_id,
+                        )))
+                        pending_context.append(("warning", (
+                                order_id, order_link_id, parent_link_id,
                                 str(order_match.get("stopOrderType") or entry.get("stopOrderType") or ""),
-                                cache_hit,
-                                cache_match_type,
-                                bool(refs.get("trade_context_tpsl_fallback_attempted")),
+                                cache_hit, cache_match_type, bool(refs.get("trade_context_tpsl_fallback_attempted")),
                                 bool(refs.get("trade_context_tpsl_fallback_matched")),
-                            )
-                    _upsert_trade_context(
+                            )))
+                    pending_context.append(("trade", dict(
                         {
                             "broker": "bybit",
                             "account": mode,
@@ -29168,22 +29273,36 @@ async def _sync_bybit_closed_pnl_window(
                             "timeframe": row.get("timeframe"),
                             "status": "CLOSED",
                         }
-                    )
+                    )))
                     if mode == "demo" and ctx:
-                        _upsert_bybit_demo_calc_context(
+                        pending_context.append(("calc", dict(
                             {
                                 "calculation_context_id": ctx.get("calculation_context_id"),
                                 "status": "CLOSED",
                                 "order_id": order_id,
                                 "close_time": row.get("close_time"),
                             },
-                            require_durable=False,
-                        )
+                        )))
                     rows.append(row)
             cursor = str(result.get("nextPageCursor") or "").strip() or None
             if not cursor:
                 break
 
+    _preflight_journal_trade_matches(_get_trading_journal_rows(), [*rows, *execution_rows])
+    should_warn = False
+    for operation, payload in pending_context:
+        if operation == "registry":
+            should_warn, _ = _update_unresolved_registry(**payload)
+        elif operation == "warning":
+            if _STARTUP_STATE_RESTORE_DONE.is_set() and should_warn:
+                BYBIT_LOGGER.warning(
+                    "BYBIT_DEMO_TPSL unresolved order_id=%s order_link_id=%s parent_order_link_id=%s stop_order_type=%s cache_hit=%s cache_match_type=%s context_fallback_attempted=%s context_fallback_matched=%s",
+                    *payload,
+                )
+        elif operation == "trade":
+            _upsert_trade_context(payload)
+        else:
+            _upsert_bybit_demo_calc_context(payload, require_durable=False)
     final_rows_by_id: Dict[str, Dict[str, object]] = {}
     for row in [*rows, *execution_rows]:
         if not isinstance(row, dict):
@@ -46567,6 +46686,12 @@ def _import_uploaded_trading_journal_file(
             pre_import_workbook_row_ids = [str((r or {}).get("id") or "").strip() for r in workbook_existing_rows]
         demo_import = (_is_pepperstone_mt5_statement_balance(balance)
                        and _norm_account_key(balance.get("account")) == "PEPPERSTONE DEMO")
+        try:
+            _preflight_journal_trade_matches(previous_rows, rows)
+            _preflight_journal_trade_matches(workbook_existing_rows, rows)
+        except ValueError as conflict:
+            return dict(ok=False, status_code=409, message=str(conflict), errors=[str(conflict)],
+                        rows_upserted=0, rows_persisted=False, balance_applied=False)
         if demo_import:
             try:
                 _bind_demo_statement_identity(balance, rows, [*previous_rows, *workbook_existing_rows])
