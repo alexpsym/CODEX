@@ -44077,6 +44077,11 @@ def _release_master_journal_workbook_sync() -> None:
     MASTER_JOURNAL_WORKBOOK_SYNC_LOCK.release()
 
 
+# Only tools.forex_history explicitly supplies this one-run approval.
+from contextvars import ContextVar
+_FOREX_HISTORY_APPROVAL = ContextVar("forex_history_approval", default=None)
+
+
 def _sync_master_journal_workbook(*, defer_github_sync: bool = False, expected_survivor_row_ids: Optional[List[str]] = None, prebuilt_snapshot: Optional[Dict[str, object]] = None, sync_caller: Optional[str] = None, sync_id: Optional[str] = None, allow_deferred_live_months: bool = False) -> Dict[str, object]:
     sync_id = str(sync_id or f"mjsync-{uuid4().hex[:12]}")
     raw_caller = "" if sync_caller is None else str(sync_caller).strip()
@@ -44403,9 +44408,24 @@ def _sync_master_journal_workbook_unlocked(*, defer_github_sync: bool = False, e
                 and any(edits.get("is_test_trade") is True for edits in manual_overrides.values())):
             from tools.master_journal_workbook import _plan_forex_test_reconciliation
             forex_reconciliation = _plan_forex_test_reconciliation(path)
+        approval = _FOREX_HISTORY_APPROVAL.get()
+        if approval:
+            if forex_reconciliation or sync_caller != "resync" or not original_workbook_hash:
+                raise ValueError("Complete pending Test reconciliation before history maintenance")
+            from tools.forex_history import reviewed_plan
+            forex_reconciliation = reviewed_plan(path, approval)
 
         def _update_workbook_data() -> Path:
             nonlocal tmp, created_tmp
+            if forex_reconciliation and forex_reconciliation.get("history"):
+                # A history operation owns only numbers and their links. A normal
+                # writer pass can refresh unrelated statistics even on a clean book.
+                from tools.forex_history import stage_verified_source
+                stage_verified_source(path, tmp, original_workbook_hash, snapshot)
+                created_tmp = True
+                _saved_edits_audit.update(candidate_sha256=original_workbook_hash,
+                                          protected=[], mapping_issues=[])
+                return tmp
             if path.exists():
                 new_row_ids = {str(r.get("id") or "") for r in _PENDING_MANUAL_SYNC_ROWS if isinstance(r, dict)}
                 update_result = update_master_journal_workbook_data_only(
@@ -44457,7 +44477,12 @@ def _sync_master_journal_workbook_unlocked(*, defer_github_sync: bool = False, e
             # Compose the targeted number/link and fill audits with the
             # original saved-edit audit, after checking that candidate's pin.
             from tools.master_journal_workbook import _patch_forex_reconciliation_candidate
+            if forex_reconciliation.get("history") and _publication_file_hash(validate_path) != original_workbook_hash:
+                raise ValueError("Normal Resync has other workbook edits. Finish those separately and review again.")
             _patch_forex_reconciliation_candidate(validate_path, forex_reconciliation)
+            if (forex_reconciliation.get("history")
+                    and _publication_file_hash(validate_path) != forex_reconciliation["reviewed_package"]):
+                raise ValueError("Candidate differs from the exact Excel-checked history package")
         if _saved_edits_audit:
             verification = verify_saved_journal_workbook(validate_path, expected_snapshot=snapshot)
             if not verification or not verification.get('ok'):
@@ -50590,7 +50615,13 @@ def _finish_forex_reconciliation(plan, *, prepare_only=False):
         old, new = item["before"], item["after"]
         if not context:
             scope = _trade_folder_scope(old["scope"])
-            if (str(row.get("account") or "").strip().lower() != scope[1]
+            account = str(row.get("account") or "").strip().lower()
+            if (old.get("history_legacy") and account in ("demo", "live")
+                    and scope[1] == "oanda " + account
+                    and row.get("id") == old["row_id"]
+                    and row["id"].startswith(f"oanda_export:{account}:")):
+                account = scope[1]
+            if (account != scope[1]
                     or str(row.get("symbol") or "").strip().upper() != scope[4]):
                 raise ValueError("FOREX metadata row conflicts with its saved execution")
         out = dict(row)
@@ -50645,7 +50676,7 @@ def _finish_forex_reconciliation(plan, *, prepare_only=False):
 
     state = _load_trade_allocations()
     for key, item in changes.items():
-        if state.get(key) not in (item["before"], item["after"]):
+        if state.get(key) not in (item.get("initial", item["before"]), item["after"]):
             raise ValueError("FOREX allocation changed independently during publication")
     writes = [prepared(TRADING_JOURNAL_PATH, lambda row: apply(row, by_id[row["id"]])
                       if isinstance(row, dict) and row.get("id") in by_id else row),
@@ -50688,7 +50719,7 @@ def _finish_forex_reconciliation(plan, *, prepare_only=False):
                     _TRADE_CONTEXTS_CACHE.update(fingerprint=None, items=None)
         if conn is not None:
             conn.commit()
-        if any(state[key] != item["after"] for key, item in changes.items()):
+        if any(state.get(key) != item["after"] for key, item in changes.items()):
             for key, item in changes.items():
                 state[key] = item["after"]
             _save_trade_allocations(state)
@@ -50759,7 +50790,9 @@ def _publish_verified_journal(path: Path, record: Dict[str, object], *, sync_id:
                 if deadline is not None and time.monotonic() >= deadline:
                     raise TimeoutError("Resync deadline before FOREX reconciliation")
                 state = _load_trade_allocations()
-                if any(state.get(key) != item["before"] for key, item in plan["changes"].items()):
+                if plan.get("history") and hashlib.sha256(json.dumps(state, sort_keys=True).encode()).hexdigest() != plan["allocation_hash"]:
+                    raise ValueError("History allocation snapshot changed")
+                if any(state.get(key) != item.get("initial", item["before"]) for key, item in plan["changes"].items()):
                     raise ValueError("FOREX allocation changed before publication")
                 # No other claim may create a number at the destination after
                 # candidate construction, even if it has no folder yet.

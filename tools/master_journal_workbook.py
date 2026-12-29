@@ -5611,6 +5611,11 @@ def _assign_trade_numbers_locked(
             if existing and not set(_trade_number_aliases(existing)).intersection(_trade_number_aliases(record["trade_number"])):
                 skipped_root.append(row_id or key)
                 continue
+            if record.get("history_legacy"):
+                row["trade_number"] = record["trade_number"]
+                row["trade_folder"] = record["folder"]
+                preserved += 1
+                continue
             if not dry_run:
                 try:
                     _materialize_trade_folder(record)
@@ -23394,6 +23399,8 @@ def patch_existing_trade_numbers_and_links(source, candidate, updates, *, test_u
         for coord,edit in updates.items():
             payload=cell_edit(coord,edit,edit['old_number'],edit['new_number'])
             selected=[h for h in links if h.get('ref')==coord]
+            if edit['old_link'] is None and edit['new_link'] is None and not selected:
+                continue
             if len(selected)!=1 or selected[0].get('location'):raise ValueError('Expected one existing external hyperlink: '+coord)
             rid=selected[0].get(rn+'id');relationship=rels[rid]
             if relationship.get('Target')!=edit['old_link'] or relationship.get('TargetMode')!='External':raise ValueError('Existing hyperlink changed: '+coord)
@@ -23449,7 +23456,11 @@ def audit_existing_trade_number_package(original,candidate,updates,*,test_update
             for child in source:target.append(deepcopy(child))
         for coord,e in updates.items():
             normalize_cell(coord,e['new_number'])
-            oh=[x for x in ol if x.get('ref')==coord];nh=[x for x in nl if x.get('ref')==coord];assert len(oh)==1
+            oh=[x for x in ol if x.get('ref')==coord];nh=[x for x in nl if x.get('ref')==coord]
+            if e['old_link'] is None and e['new_link'] is None:
+                assert not oh and not nh
+                continue
+            assert len(oh)==1
             rid=oh[0].get(rn+'id');uses=sum(x.get(rn+'id')==rid for x in ol)
             if e['new_number'] in (None,''):
                 assert not nh and e.get('new_link') in (None,'')
@@ -23498,7 +23509,10 @@ def _forex_owned_path(path):
 def _forex_folder_inventory(folder, owner):
     """Pin the object, marker and every file without following links."""
     _forex_owned_path(folder)
-    if not folder.is_dir() or not _owned_trade_folder(dict(folder=str(folder), owner=owner)):
+    if owner is None:
+        if (folder / ".ltt-trade-owner.json").exists() or not folder.is_dir():
+            raise ValueError("Legacy folder acquired a conflicting marker")
+    elif not folder.is_dir() or not _owned_trade_folder(dict(folder=str(folder), owner=owner)):
         raise ValueError(f"FOREX folder owner does not match its claim: {folder.name}")
     result = {}
     pending = [folder]
@@ -23828,7 +23842,8 @@ def _move_forex_folders(plan, *, forward):
         if path.exists():
             st = path.stat()
             actual[str(path)] = [st.st_dev, st.st_ino]
-    expected = {m["source"]: m["inventory"]["."][:2] for m in moves}
+    originals = moves[:len(moves) // 2] if plan.get("history") else moves
+    expected = {m["source"]: m["inventory"]["."][:2] for m in originals}
     prefix = 0 if actual == expected else None
     for i, move in enumerate(moves, 1):
         expected[move["target"]] = expected.pop(move["source"])
@@ -23838,8 +23853,11 @@ def _move_forex_folders(plan, *, forward):
             prefix = i
     if prefix is None:
         raise ValueError("FOREX rename paths do not match any owned transaction state")
-    for i, move in enumerate(moves):
-        location = Path(move["target"] if i < prefix else move["source"])
+    locations = {m["source"]: m for m in originals}
+    for step in moves[:prefix]:
+        locations[step["target"]] = locations.pop(step["source"])
+    for current, move in locations.items():
+        location = Path(current)
         if _forex_folder_inventory(location, move["owner"]) != move["inventory"]:
             raise ValueError(f"FOREX folder contents changed: {location.name}")
     pending = moves[prefix:] if forward else reversed(moves[:prefix])
@@ -23852,7 +23870,7 @@ def _move_forex_folders(plan, *, forward):
             number = int(match[1]) if match else None
             # The exact known move operands were checked above. A newly
             # created alias elsewhere must not share the resulting number.
-            if number is not None and any(p not in paths for p in index.get(f"F{number}", [])):
+            if number is not None and any(p not in paths and not (plan.get("history") and any(a in paths for a in p.parents)) for p in index.get(f"F{number}", [])):
                 raise ValueError(f"FOREX destination gained a conflicting alias: F{number}")
     for move in pending:
         source = Path(move["source"] if forward else move["target"])
