@@ -7,6 +7,73 @@ ROOT = Path(__file__).resolve().parents[1]
 JS_PATH = ROOT / "render" / "static" / "calculator.js"
 
 
+def test_pepperstone_exact_stop_units():
+    source = JS_PATH.read_text(encoding="utf-8")
+    functions = source[source.index("  function stopScale("):source.index("  function renderStopGuidance()")]
+    functions += source[source.index("  function calculationInputs()"):source.index("  function commissionPreviewInputs()")]
+    functions += source[source.index("  function buildPepperstoneSetPayload("):source.index("  function filenameFromDisposition(")]
+    harness = r"""
+const assert = require('node:assert/strict');
+let fx=true;
+const isPepperstoneFx=()=>fx, stopContext=()=>'demo';
+const fields={'calc-stop-unit':{},'calc-sl-ticks':{}};
+const $=id=>fields[id];
+const state={asset:'fx',broker:'pepperstone',order_type:'market'};
+const currentSymbolInput=()=>'EUR_USD',usesChartEntry=()=>false,presetStrategyInputs=()=>({}),razorEstimateEnabled=()=>false;
+for (const id of ['calc-target-mode','calc-tp-ticks','calc-risk','calc-symbol','calc-limit'])fields[id]={};
+fields['calc-target-mode'].value='ticks';
+fields['calc-tp-ticks'].value='25';
+let emaUnits={key:'demo',chart:'0.00001',point:'0.00001',pip:'0.0001',trade:'0.00001'};
+function measure(raw,unit='pips'){
+    fields['calc-sl-ticks'].value=raw;
+    fields['calc-stop-unit'].value=unit;
+    return stopMeasurement();
+}
+assert.equal(measure('117.2').ticks,'1172');
+assert.equal(measure('113.9').ticks,'1139');
+assert.equal(measure('117').ticks,'1170');
+assert.match(measure('117','points').equivalent,/11\.7 pips .*117 MT5 points .*0\.00117 price/);
+assert.equal(measure('117','chart').ticks,'117');
+assert.match(measure('117.2').bound(700n),/^70 pips .*700 MT5 points .*0\.007 price/);
+for (const input of ['','-1','0','1e3','NaN','117.21']) assert.throws(()=>measure(input));
+emaUnits.trade='0.00002';
+assert.equal(measure('586','trade').ticks,'1172');
+assert.throws(()=>measure('113.9'),/grid/);
+fields['calc-chart-tick-size-override-enabled']={checked:true};
+fields['calc-chart-tick-size']={value:'0.0001'};
+assert.equal(measure('117','chart').ticks,'117');
+assert.equal(measure('1170','points').ticks,'117');
+const fine=measure('117.2');
+assert.equal(fine.ticks,'1172');
+assert.equal(fine.quantum,'0.00001');
+assert.equal(fine.factor*25n,250n);
+const request=calculationInputs();
+assert.equal(request.stop_loss_ticks,'1172');
+assert.equal(request.take_profit_ticks,'250');
+assert.equal(request.chart_tick_size,'0.00001');
+const preset=buildPepperstoneSetPayload({submitted_stop_loss_ticks:request.stop_loss_ticks,
+  submitted_take_profit_ticks:request.take_profit_ticks,chart_tick_profile_id:'user-override',chart_tick_size:request.chart_tick_size});
+assert.equal(preset.stop_loss_ticks,'1172');
+assert.equal(preset.take_profit_ticks,'250');
+assert.equal(preset.chart_tick_size_override,'0.00001');
+fields['calc-chart-tick-size'].value='';
+assert.throws(()=>measure('117'),/override/);
+fields['calc-chart-tick-size-override-enabled'].checked=false;
+emaUnits={key:'demo',chart:'0.001',point:'0.001',pip:'0.01',trade:'0.001'};
+assert.equal(measure('113.9').ticks,'1139');
+emaUnits.chart=emaUnits.point=emaUnits.trade='0.01';
+assert.equal(measure('117').ticks,'117');
+assert.throws(()=>measure('117.2'));
+emaUnits.key='live';
+assert.throws(()=>measure('117'));
+fields['calc-chart-tick-size-override-enabled'].checked=true;
+assert.throws(()=>measure('117','chart'),/override/);
+fx=false;
+assert.equal(measure('117').ticks,'117');
+"""
+    subprocess.run([r"C:\Program Files\nodejs\node.exe", "-e", functions + harness], check=True, timeout=15)
+
+
 def test_pepperstone_automatic_buffer_requires_no_user_input() -> None:
     node = shutil.which("node")
     assert node, "node is required for JS behavior test"

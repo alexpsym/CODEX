@@ -30424,11 +30424,18 @@ CALCULATOR_TEMPLATE = """<!doctype html>
           <table class="calc-table">
             <caption>Risk</caption>
             <tbody>
-              <tr><th><label for="calc-sl-ticks">Stop-loss ticks</label></th><td><input id="calc-sl-ticks" type="number" min="1" step="1" value="10"/></td></tr>
+              <tr><th><label id="calc-stop-label" for="calc-sl-ticks">Stop-loss ticks</label></th><td><input id="calc-sl-ticks" type="number" min="1" step="1" value="10"/>
+                <select id="calc-stop-unit" aria-label="Stop-loss unit" style="display:none">
+                  <option value="pips">TradingView Forex pips</option>
+                  <option value="points">MT5 points</option>
+                  <option value="trade">MT5 trade ticks</option>
+                  <option value="chart">Chart ticks (legacy)</option>
+                </select>
+                <div id="calc-stop-equivalent" class="muted" role="status"></div></td></tr>
               <tr><th><label for="calc-target-mode">Target mode</label></th><td><select id="calc-target-mode"><option value="rr" selected>Net R</option><option value="ticks">Manual TradingView target ticks</option></select></td></tr>
               <tr id="rr-wrap"><th><label for="calc-rr">Risk/reward</label></th><td><input id="calc-rr" type="number" min="0.1" step="0.1" value="2"/><div id="calc-commission-chart-r" role="status" hidden></div></td></tr>
               <tr id="tp-ticks-wrap" style="display:none"><th><label for="calc-tp-ticks">Target ticks</label></th><td><input id="calc-tp-ticks" type="number" min="1" step="1" value="20"/></td></tr>
-              <tr id="chart-tick-size-wrap" style="display:none"><th>TradingView chart tick size</th><td><input id="calc-chart-tick-auto" type="text" readonly aria-label="Automatically resolved TradingView chart tick size" value="Resolving…"/><div id="calc-chart-tick-source" class="muted">Automatic symbol profile</div><label class="muted"><input id="calc-chart-tick-size-override-enabled" type="checkbox"/> Advanced override for another chart feed</label><input id="calc-chart-tick-size" type="number" min="0" step="any" placeholder="Optional positive chart increment" disabled style="display:none"/><div class="muted">Stop and target inputs remain TradingView ticks. Pepperstone GBPUSD uses the measured 0.00001 chart step automatically.</div></td></tr>
+              <tr id="chart-tick-size-wrap" style="display:none"><th>TradingView chart tick size</th><td><input id="calc-chart-tick-auto" type="text" readonly aria-label="Automatically resolved TradingView chart tick size" value="Resolving…"/><div id="calc-chart-tick-source" class="muted">Automatic symbol profile</div><label class="muted"><input id="calc-chart-tick-size-override-enabled" type="checkbox"/> Advanced override for another chart feed</label><input id="calc-chart-tick-size" type="number" min="0" step="any" placeholder="Optional positive chart increment" disabled style="display:none"/><div class="muted">Chart ticks apply to manual tick targets and chart-unit stops. Pip and MT5 inputs use symbol specifications. Pepperstone GBPUSD uses the measured 0.00001 chart step automatically.</div></td></tr>
               <tr id="bybit-expiry-wrap" style="display:none"><th>Local entry expiry</th><td>
                 <select id="bybit-expiry-mode" aria-label="Bybit local entry expiry"><option value="none" selected>No expiry</option><option value="duration">Duration</option><option value="at">Specific date/time (Australia/Brisbane)</option></select>
                 <span id="bybit-expiry-duration" hidden><input id="bybit-expiry-value" type="number" min="0" step="any" value="5" aria-label="Expiry duration"/><select id="bybit-expiry-unit" aria-label="Duration units"><option value="minutes">Minutes</option><option value="hours">Hours</option></select></span>
@@ -32527,6 +32534,7 @@ async def calculator_instrument(asset: str, account: str, symbol: str, broker: s
                     {
                         "mt5_symbol": point_snapshot["mt5_symbol"],
                         "mt5_point_size": _fmt_dec(point_snapshot["point"]),
+                        "mt5_trade_increment": (point_snapshot.get("distance_metadata") or {}).get("trade_tick_size") if point_snapshot.get("exported_account_mode") == account_norm else None,
                         "ema_offset_pip_size": _fmt_dec(Decimal(1).scaleb(meta["pipLocation"])) if meta.get("pipLocation") in (-2,-4) and point_snapshot.get("exported_account_mode") == account_norm else None,
                         "mt5_point_source": point_snapshot["source"],
                         "mt5_point_timestamp": point_snapshot["timestamp"],
@@ -33892,7 +33900,10 @@ async def _calculator_quote_impl(request: Request, payload: Optional[Dict[str, o
                 )
                 distance_tick_size = pepperstone_chart_tick_size
                 try:
-                    pepperstone_point_snapshot, pepperstone_snapshot_diagnostics = (reference_snapshot, []) if reference_prices is not None else _pepperstone_guidance_snapshot(symbol, account)
+                    # The reference lookup already selected the account's point/grid
+                    # evidence, even if pricing fell back to another feed.
+                    pepperstone_point_snapshot = reference_snapshot
+                    pepperstone_snapshot_diagnostics = [] if reference_snapshot else [{"source":"Trader", "reason":reference_reason}]
                     if pepperstone_point_snapshot is None:
                         raise HTTPException(status_code=400,detail="No usable Pepperstone point snapshot.")
                 except HTTPException as exc:

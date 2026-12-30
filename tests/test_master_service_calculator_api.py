@@ -340,6 +340,7 @@ def _exercise_pepperstone_calculator_page(tmp_path, pepperstone_weekend_referenc
                 click('asset-toggle','fx');click('broker-toggle','pepperstone');click('account-toggle','demo');click('pepperstone-account-type-toggle','standard');click('risk-toggle','fixed_aud');
                 for(const [id,val] of Object.entries({'calc-symbol':'USD_JPY','calc-risk':'10','calc-sl-ticks':'108','calc-rr':'2.5'})){
                     const el=document.getElementById(id);el.value=val;el.dispatchEvent(new Event('input',{bubbles:true}));}
+                document.getElementById('calc-stop-unit').value='chart';
             })()""")
             if limit_fill:
                 evaluate("""(()=>{
@@ -3184,7 +3185,7 @@ def test_pepperstone_manual_ticks_quote_size_and_set_remain_independent_of_inact
     net_set = asyncio.run(master_service.calculator_pepperstone_set(_pepperstone_set_payload_from_quote(net_request, net_quote)))
     net_values = _parse_set_file(net_set.body.decode("utf-8"))
     assert net_values["SL_PriceDistance"] == "0.0043"
-    assert net_values["TP_PriceDistance"] == "0"
+    assert Decimal(net_values["TP_PriceDistance"]) == abs(Decimal(net_quote["target_price"]) - Decimal(net_quote["entry_price"]))
     assert net_values["SL_DistancePoints"] == "0"
     assert net_values["TP_DistancePoints"] == "0"
     assert net_values["AutoTP_NetRR_Enabled"] == "true"
@@ -3219,6 +3220,7 @@ def test_pepperstone_manual_ticks_quote_size_and_set_remain_independent_of_inact
         assert quote["pepperstone_risk_buffer_preflight"]["compatible"] is True
     instrument=json.loads(asyncio.run(master_service.calculator_instrument("fx","demo","USDJPY","pepperstone",pepperstone_account_type="standard")).body)
     assert instrument["pepperstone_stop_guidance"]["minimum_ticks"]==30
+    assert instrument["mt5_trade_increment"] == "0.001"
     assert master_service._pepperstone_stop_guidance(**common,order_type="limit",entry_price="150.005")["limit_entry_state"]=="invalid"
     assert master_service._pepperstone_stop_guidance(**common,order_type="limit",entry_price="149.990")["limit_entry_state"]=="valid"
     assert master_service._pepperstone_stop_guidance(**dict(common,side="sell"),order_type="limit",entry_price="150.020")["limit_entry_state"]=="valid"
@@ -3330,7 +3332,7 @@ def test_pepperstone_manual_ticks_quote_size_and_set_remain_independent_of_inact
         values=_parse_set_file(asyncio.run(master_service.calculator_pepperstone_set(_pepperstone_set_payload_from_quote(request,quote))).body.decode())
         assert values["AutoFitRiskSlippageBuffer"]=="true" and values["UsePriceDistanceInputs"]=="true"
         assert values["RiskSlippageBufferPoints"]=="50" and values["SlippagePoints"]=="10"
-        assert values["RiskAUD_Min"]=="9" and values["RiskAUD_Max"]=="12" and values["RiskAUD_Target"]=="10"
+        assert values["RiskAUD_Min"]=="10" and values["RiskAUD_Max"]=="12" and values["RiskAUD_Target"]=="10"
         assert Decimal(values["CommissionPerLotPerSide"])==Decimal(commission) and values["SL_PriceDistance"]=="0.005"
         assert values["AutoTP_NetRR_Enabled"]=="true" and values["NetRR_Target"]=="2"
     zero=master_service._pepperstone_risk_buffer_preflight(stop_points=2,risk_target=Decimal("10"))
@@ -3340,7 +3342,7 @@ def test_pepperstone_manual_ticks_quote_size_and_set_remain_independent_of_inact
     write_snapshot(primary,stamp=(current-timedelta(seconds=120)).isoformat(),fields={"trade_tick_size":"0.002"})
     pending=master_service._pepperstone_stop_guidance(**common)
     assert pending["state"]=="pending" and pending["minimum_ticks"]==2 and pending["step_ticks"]==2
-    assert pending["buffer_policy"]["distance_cap_numerator"]==1 and pending["buffer_policy"]["distance_cap_denominator"]==3
+    assert pending["buffer_policy"]["distance_cap_numerator"]==1 and pending["buffer_policy"]["distance_cap_denominator"]==5
 
 
     # Opt-in confirms Standard as the source; the coherent adjusted quote is preview-only.
@@ -3371,9 +3373,12 @@ def test_pepperstone_manual_ticks_quote_size_and_set_remain_independent_of_inact
         assert limit["pepperstone_stop_guidance"]["limit_entry_state"] == "valid"
         values = _parse_set_file(asyncio.run(master_service.calculator_pepperstone_set(_pepperstone_set_payload_from_quote(request, quote))).body.decode())
         assert values["SL_PriceDistance"] == "0.005" and Decimal(values["CommissionPerLotPerSide"]) == Decimal("4.2")
+        # Pin a complete MT5 reference for the unadjusted Standard/Razor comparison.
+        write_snapshot(primary, fields={"bid":"159.551", "ask":"159.562", "stops_level":0, "freeze_level":0,
+                                        "volume_step":"0.01", "maximum_lot":"100"})
         for changes in ({"estimate_razor_from_standard":False}, {"pepperstone_account_type":"standard"}):
             untouched = calculate(**changes)
-            assert "pepperstone_razor_estimate" not in untouched and untouched["entry_price"] == "1.3"
+            assert "pepperstone_razor_estimate" not in untouched and untouched["entry_price"] == "159.562"
         write_snapshot(primary, fields={"bid":"159.551", "ask":"159.561", "stops_level":0, "freeze_level":0})
         zero = calculate()
         assert zero["pepperstone_razor_estimate"]["available"] and zero["spread_quote"] == "0"
@@ -6756,6 +6761,7 @@ def test_pepperstone_market_download_prepares_fx_orders(monkeypatch, tmp_path, p
             field('calc-symbol',symbol)
             field('calc-risk','10')
             field('calc-rr','6')
+            evaluate("document.getElementById('calc-stop-unit').value='chart'")
             field('calc-sl-ticks','58')
             assert evaluate("document.getElementById('calc-pepperstone-set').disabled")
             canonical=symbol[:3]+'_'+symbol[3:]
@@ -6963,7 +6969,9 @@ def test_calculate_hands_one_plan_to_attached_trader(monkeypatch, tmp_path, pepp
 
             select("asset-toggle","fx");select("broker-toggle","pepperstone");select("account-toggle","demo")
             select("risk-toggle","fixed_aud");select("pepperstone-account-type-toggle","standard")
-            for key,value in [("calc-symbol","USD_JPY"),("calc-sl-ticks","60"),("calc-risk","11"),("calc-tp-ticks","150")]:
+            change("calc-symbol", "USD_JPY")
+            change("calc-stop-unit","chart","change")
+            for key,value in [("calc-sl-ticks","60"),("calc-risk","11"),("calc-tp-ticks","150")]:
                 change(key,value)
             change("calc-target-mode","ticks","change")
             wait_for("document.getElementById('calc-canonical-symbol').textContent.includes('USD_JPY')")
@@ -7400,6 +7408,85 @@ int main(){
     subprocess.run([exe],cwd=tmp_path,check=True,timeout=30)
 
 
+def test_pepperstone_pip_percent_requires_equity(monkeypatch):
+    _mock_pepperstone_quote_dependencies(monkeypatch)
+    # A normalized distance must never authorize sizing against OANDA equity.
+    request = _pepperstone_quote_payload(symbol="EURUSD", risk_mode="percent", risk_value="1", stop_loss_ticks="1172")
+    with pytest.raises(master_service.HTTPException) as failure:
+        asyncio.run(master_service.calculator_quote(request))
+    assert failure.value.status_code == 400
+    assert failure.value.detail["code"] == "PEPPERSTONE_PERCENT_RISK_REQUIRES_EQUITY"
+
+
+def test_pepperstone_eurusd_stop_risk_and_export(tmp_path, monkeypatch):
+    from datetime import datetime, timezone
+    now = datetime.now(timezone.utc).isoformat()
+    item = dict(_pepperstone_point_entry("EURUSD","EURUSD.a","0.00001"),
+                bid="1.05154", ask="1.05164", stops_level=0, freeze_level=0,
+                trade_tick_size="0.00001", minimum_lot="0.01", volume_step="0.01",
+                maximum_lot="100", tick_value="1.5395984727", quote_timestamp=now)
+    path = tmp_path / "sample.json"
+    path.write_text(json.dumps(dict(version=1,broker="pepperstone",generated_at=now,
+                                   account=dict(mode="demo",currency="AUD"),symbols=[item])))
+    monkeypatch.setenv("PEPPERSTONE_SPREAD_EXPORT_PATH",str(path))
+    _mock_pepperstone_quote_dependencies(monkeypatch)
+    service = master_service
+    common = dict(symbol="EUR_USD",account="demo",chart_tick_size="0.00001",account_type="standard")
+    guidance = service._pepperstone_stop_guidance(**common,risk_value="10")
+    assert guidance["maximum_ticks"] == 779 and "minimum-lot" in guidance["maximum_source"]
+    snap, _ = service._pepperstone_guidance_snapshot("EUR_USD","demo")
+    assert service._pepperstone_standard_lot_estimate(
+        snap, account="demo",stop_distance=Decimal(".01172"),risk_target=Decimal("10"))["state"]=="no_fit"
+    blocked = _pepperstone_quote_payload(symbol="EURUSD",stop_loss_ticks="1172",pepperstone_account_type="standard")
+    blocked_quote = json.loads(asyncio.run(service.calculator_quote(blocked)).body)
+    assert blocked_quote["pepperstone_lot_estimate"]["state"]=="no_fit"
+    with pytest.raises(service.HTTPException, match="No MT5 lot fits"):
+        service._build_pepperstone_trader_set(_pepperstone_set_payload_from_quote(blocked,blocked_quote))
+    for ticks,price,budget in (("1172",".01172","18"),("1139",".01139","17"),("117",".00117","18")):
+        request = _pepperstone_quote_payload(symbol="EURUSD",stop_loss_ticks=ticks,pepperstone_account_type="standard",
+                                             risk_value=budget,target_mode="ticks",take_profit_ticks="150")
+        quote = json.loads(asyncio.run(service.calculator_quote(request)).body)
+        assert Decimal(quote["stop_price"]) == Decimal("1.05164") - Decimal(price)
+        assert Decimal(quote["target_price"]) == Decimal("1.05314")
+        assert quote["pepperstone_distance_conversion"]["stop_loss_mt5_points"] == int(ticks)
+        if ticks=="1172":
+            assert Decimal(quote["pepperstone_lot_estimate"]["lots"])==Decimal("0.01")
+        preset = _parse_set_file(service._build_pepperstone_trader_set(_pepperstone_set_payload_from_quote(request,quote))[0])
+        assert Decimal(preset["SL_PriceDistance"])==Decimal(price)
+        assert Decimal(preset["TP_PriceDistance"])==Decimal(".0015")
+        assert "PendingCancelAfterMinutes" not in preset
+
+
+def test_pepperstone_stop_units_in_edge(tmp_path, pepperstone_weekend_reference):
+    def exercise(evaluate, click, wait_for, downloads):
+        evaluate("""(() => {
+            for (const [group,v] of Object.entries({'asset-toggle':'fx','broker-toggle':'pepperstone',
+                 'account-toggle':'demo','pepperstone-account-type-toggle':'standard','risk-toggle':'fixed_aud'}))
+                document.querySelector('#'+group+' [data-v="'+v+'"]').click();
+            for (const [id,value] of Object.entries({'calc-symbol':'USD_JPY','calc-sl-ticks':'11.7','calc-risk':'10','calc-rr':'2'})) {
+                const field=document.getElementById(id);
+                field.value=value;
+                field.dispatchEvent(new Event('input',{bubbles:true}));
+            }
+        })()""")
+        wait_for("document.getElementById('calc-stop-equivalent').textContent.includes('117 MT5 points')")
+        assert evaluate("document.getElementById('calc-stop-unit').value") == "pips"
+        assert "0.117 price" in evaluate("document.getElementById('calc-stop-equivalent').textContent")
+        evaluate("""(() => {
+            const field=document.getElementById('calc-sl-ticks');
+            field.value='117';
+            const unit=document.getElementById('calc-stop-unit');
+            unit.value='points';
+            unit.dispatchEvent(new Event('change',{bubbles:true}));
+        })()""")
+        assert '11.7 pips' in evaluate("document.getElementById('calc-stop-equivalent').textContent")
+        click('calc-quote')
+        wait_for("!document.getElementById('calc-pepperstone-set').disabled")
+
+    _exercise_pepperstone_calculator_page(tmp_path, pepperstone_weekend_reference,
+                                         limit_fill=False, local_preset_save=exercise)
+
+
 def test_pepperstone_strategy_presets_in_edge(monkeypatch, tmp_path, pepperstone_weekend_reference):
     service = master_service
     folder = tmp_path / "Presets"
@@ -7460,7 +7547,9 @@ def test_pepperstone_strategy_presets_in_edge(monkeypatch, tmp_path, pepperstone
         select("account-toggle", "demo")
         select("risk-toggle", "fixed_aud")
         select("pepperstone-account-type-toggle", "standard")
-        for field, value in [("calc-symbol", "USD_JPY"), ("calc-sl-ticks", "60"), ("calc-risk", "10"),
+        change("calc-symbol", "USD_JPY")
+        change("calc-stop-unit", "chart", "change")
+        for field, value in [("calc-sl-ticks", "60"), ("calc-risk", "10"),
                              ("calc-tp-ticks", "150")]:
             change(field, value)
         change("calc-target-mode", "ticks", "change")
@@ -7625,7 +7714,9 @@ def test_pepperstone_local_preset_save_in_edge(monkeypatch, tmp_path, pepperston
         select('account-toggle','demo')
         select('risk-toggle','fixed_aud')
         select('pepperstone-account-type-toggle','razor')
-        for name,value in [('calc-symbol','USD_JPY'),('calc-sl-ticks','60'),('calc-risk','10'),('calc-rr','2.5')]:
+        field('calc-symbol','USD_JPY')
+        field('calc-stop-unit','chart')
+        for name,value in [('calc-sl-ticks','60'),('calc-risk','10'),('calc-rr','2.5')]:
             field(name,value)
         wait_for("document.getElementById('calc-canonical-symbol').textContent.includes('USD_JPY')")
         calculate()

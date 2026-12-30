@@ -260,6 +260,8 @@
     return String(value || '').trim().toUpperCase().replace(/[^A-Z0-9]/g, '');
   }
 
+  const chosenStopUnits = new Map();
+
   function syncChartTickOverrideForSymbol() {
     const field = $('calc-chart-tick-size');
     const enabled = $('calc-chart-tick-size-override-enabled');
@@ -272,6 +274,15 @@
     if (field && previousKey !== nextKey) {
       field.value = state.chartTickOverrides[nextKey] || '';
       if (enabled) enabled.checked = !!state.chartTickOverrides[nextKey];
+      const selector = $('calc-stop-unit');
+      if (selector && isPepperstoneFx() && nextKey.length >= 6) {
+        const selected = chosenStopUnits.get(nextKey) || (enabled?.checked ? 'chart' : 'pips');
+        if (selector.value !== selected) {
+          // A new symbol must never inherit a number in a different unit.
+          $('calc-sl-ticks').value = '';
+          selector.value = selected;
+        }
+      }
       field.disabled = !enabled?.checked;
       field.style.display = enabled?.checked ? '' : 'none';
     }
@@ -331,6 +342,7 @@
   }
 
   function syncTargetUi() {
+    syncStopUnit();
     syncPepperstoneStrategyUi();
     const mode = $('calc-target-mode')?.value || 'rr';
     const rrWrap = $('rr-wrap');
@@ -397,6 +409,7 @@
   }
 
   function calculationInputs() {
+    const stop = stopMeasurement();
     const inputs = {
       asset: state.asset,
       account: state.account,
@@ -406,7 +419,7 @@
       symbol: currentSymbolInput(),
       broker: state.asset === 'crypto' ? 'bybit' : state.broker,
       entry_price: usesChartEntry() ? '' : $('calc-limit').value,
-      stop_loss_ticks: $('calc-sl-ticks').value,
+      stop_loss_ticks: stop.ticks,
       target_mode: $('calc-target-mode')?.value || 'rr',
       risk_value: $('calc-risk').value,
     };
@@ -420,12 +433,22 @@
         const override = ($('calc-chart-tick-size')?.value || '').trim();
         if (override) inputs.chart_tick_size = override;
       }
+      if (stop.quantum) {
+        // A coarser feed can hide a valid broker step. Preserve the target's
+        // price by expressing both counts on a common, finer decimal grid.
+        inputs.chart_tick_size = stop.quantum;
+        if (inputs.target_mode === 'ticks') {
+          if (!/^\d+$/.test(inputs.take_profit_ticks)) throw new Error('Enter positive whole chart ticks for the target.');
+          inputs.take_profit_ticks = String(BigInt(inputs.take_profit_ticks)*stop.factor);
+        }
+      }
     }
     return inputs;
   }
 
   function commissionPreviewInputs() {
-    const payload = calculationInputs();
+    let payload;
+    try { payload = calculationInputs(); } catch { return null; }
     if (payload.target_mode !== 'rr' || !payload.symbol ||
         !(Number(payload.risk_reward) > 0 && Number(payload.stop_loss_ticks) > 0 && Number(payload.risk_value) > 0) ||
         (payload.order_type === 'limit' && !(Number(payload.entry_price) > 0))) return null;
@@ -774,7 +797,7 @@
       ['Account currency', q.account_currency || currency],
       ['Submitted risk mode', q.submitted_risk_mode ?? '-'],
       ['Submitted risk value', q.submitted_risk_value ?? '-'],
-      ['Submitted stop ticks', q.submitted_stop_loss_ticks ?? '-'],
+      [isPepperstoneFx() ? 'Normalized stop (chart ticks)' : 'Submitted stop ticks', q.submitted_stop_loss_ticks ?? '-'],
       ['Risk input (AUD)', q.risk_input_aud ?? '-'],
       ['Risk amount (home)', q.risk_amount_home ?? '-'],
       ['Margin rate', q.margin_rate ?? '-'],
@@ -956,9 +979,9 @@
       side: state.side,
       ...presetStrategyInputs(),
       order_type: usesChartEntry() ? 'market' : state.order_type,
-      stop_loss_ticks: $('calc-sl-ticks').value,
+      stop_loss_ticks: quote?.submitted_stop_loss_ticks ?? stopMeasurement().ticks,
       target_mode: $('calc-target-mode')?.value || 'rr',
-      chart_tick_size_override: $('calc-chart-tick-size-override-enabled')?.checked ? ($('calc-chart-tick-size')?.value || '') : '',
+      chart_tick_size_override: quote?.chart_tick_profile_id === 'user-override' ? quote.chart_tick_size : '',
       quoted_chart_tick_size: quote?.chart_tick_size || '',
       quoted_chart_tick_profile_id: quote?.chart_tick_profile_id || '',
       calculation_context_id: quote?.calculation_context_id || '',
@@ -967,7 +990,7 @@
       estimated_total_loss_aud: quote?.estimated_total_loss_aud || quote?.estimated_total_loss || '',
       estimated_total_loss: quote?.estimated_total_loss || '',
     };
-    if (payload.target_mode === 'ticks') payload.take_profit_ticks = $('calc-tp-ticks')?.value || '';
+    if (payload.target_mode === 'ticks') payload.take_profit_ticks = quote?.submitted_take_profit_ticks ?? $('calc-tp-ticks')?.value ?? '';
     else payload.risk_reward = $('calc-rr').value;
     if (payload.order_type === 'limit') payload.entry_price = quote?.entry_price || $('calc-limit').value;
     return payload;
@@ -1721,12 +1744,88 @@
 
   let stopGuidance=null, stopGuidanceKey='', stopGuidanceReceived=0, stopRefreshTimer=null, guidanceController=null;
   const stopContext=()=>JSON.stringify([state.asset,state.broker,state.account,currentSymbolInput(),state.pepperstone_account_type,razorEstimateEnabled(),state.side,usesChartEntry(),state.order_type,$('calc-limit')?.value,state.risk_mode,$('calc-risk')?.value,$('calc-chart-tick-size-override-enabled')?.checked,$('calc-chart-tick-size')?.value]);
+  // The existing quote, risk, target and preset contract counts whole chart ticks.
+  // Scale decimal strings together so grid checks never round a requested stop.
+  function stopScale(raw, units) {
+    const fields = [raw, units.chart, units.point, units.pip, units.trade].map(value => String(value ?? '').trim());
+    if (fields.some(s => !/^\d{1,16}(?:\.\d{1,16})?$/.test(s))) {
+      throw new Error('Enter a positive decimal distance and wait for verified MT5 units.');
+    }
+    const digits = Math.max(...fields.map(s => (s.split('.')[1] || '').length));
+    const scale = 10n ** BigInt(digits);
+    const [value, chart, points, pips, trade] = fields.map(s => {
+      const [integer, fraction=''] = s.split('.');
+      return BigInt(integer + fraction.padEnd(digits, '0'));
+    });
+    if (![value, chart, points, pips, trade].every(v => v > 0n)) throw new Error('Positive distance and symbol increments required.');
+    function ratio(a,b) {
+      let result = String(a/b), remainder = a%b;
+      if (remainder) result += '.';
+      for (let i=0; remainder && i<32; i++) {
+        remainder *= 10n;
+        result += String(remainder/b);
+        remainder %= b;
+      }
+      return remainder ? String(a)+'/'+String(b) : result;
+    }
+    const sizes = {chart, points, pips, trade};
+    const describe = price => [ratio(price,pips)+' pips', ratio(price,points)+' MT5 points',
+      ratio(price,trade)+' trade ticks', ratio(price,scale)+' price'].join(' · ');
+    return {value, scale, sizes, describe, ratio};
+  }
+
+  function syncStopUnit() {
+    const unit = $('calc-stop-unit');
+    if (!unit) return;
+    const fx = isPepperstoneFx();
+    unit.style.display = fx ? '' : 'none';
+    $('calc-stop-label').textContent = fx ? 'Stop-loss distance' : 'Stop-loss ticks';
+    const field = $('calc-sl-ticks');
+    field.step = fx && unit.value === 'pips' ? 'any' : '1';
+    field.min = field.step === 'any' ? '0' : '1';
+    if (!fx) $('calc-stop-equivalent').textContent = '';
+  }
+
+  function stopMeasurement() {
+    const raw = $('calc-sl-ticks').value;
+    const unit = $('calc-stop-unit')?.value || 'chart';
+    if (!isPepperstoneFx() || !$('calc-stop-unit')) return {ticks:raw};
+    const legacy = unit === 'chart';
+    const override = $('calc-chart-tick-size-override-enabled')?.checked;
+    const chart = override ? $('calc-chart-tick-size').value.trim() : emaUnits?.chart;
+    if (override && !chart) throw new Error('Enter the chart increment or disable the override.');
+    if (emaUnits?.key !== stopContext() || !emaUnits.trade || !emaUnits.pip) {
+      if (legacy) return {ticks:raw};
+      throw new Error('Waiting for matching Pepperstone pip, point and trade tick sizes.');
+    }
+    const {value,scale,sizes,describe,ratio} = stopScale(raw,{...emaUnits,chart});
+    if (!sizes[unit] || (unit !== 'pips' && value%scale)) throw new Error('Enter a whole count of points or ticks.');
+    const product = value*sizes[unit];
+    if (product%scale || product/scale%sizes.points || product/scale%sizes.trade)
+      throw new Error('Stop is off the MT5 point or trade tick grid. No rounding applied.');
+    const price = product/scale;
+    if (price%sizes.chart) {
+      let step=sizes.chart, remainder=sizes.points;
+      while (remainder) [step,remainder]=[remainder,step%remainder];
+      return {ticks:String(price/step), equivalent:describe(price), quantum:ratio(step,scale),
+        factor:sizes.chart/step, bound:n=>describe(n*sizes.chart)};
+    }
+    return {ticks:String(price/sizes.chart), equivalent:describe(price), bound:n=>describe(n*sizes.chart)};
+  }
+
   function renderStopGuidance() {
+    syncStopUnit();
     const el=$('calc-stop-guidance');if(!el)return;
     el.style.display=isPepperstoneFx()?'':'none';if(!isPepperstoneFx())return;
     const invalid=reason=>'Invalid \u2014 '+reason;
     const pending='Pending \u2014 waiting for a current MT5 quote';
-    const raw=String($('calc-sl-ticks').value).trim();
+    const output=$('calc-stop-equivalent');
+    if(output)output.textContent='';
+    let measurement;
+    try { measurement=stopMeasurement(); }
+    catch(error){el.textContent=invalid(error.message);return;}
+    if(output)output.textContent=measurement.equivalent || '';
+    const raw=String(measurement.ticks).trim();
     if(!/^\d+$/.test(raw) || BigInt(raw)===0n){el.textContent=invalid('enter a positive whole number of ticks');return;}
     const g=stopGuidance;
     if(!g || stopGuidanceKey!==stopContext()){el.textContent=pending;return;}
@@ -1743,9 +1842,17 @@
     if(g.state==='blocked' && current){
       el.textContent=invalid(g.limit_entry_state==='invalid'?'limit entry is too close or on the wrong side':/no stop fits/i.test(String(g.reason||''))?'no stop fits the current bounds':'entry is blocked');return;
     }
-    if(minimum!==null && n<minimum){el.textContent=invalid(`minimum ${minimum} ticks`);return;}
-    if(maximum!==null && n>maximum){el.textContent=invalid(`maximum ${maximum} ticks`);return;}
-    if(step!==null && step>0n && n%step!==0n){el.textContent=invalid(`use steps of ${step} ticks`);return;}
+    const bound=n=>measurement.bound ? measurement.bound(n) : n+' ticks';
+    const cap=measurement.bound && (partial?g.static_maximum_source:g.maximum_source);
+    if(measurement.quantum){
+      el.textContent='Using exact increment '+measurement.quantum+' for this quote. Calculate for current bounds.';
+      return;
+    }
+    if(output && measurement.bound && current && minimum!==null && maximum!==null)
+      output.textContent += ' | Minimum '+bound(minimum)+' | Maximum '+bound(maximum)+(cap?' — '+cap:'');
+    if(minimum!==null && n<minimum){el.textContent=invalid('minimum '+bound(minimum));return;}
+    if(maximum!==null && n>maximum){el.textContent=invalid('maximum '+bound(maximum)+(cap?' — '+cap:''));return;}
+    if(step!==null && step>0n && n%step!==0n){el.textContent=invalid('use steps of '+bound(step));return;}
     el.textContent=g.state==='ready' && current && minimum!==null && step!==null && step>0n?'Valid':pending;
   }
   function receiveStopGuidance(g,key) {if(key!==stopContext())return;stopGuidance=g||null;stopGuidanceKey=key;stopGuidanceReceived=Date.now();renderStopGuidance();scheduleStopGuidanceRefresh();}
@@ -1780,7 +1887,8 @@
       if ((guidanceOnly?guidanceController:resolveController) !== controller || guidanceKey!==stopContext())return;
       if(guidanceOnly){if(instrument.broker!=='pepperstone'||chartSymbolKey(instrument.symbol)!==chartSymbolKey(state.resolvedSymbol))return;}
       else if(!adoptEffectiveRoute(instrument,symbol))return;
-      emaUnits = {key:stopContext(), point:Number(instrument.mt5_point_size), pip:Number(instrument.ema_offset_pip_size)};
+      emaUnits = {key:stopContext(), point:instrument.mt5_point_size, pip:instrument.ema_offset_pip_size,
+        chart:instrument.chart_tick_size_default, trade:instrument.mt5_trade_increment};
       renderEmaEquivalent();
       receiveStopGuidance(instrument.pepperstone_stop_guidance,stopContext());
       if(!guidanceOnly){loadJournalSummary(state.resolvedSymbol);loadInstrumentSpecs(state.resolvedSymbol);prewarmQuoteDependencies(state.resolvedSymbol);}
@@ -1885,6 +1993,11 @@
     debounceSymbolResolve();
   });
 
+  $('calc-stop-unit')?.addEventListener('change', () => {
+    chosenStopUnits.set(chartSymbolKey($('calc-symbol').value), $('calc-stop-unit').value);
+    invalidateQuote({clearResults:true});
+    renderStopGuidance();
+  });
   ['calc-limit', 'calc-sl-ticks', 'calc-rr', 'calc-tp-ticks', 'calc-chart-tick-size', 'calc-risk'].forEach((id) => {
     const el = $(id);
     if (!el) return;
@@ -2227,10 +2340,10 @@
         quote_created_at_ms: state.quote.quote_created_at_ms,
         risk_mode: state.risk_mode,
         risk_value: $('calc-risk').value,
-        stop_loss_ticks: $('calc-sl-ticks').value,
+        stop_loss_ticks: isPepperstoneFx() ? state.quote.submitted_stop_loss_ticks : $('calc-sl-ticks').value,
         target_mode: state.quote?.target_mode || 'rr',
       };
-      if (payload.target_mode === 'ticks') payload.take_profit_ticks = $('calc-tp-ticks')?.value || '';
+      if (payload.target_mode === 'ticks') payload.take_profit_ticks = isPepperstoneFx() ? state.quote.submitted_take_profit_ticks : $('calc-tp-ticks')?.value || '';
       else payload.risk_reward = $('calc-rr').value;
       const orderExpiry = expiryPayload();
       if (orderExpiry) {
