@@ -67,6 +67,37 @@ def oanda_order_mocks(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setattr(master_service, "_schedule_dropbox_upload_state_backup", lambda: None)
 
 
+def test_native_take_profit_on_fill_preserves_grid(oanda_order_mocks, monkeypatch):
+    sent = []
+    async def intercept(self, url, **kwargs):
+        sent.append(kwargs["json"]["order"])
+        return self.response
+    monkeypatch.setattr(_DummyAsyncClient,"post",intercept)
+    monkeypatch.setattr(master_service,"_upsert_calculator_trade_context",lambda *a, **kw: None)
+    for action,tp,sl in (("buy","0.63152","0.60153"),("sell","0.60153","0.63152")):
+        for kind in ("limit","market"):
+            request=dict(_base_payload(),action=action,order_type=kind,take_profit_price=tp,stop_loss_price=sl)
+            if kind=="limit":
+                request["entry_price"]="0.61500"
+            state=dict(client_order_id="fixture")
+            count=len(sent)
+            with pytest.raises(ValueError,match="price grid"):
+                asyncio.run(master_service._place_oanda_order(dict(request,take_profit_price_value=0),
+                    request_id="zero",invalidate_cache=False,_request_state=state))
+            with pytest.raises(ValueError,match="price grid"):
+                asyncio.run(master_service._place_oanda_order(dict(request,take_profit_price=tp+"000000000000001"),
+                    request_id="reject",invalidate_cache=False,_request_state=state))
+            assert not state.get("posted") and len(sent)==count
+            asyncio.run(master_service._place_oanda_order(request,request_id="fixture",
+                                                         invalidate_cache=False,_request_state=state))
+            assert state["posted"] and len(sent)==count+1
+            order=sent[-1]
+            assert order["type"]==kind.upper() and order["units"]==("1000" if action=="buy" else "-1000")
+            assert order["takeProfitOnFill"]=={"price":tp}
+            assert order["stopLossOnFill"]=={"price":sl}
+            assert order["clientExtensions"]=={"id":"fixture"}
+
+
 def test_place_oanda_order_without_pending_webhook_id_does_not_raise(oanda_order_mocks):
     result = asyncio.run(master_service._place_oanda_order(_base_payload(), request_id="req-1"))
     assert result["orderCreateTransaction"]["id"] == "12345"

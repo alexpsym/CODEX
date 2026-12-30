@@ -25924,6 +25924,22 @@ class BybitExpiryOutcomeWarning(RuntimeError):
                          "Submission outcome unresolved. Do not resubmit; inspect this exact order in Bybit and expiry status.")
 
 
+def _require_bybit_entry_protection(payload: dict) -> None:
+    trade_mode = str(payload.get("trade_mode", "linear")).lower()
+    # Full only supports Market. A paired Partial limit TP disarms its SL on
+    # trigger, even if zero units fill. Never downgrade an explicit instruction
+    # or create an independent closing order against an unconfirmed position.
+    if trade_mode not in {"spot", "options"}:
+        for key in ("tpOrderType", "tp_order_type", "take_profit_order_type"):
+            if key in payload and str(payload[key]).strip().lower() != "market":
+                raise ValueError("Bybit linear entries support market TP triggers only. A paired limit TP can cancel the protective stop before filling.")
+        if any(key in payload for key in ("tpLimitPrice", "tp_limit_price", "take_profit_limit_price")):
+            raise ValueError("Bybit TP limit price rejected: no safe independent stop binding on entry.")
+        for key in ("tpslMode", "tpsl_mode"):
+            if key in payload and str(payload[key]).strip().lower() != "full":
+                raise ValueError("Bybit linear entries require Full market protection. Partial protection cannot be substituted.")
+
+
 async def _place_bybit_order(
     payload: Dict[str, object], *, request_id: str, invalidate_cache: bool = True, _request_state: Optional[Dict[str, object]] = None, _expiry_spec=None, _initial_classifications=None
 ) -> Dict[str, object]:
@@ -25942,6 +25958,7 @@ async def _place_bybit_order(
     trade_mode = str(payload.get("trade_mode", "linear")).lower()
     options_mode = str(payload.get("options_mode", "")).lower()
     is_trendline_options = trade_mode == "options" and options_mode == "trendline"
+    _require_bybit_entry_protection(payload)
     _log_webhook_event(
         request_id,
         "payload_parsed",
@@ -26886,12 +26903,9 @@ async def _place_oanda_order(
         or payload.get("sl_price"),
         "stop_loss_price",
     )
-    tp_price = _parse_optional_float(
-        payload.get("take_profit_price_value")
-        or payload.get("take_profit_price")
-        or payload.get("tp_price"),
-        "take_profit_price",
-    )
+    requested_tp = next((payload[key] for key in ("take_profit_price_value", "take_profit_price", "tp_price")
+                         if payload.get(key) is not None and str(payload[key]).strip()), None)
+    tp_price = _parse_optional_float(requested_tp, "take_profit_price")
 
     cfg = _get_oanda_config(account)
     meta = await _fetch_oanda_instrument_meta(
@@ -26920,11 +26934,13 @@ async def _place_oanda_order(
         if sl_price is not None
         else None
     )
-    original_take_profit = (
-        Decimal(str(tp_price)).quantize(price_tick, rounding=ROUND_HALF_UP)
-        if tp_price is not None
-        else None
-    )
+    original_take_profit = Decimal(str(requested_tp)) if tp_price is not None else None
+    execution_tp = original_take_profit
+    if original_take_profit is not None and (
+        not original_take_profit.is_finite() or original_take_profit <= 0
+        or original_take_profit != original_take_profit.quantize(price_tick, rounding=ROUND_HALF_UP)
+    ):
+        raise ValueError(f"OANDA take profit must be positive and on the {price_tick} price grid. No order sent.")
 
     if units_precision <= 0 and not math.isclose(
         qty_val, float(int(qty_val)), rel_tol=0.0, abs_tol=1e-9
@@ -27042,7 +27058,7 @@ async def _place_oanda_order(
         qty_val = float(adjusted_quantity)
         entry_price = float(fresh_entry) if order_type == "limit" else None
         sl_price = float(adjusted_stop)
-        tp_price = float(adjusted_take_profit)
+        execution_tp = adjusted_take_profit
         payload["_submit_level_adjustments"] = {
             "fresh_revalidation": True,
             "submit_take_profit_auto_adjusted": (
@@ -27082,9 +27098,9 @@ async def _place_oanda_order(
         order_payload["stopLossOnFill"] = {
             "price": _quantize_oanda_price(sl_price, display_precision)
         }
-    if tp_price is not None:
+    if execution_tp is not None:
         order_payload["takeProfitOnFill"] = {
-            "price": _quantize_oanda_price(tp_price, display_precision)
+            "price": _quantize_oanda_price(execution_tp, display_precision)
         }
     BYBIT_LOGGER.info(
         "OANDA_ORDER_PRECISION symbol=%s displayPrecision=%s tradeUnitsPrecision=%s "
@@ -30416,6 +30432,7 @@ CALCULATOR_TEMPLATE = """<!doctype html>
                 <select id="calc-ema-offset-unit" aria-label="Entry offset unit"><option value="points">MT5 points</option><option value="pips">Pips</option></select>
                 <span id="calc-ema-equivalent" class="muted"></span><div class="muted">Trader determines order direction from the last closed candle relative to this EMA.</div></td></tr>
               <tr id="calc-order-type-wrap"><th>Order type</th><td><div class="group toggle" id="order-toggle"><button type="button" data-v="market" class="active">Market</button><button type="button" data-v="limit">Limit</button></div></td></tr>
+              <tr id="calc-bybit-exit-notice" hidden><th>Bybit linear exits</th><td>Market and limit entries use market TP triggers. A fill can be worse than the target. A paired limit TP can remove the stop before filling.</td></tr>
               <tr><th><label for="calc-symbol">Symbol</label></th><td><input id="calc-symbol" placeholder="BTC or EUR_USD"/><div class="muted" id="calc-canonical-symbol"></div></td></tr>
               <tr id="limit-wrap" style="display:none"><th><label for="calc-limit">Limit entry</label></th><td><input id="calc-limit" type="number" step="any"/></td></tr>
             </tbody>
@@ -34693,6 +34710,11 @@ async def calculator_webhook(request: Request, payload: Dict[str, object] = Body
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
 
+        if asset == "crypto":
+            try:
+                _require_bybit_entry_protection(payload)
+            except ValueError as exc:
+                raise HTTPException(status_code=422, detail=str(exc)) from exc
         canonical = {
             "account": payload.get("account"),
             "symbol": payload.get("symbol"),
@@ -35122,6 +35144,11 @@ async def calculator_submit(payload: Dict[str, object] = Body(default={})) -> JS
             raise ValueError("Expiry is supported only for direct Bybit linear USDT limit entries")
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from exc
+    if asset == "crypto":
+        try:
+            _require_bybit_entry_protection(payload)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
     canonical = {
         "account": payload.get("account"),
         "symbol": payload.get("symbol"),

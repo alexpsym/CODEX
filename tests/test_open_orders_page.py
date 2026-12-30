@@ -5709,7 +5709,7 @@ def _price_edit_fixture(monkeypatch, tmp_path, *, position=False, side="Buy", id
                 if raw[field] != "0":
                     orders.append(dict(symbol=raw["symbol"], positionIdx=idx, stopOrderType=kind,
                         orderType=state.get("protection_type", "Market"), qty=raw["size"], triggerPrice=raw[field], triggerBy=raw[trigger]))
-            return {"result": {"list": orders}}
+            return {"retCode": 0, "result": {"category": params["category"], "list": orders, "nextPageCursor": ""}}
         if not position:
             assert params["orderId"] == state["row"]["id"]
         if "response" in state:

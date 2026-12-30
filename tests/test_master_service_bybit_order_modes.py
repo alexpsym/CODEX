@@ -289,6 +289,83 @@ async def test_place_bybit_order_raises_structured_rejection(monkeypatch):
     assert "request parameter error" in exc.value.ret_msg
 
 
+def test_bybit_linear_single_protected_entry_transport(bybit_order_mocks, bybit_linear_market_mocks, monkeypatch):
+    sent = []
+    market_get = master_service._bybit_get_async
+
+    async def book(base, path, params, **kwargs):
+        if path == "/v5/market/tickers":
+            last = "101" if direction == "buy" else "99"
+            return {"result":{"list":[dict(symbol="BTCUSDT",lastPrice=last,bid1Price=last,ask1Price=last)]}}
+        return await market_get(base,path,params,**kwargs)
+
+    monkeypatch.setattr(master_service,"_bybit_get_async",book)
+
+    async def capture(**kwargs):
+        assert kwargs["path"] == "/v5/order/create"
+        sent.append(dict(kwargs["body"]))
+        return {"retCode": 0, "result": {"orderId": "offline", "orderLinkId": sent[-1]["orderLinkId"]}}
+
+    async def unexpected(**kwargs):
+        pytest.fail("Attached protection must not start a second exit submission")
+
+    monkeypatch.setattr(master_service, "_bybit_signed_post", capture)
+    monkeypatch.setattr(master_service, "_place_bybit_reduce_only_limit", unexpected)
+    monkeypatch.setattr(master_service, "_set_bybit_trading_stop", unexpected)
+    async def observed_position(**kwargs):
+        order = sent[-1]
+        return dict(size="0.4", positionIdx=order["positionIdx"], side=order["side"],
+                    symbol=order["symbol"], avgPrice="100", takeProfit=order["takeProfit"], stopLoss=order["stopLoss"])
+
+    async def positions(**kwargs):
+        return [await observed_position(**kwargs)]
+
+    monkeypatch.setattr(master_service,"_wait_for_position_entry",observed_position)
+    monkeypatch.setattr(master_service,"_fetch_bybit_positions",positions)
+    monkeypatch.setenv("BYBIT_POSITION_MODE", "one_way")
+    for direction, target, stop in (("buy","130","95"), ("sell","90","105")):
+        for kind in ("limit", "market"):
+            request = dict(symbol="BTCUSDT", action=direction, account="demo", quantity="1",
+                           order_type=kind, entry_price="100", planned_entry_price="100",
+                           target_basis="price_r", stop_loss_price=stop, take_profit_price=target)
+            count = len(sent)
+            asyncio.run(master_service._place_bybit_order(request, request_id="offline", invalidate_cache=False))
+            assert len(sent) == count + 1
+            order = sent[-1]
+            assert order["positionIdx"] == 0 and order["side"] == direction.title()
+            assert order["orderType"] == kind.title() and order["tpslMode"] == "Full"
+            assert order["slOrderType"] == order["tpOrderType"] == "Market"
+            assert order["takeProfit"] == target and order["stopLoss"] == stop
+            assert "tpLimitPrice" not in order
+            assert ("price" in order) == (kind == "limit")
+
+
+def test_bybit_refuses_unbound_exit_before_entry(monkeypatch):
+    def forbidden(*args, **kwargs):
+        pytest.fail("No credential lookup, transport or retry allowed")
+    monkeypatch.setattr(master_service, "resolve_bybit_credentials_for", forbidden)
+    monkeypatch.setattr(master_service, "_bybit_signed_post", forbidden)
+    monkeypatch.setattr(master_service, "_log_webhook_event", forbidden)
+    for instruction in [
+        {"trade_mode":None, "tpOrderType":"Limit"},
+        {"trade_mode":"perp", "tpOrderType":"Limit"},
+        {"trade_mode":" spot ", "tpOrderType":"Limit"},
+        {"tpOrderType":"Limit"}, {"tp_order_type":"Limit"}, {"tpLimitPrice":"110"},
+        {"take_profit_order_type":"Limit"}, {"tpslMode":"Partial"},
+        {"tpOrderType":"Market","tp_limit_price":"110"},
+    ]:
+        for side, target, stop in (("buy","110","95"),("sell","90","105")):
+            for kind in ("limit","market"):
+                payload = dict(symbol="BTCUSDT",action=side,account="demo",quantity=1,
+                               order_type=kind,entry_price="100",stop_loss_price=stop,
+                               take_profit_price=target,**instruction)
+                for attempt in range(2):
+                    state = {}
+                    with pytest.raises(ValueError,match="Bybit"):
+                        asyncio.run(master_service._place_bybit_order(payload,request_id="isolated",_request_state=state))
+                    assert not state
+
+
 @pytest.mark.asyncio
 async def test_place_bybit_limit_order_with_attached_tpsl_does_not_wait_for_position_entry(bybit_order_mocks, bybit_linear_market_mocks, monkeypatch):
     async def boom(**_kwargs):

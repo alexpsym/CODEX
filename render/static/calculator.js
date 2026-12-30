@@ -342,6 +342,8 @@
   }
 
   function syncTargetUi() {
+    const notice = $('calc-bybit-exit-notice');
+    if (notice) notice.hidden = state.asset !== 'crypto';
     syncStopUnit();
     syncPepperstoneStrategyUi();
     const mode = $('calc-target-mode')?.value || 'rr';
@@ -788,6 +790,8 @@
     const pepperstone = String(q.broker || '').toLowerCase() === 'pepperstone';
     const rows = [
       ['Resolved broker', q.broker], ['Resolved venue', q.resolved_venue || q.venue], ['Resolved symbol', q.symbol],
+      ...(q.broker === 'bybit' ? [['Linear TP execution', 'Market on trigger. Fill can be worse than target, including on a limit entry.']] : []),
+      ...(q.broker === 'oanda' ? [['TP execution', 'Native take-profit at the submitted price or better if filled.']] : []),
       ['Entry price', fmtPriceLike(q.entry_price, tickSize)], ['Stop price', fmtPriceLike(q.stop_price, tickSize)], ['Target price', fmtPriceLike(q.target_price, tickSize)],
       ['TP distance', fmtPriceLike(q.target_distance, tickSize)],
       [pepperstone ? ((q.pepperstone_lot_estimate?.state==='ready'||q.pricing_source?.label?.startsWith('Pepperstone Trader MT5'))?'Estimated position size (MT5 AUD model units)':'Estimated position size (OANDA pricing/conversion units)') : 'Qty / units', q.quantity],
