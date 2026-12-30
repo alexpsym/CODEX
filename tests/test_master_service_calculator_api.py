@@ -6421,6 +6421,11 @@ int main(){try{
         main = _nzd_limit_host_cases(limit_cases, numeric, booleans, baseline)
     if strategy_cases:
         main = _strategy_controls_cases(strategy_cases, numeric, booleans)
+        minutes = re.search(r"input int\s+PendingCancelAfterMinutes\s*=\s*(-?\d+);", source).group(1)
+        header = header.replace("int PendingCancelAfterMinutes=0;", f"int PendingCancelAfterMinutes={minutes};")
+        header = header.replace("int64_t TimeCurrent(){return 1;}", "int64_t clockNow=1; int64_t TimeCurrent(){return clockNow;}")
+        expiry = extract("ComputeExpireAt", source.replace("datetime ComputeExpireAt", "int ComputeExpireAt"))
+        header = header.replace("int64_t ComputeExpireAt(){return 0;}", extract("PendingMinutes") + adapt(expiry).replace("int ComputeExpireAt", "int64_t ComputeExpireAt"))
     cpp.write_text(header+config+'\n'.join(prototypes)+'\n'+'\n'.join(definitions)+wrapper+main)
     exe.write_bytes(b'');obj.write_bytes(b'') # manifest precreation audit covers native outputs
     vc=Path(r'C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Tools\MSVC\14.43.34808')
@@ -6523,7 +6528,7 @@ bool PersistTrendlineLifecycleRecord(const TrendlineLifecycleRecord&,const Trend
   return true;
 }
 int64_t TrendlineHighestHandled(const TrendlineLifecycleRecord& record){return record.generation;}
-string TrendlineOrderComment(int64_t){return "offline trendline";}
+string TrendlineOrderComment(int64_t){return "TLfixture";}
 string TraderControlActiveTrendlineFile(){return "offline active trendline";}
 void MaintainTrendlineLifecycle(string,bool){throw std::runtime_error("unexpected reconciliation");}
 bool FindAnyPendingLimitForEA(uint64_t&){return false;}
@@ -6583,6 +6588,13 @@ def _strategy_controls_cases(cases, numeric, booleans):
         """)
         if case == "trendline":
             fragments.append("""
+            require(PendingMinutes(true)==0 && PendingMinutes(false)==60 && pendingExpiry==0,"unexpected trendline expiry");
+            clockNow+=3900;
+            require(pendingActive && pendingExpiry==0 && ComputeExpireAt(true)==0,"expired after 65 minutes");
+            PendingCancelAfterMinutes=30;
+            require(ComputeExpireAt(true)==clockNow+1800,"explicit duration lost");
+            PendingCancelAfterMinutes=-1;
+            clockNow=1;
             objects[0].name="alex Trend  One"; // Case-only rename.
             block("missing","Named trendline is missing or was renamed");
             objects[0].name=TrendlineObjectName; objects[0].type=OBJ_HLINE;
@@ -7311,6 +7323,81 @@ def test_native_nzdusd_market_closed_and_legacy_reconciliation(monkeypatch, tmp_
             assert path(".in-flight").exists()==(not released)
             assert path(f".consumed.{failed_id}.json").exists()
             print("PRIVATE_RECONCILIATION_FAULT",fault_flags,"held",held,"released",released,flush=True)
+
+
+def test_trendline_offline_clock_and_history(tmp_path):
+    source = (ROOT / "mt5-clone/MQL5/Experts/Trader.mq5").read_text(encoding="utf-8-sig")
+    minutes = re.search(r"input int\s+PendingCancelAfterMinutes\s*=\s*(-?\d+);", source).group(1)
+    terms = source[source.index("int PendingMinutes("):source.index("bool PendingAgeExpired(")]
+    body = source.split("if(record.exists && record.working)", 1)[1]
+    connected = body[body.index("if(!TerminalInfoInteger"):body.index("if(record.replacing)")]
+    ticket = body[body.index("ulong pendingTicket"):body.index("if(hasPending)")]
+    history = body.split("CanConsumeLegacyPreflight(record,why))",1)[1]
+    history = history[history.index("if(record.ticket > 0)"):history.index("TrendlineLifecycleRecord completed")]
+    host = r"""
+#include <string>
+#include <cassert>
+using namespace std;
+using datetime=long long;
+using ulong=unsigned long long;
+int PendingCancelAfterMinutes=MINUTES;
+datetime now=1;
+datetime TimeCurrent(){return now;}
+enum ENUM_ORDER_STATE {ORDER_STATE_PLACED,ORDER_STATE_CANCELED,ORDER_STATE_EXPIRED,ORDER_STATE_FILLED,ORDER_STATE_REJECTED};
+struct TrendlineLifecycleRecord {ulong ticket=42;datetime expiration=0;} record;
+bool online=true, pending=true, visible=false, working=true;
+int modifications=0, TERMINAL_CONNECTED=1, ORDER_TIME_EXPIRATION=2, ORDER_STATE=3;
+string source,why;
+bool TerminalInfoInteger(int){return online;}
+void LogTrendlineLifecycle(string,string,string){}
+bool IsExactTrendlinePending(ulong id,TrendlineLifecycleRecord){assert(id==42);return pending;}
+int CountTrendlinePendingIdentity(TrendlineLifecycleRecord,ulong&){abort();}
+bool OrderSelect(ulong){abort();}
+int OrderGetInteger(int){abort();}
+bool PersistTrendlineLifecycleRecord(TrendlineLifecycleRecord,TrendlineLifecycleRecord,string&){abort();}
+bool HistoryOrderSelect(ulong id){assert(id==42);return visible;}
+ENUM_ORDER_STATE state=ORDER_STATE_PLACED;
+int HistoryOrderGetInteger(ulong,int){return state;}
+string EnumToString(int n){return to_string(n);}
+TERMS
+void candle(){
+ if(!working)return;
+ CONNECTED
+ TICKET
+ if(hasPending){assert(pendingTicket==42);++modifications;return;}
+ HISTORY
+ working=false;
+}
+int main(){
+ assert(ComputeExpireAt(true)==0 && ComputeExpireAt(false)==3601);
+ for(int i=0;i<15;i++){now+=300;candle();}
+ assert(modifications==15);
+ online=false;pending=false;now+=900;candle();assert(working);
+ online=true;candle();assert(working);
+ visible=true;candle();assert(working);
+ pending=true;candle();assert(modifications==16);
+ pending=false;
+ for(auto outcome:{ORDER_STATE_CANCELED,ORDER_STATE_EXPIRED,ORDER_STATE_FILLED,ORDER_STATE_REJECTED}){
+    working=true;state=outcome;candle();assert(!working);pending=true;candle();assert(modifications==16);pending=false;
+ }
+ PendingCancelAfterMinutes=30;assert(ComputeExpireAt(true)==now+1800);
+}
+"""
+    import subprocess
+    import os
+    cpp,exe,obj = [tmp_path / ("tracking."+suffix) for suffix in ("cpp","exe","obj")]
+    cpp.write_text(host.replace("MINUTES",minutes).replace("TERMS",terms).replace(" CONNECTED\n",connected)
+                   .replace("TICKET",ticket).replace("HISTORY",history.replace("(string)record.ticket","to_string(record.ticket)")))
+    exe.write_bytes(b"")
+    obj.write_bytes(b"")
+    vc=Path(r'C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Tools\MSVC\14.43.34808')
+    sdk=Path(r'C:\Program Files (x86)\Windows Kits\10')
+    cl=vc/'bin/Hostx64/x64/cl.exe'
+    command=[cl,'/nologo','/EHsc','/std:c++17','/MT','/I'+str(vc/'include'),'/I'+str(sdk/'Include/10.0.22621.0/ucrt'),
+             cpp,'/Fo'+str(obj),'/Fe'+str(exe),'/link','/INCREMENTAL:NO','/MANIFEST:NO',
+             '/LIBPATH:'+str(vc/'lib/x64'),'/LIBPATH:'+str(sdk/'Lib/10.0.22621.0/ucrt/x64'),'/LIBPATH:'+str(sdk/'Lib/10.0.22621.0/um/x64')]
+    subprocess.run(command,cwd=tmp_path,env=dict(os.environ,PATH=str(cl.parent)+os.pathsep+os.environ['PATH']),check=True,timeout=60)
+    subprocess.run([exe],cwd=tmp_path,check=True,timeout=30)
 
 
 def test_pepperstone_strategy_presets_in_edge(monkeypatch, tmp_path, pepperstone_weekend_reference):

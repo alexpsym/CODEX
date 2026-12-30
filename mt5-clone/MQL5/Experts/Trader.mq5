@@ -73,7 +73,7 @@ input TL_Direction Direction           = TL_BUY_LIMIT;
 input string       TrendlineObjectName = "";     // Named trendline to trade; the object remains unchanged after a cycle.
 input bool         RequireNamedTrendline = false; // Calculator preset: never substitute a selected object.
 input long         TrendlineArmGeneration = 0;    // Set a new positive integer to arm/re-arm this unchanged named trendline once.
-input int          PendingCancelAfterMinutes  = 60;
+input int          PendingCancelAfterMinutes  = -1; // -1: Trendline GTC, other limits 60 min. 0: GTC. Positive: explicit minutes.
 
 // -------------------- Inputs (Standard limit strategy only) --------------------
 input group "Standard limit strategy"
@@ -1372,21 +1372,27 @@ void CancelAllPendingByMagic()
    g_expireAt = 0;
 }
 
-datetime ComputeExpireAt()
+int PendingMinutes(const bool trendline)
 {
-   if(PendingCancelAfterMinutes <= 0) return 0;
+   if(PendingCancelAfterMinutes == -1) return trendline ? 0 : 60;
+   return PendingCancelAfterMinutes;
+}
+
+datetime ComputeExpireAt(const bool trendline=false)
+{
+   if(PendingMinutes(trendline) <= 0) return 0;
    datetime now = TimeCurrent();
-   datetime exp = now + (datetime)(PendingCancelAfterMinutes * 60);
+   datetime exp = now + (datetime)(PendingMinutes(trendline) * 60);
    if(exp <= now) exp = now + 60;
    return exp;
 }
 
 bool PendingAgeExpired()
 {
-   if(PendingCancelAfterMinutes <= 0) return false;
+   if(PendingMinutes(false) <= 0) return false;
    if(g_armStartTime <= 0) return false;
    long ageSec = (long)(TimeCurrent() - g_armStartTime);
-   return (ageSec >= (long)PendingCancelAfterMinutes * 60L);
+   return (ageSec >= (long)PendingMinutes(false) * 60L);
 }
 
 // ---------- EMA bounce helpers ----------
@@ -2189,6 +2195,11 @@ void MaintainTrendlineLifecycle(const string source, const bool allowNewArm=true
 
    if(record.exists && record.working)
    {
+      if(!TerminalInfoInteger(TERMINAL_CONNECTED))
+      {
+         LogTrendlineLifecycle("unresolved", source, "Disconnected. Waiting for broker reconciliation.");
+         return;
+      }
       if(record.replacing)
       {
          LogTrendlineLifecycle("tracking_failed", source,
@@ -2274,8 +2285,16 @@ void MaintainTrendlineLifecycle(const string source, const bool allowNewArm=true
       { LogTrendlineLifecycle("working", source, "kind=position ticket=" + (string)positionTicket); return; }
       if(record.ticket == 0 && !CanConsumeLegacyPreflight(record,why))
       { LogTrendlineLifecycle("unresolved", source, why); return; }
-      if(record.ticket > 0 && !HistoryOrderSelect(record.ticket))
-      { LogTrendlineLifecycle("unresolved", source, "Exact ticket is absent from active orders and history."); return; }
+      if(record.ticket > 0)
+      {
+         if(!HistoryOrderSelect(record.ticket))
+         { LogTrendlineLifecycle("unresolved", source, "Exact ticket is absent from active orders and history."); return; }
+         ENUM_ORDER_STATE state=(ENUM_ORDER_STATE)HistoryOrderGetInteger(record.ticket, ORDER_STATE);
+         if(state!=ORDER_STATE_CANCELED && state!=ORDER_STATE_EXPIRED &&
+            state!=ORDER_STATE_FILLED && state!=ORDER_STATE_REJECTED)
+         { LogTrendlineLifecycle("unresolved", source, "Waiting for final order state."); return; }
+         LogTrendlineLifecycle("history", source, "ticket="+(string)record.ticket+" state="+EnumToString(state));
+      }
       TrendlineLifecycleRecord completed = record;
       completed.working = false;
       if(!PersistTrendlineLifecycleRecord(record, completed, why))
@@ -2489,10 +2508,11 @@ bool PlaceOrReplacePendingLimitAtEntry(const bool isBuyLimit,
 
    ENUM_ORDER_TYPE_TIME tt = ORDER_TIME_GTC;
    datetime exp = 0;
-   if(PendingCancelAfterMinutes > 0)
+   bool trendline = StringFind(orderComment,"TL")==0;
+   if(PendingMinutes(trendline) > 0)
    {
       if(g_armStartTime <= 0) g_armStartTime = TimeCurrent();
-      if(g_expireAt <= 0) g_expireAt = ComputeExpireAt();
+      if(g_expireAt <= 0) g_expireAt = ComputeExpireAt(trendline);
       tt = ORDER_TIME_SPECIFIED;
       exp = g_expireAt;
    }
@@ -2569,7 +2589,7 @@ bool PlacePendingStandardLimit()
 void ArmStandardLimitPlacementWindow()
 {
    if(g_armStartTime <= 0) g_armStartTime = TimeCurrent();
-   if(PendingCancelAfterMinutes > 0 && g_expireAt <= 0)
+   if(PendingMinutes(false) > 0 && g_expireAt <= 0)
       g_expireAt = ComputeExpireAt();
 }
 
