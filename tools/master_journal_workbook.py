@@ -5523,6 +5523,37 @@ def assign_trade_numbers_and_create_folders(
             forex_root=forex_root, crypto_root=crypto_root, dry_run=dry_run, state=state)
 
 
+def _vacant_forex_history_slots(root, state, workbook_by_row_id, used, index):
+    """Empty legacy shells cannot advance a published sequence, but still block reuse."""
+    previous = set()
+    for claim in state.values():
+        if (claim.get("status") == "ready" and claim.get("history_legacy")
+                and claim.get("root") == str(root)
+                and workbook_by_row_id.get(claim.get("row_id")) == claim["trade_number"]):
+            for value in claim.get("forex_previous_numbers", ()):
+                number = _trade_number_ordinal(value, "F")
+                if number is not None:
+                    previous.add(number)
+    if not previous:
+        return set()
+    ceiling = max(previous)
+    vacant = set()
+    for name, paths in index.items():
+        n = _trade_number_ordinal(name, "F")
+        if n is None or n in used or n > ceiling or len(paths) != 1:
+            continue
+        path = paths[0]
+        if path.name != f"F{n}" or path.parent.parent != root or not re.fullmatch(r"\d{4}", path.parent.name):
+            continue
+        try:
+            _forex_owned_path(path)
+            if path.is_dir() and not any(path.iterdir()):
+                vacant.add(n)
+        except (OSError, ValueError):
+            continue  # Uninspectable folders still reserve their entire range.
+    return vacant
+
+
 def _assign_trade_numbers_locked(
     rows: Sequence[Dict[str, Any]],
     *,
@@ -5555,6 +5586,7 @@ def _assign_trade_numbers_locked(
             ordinal = _trade_number_ordinal(value, prefix)
             if ordinal is not None:
                 used[prefix].add(ordinal)
+    empty_slots = set()
     root_details: Dict[str, Dict[str, Any]] = {}
     roots: Dict[str, Path | None] = {}
     layouts: Dict[str, Dict[str, Any]] = {}
@@ -5568,9 +5600,12 @@ def _assign_trade_numbers_locked(
             "observed_numbered_folders": 0,
         }
         if root:
-            for alias in _trade_folder_index(root, prefix):
+            folder_index = _trade_folder_index(root, prefix)
+            if prefix == "F":
+                empty_slots = _vacant_forex_history_slots(root, state, workbook_by_row_id, used["F"], folder_index)
+            for alias in folder_index:
                 ordinal = _trade_number_ordinal(alias, prefix)
-                if ordinal is not None:
+                if ordinal is not None and not (prefix == "F" and ordinal in empty_slots):
                     used[prefix].add(ordinal)
 
     preserved = 0
@@ -5646,6 +5681,7 @@ def _assign_trade_numbers_locked(
 
     candidates.sort(key=lambda item: (item[0], item[1]))
     next_values = {prefix: max(used[prefix] or {0}) + 1 for prefix in ("F", "C")}
+    used["F"].update(empty_slots)
     for trade_time, row_id, row, prefix in candidates:
         scope, identities = _trade_folder_identity(row)
         # Another candidate in this batch may already own this exact accepted entry.
@@ -5700,6 +5736,8 @@ def _assign_trade_numbers_locked(
         })
         used[prefix].add(ordinal)
         next_values[prefix] = ordinal + 1
+    while next_values["F"] in empty_slots:
+        next_values["F"] += 1
     return {
         "dry_run": dry_run,
         "assignments": assignments,
