@@ -7408,6 +7408,57 @@ int main(){
     subprocess.run([exe],cwd=tmp_path,check=True,timeout=30)
 
 
+def test_pepperstone_instrument_json_http(monkeypatch, pepperstone_weekend_reference):
+    import httpx
+    write, calls = pepperstone_weekend_reference
+    query = dict(asset='fx', broker='pepperstone', account='demo', symbol='EURUSD',
+                 side='buy', order_type='limit', entry_price='', risk_mode='percent', risk_value='1',
+                 pepperstone_account_type='standard', estimate_razor_from_standard='false', chart_tick_size='')
+    write(symbol='EURUSD',mt5_symbol='EURUSD.a',bid='1.05154',ask='1.05164',point='0.00001',trade_tick_size=0.00001)
+
+    async def exercise():
+        transport=httpx.ASGITransport(app=master_service.app,raise_app_exceptions=False)
+        async with httpx.AsyncClient(transport=transport,base_url='http://localhost') as client:
+            for changes in ({}, dict(risk_mode='fixed_aud',risk_value='10',entry_price='1.05565')):
+                response=await client.get('/api/calculator/instrument',params=dict(query,**changes))
+                assert response.status_code==200,response.text
+                item=response.json()
+                assert item['ema_offset_pip_size']=='0.0001'
+                assert item['mt5_point_size']==item['mt5_trade_increment']=='0.00001'
+                assert item['chart_tick_size_default']=='0.00001'
+            before=len(calls)
+            short=await client.get('/api/calculator/instrument',params=dict(query,symbol='EU'))
+            assert short.status_code==400 and len(calls)==before
+            write(trade_tick_size='0.001')
+            jpy=await client.get('/api/calculator/instrument',params=dict(query,symbol='USDJPY'))
+            assert jpy.json()['mt5_trade_increment']=='0.001'
+            write(mode='live')
+            mismatch=await client.get('/api/calculator/instrument',params=dict(query,symbol='USDJPY'))
+            assert mismatch.status_code==502
+            write(quote_timestamp='2026-11-18T00:00:00Z')
+            async def meta(**kwargs):
+                return dict(displayPrecision=3,pipLocation=-2,tradeUnitsPrecision=0)
+            monkeypatch.setattr(master_service,'_fetch_oanda_instrument_meta',meta)
+            stale=await client.get('/api/calculator/instrument',params=dict(query,symbol='USDJPY'))
+            assert stale.json()['pepperstone_stop_guidance']['state']=='pending'
+            write(trade_tick_size=None)
+            missing=await client.get('/api/calculator/instrument',params=dict(query,symbol='USDJPY'))
+            assert missing.status_code==200 and missing.json()['mt5_trade_increment'] is None
+            other=await client.get('/api/calculator/instrument',params=dict(query,symbol='USDJPY',broker='oanda'))
+            assert other.status_code==200 and 'mt5_trade_increment' not in other.json()
+            async def symbols(*args): return ['BTCUSDT']
+            async def info(*args): return dict(priceFilter=dict(tickSize='0.10'),lotSizeFilter=dict(qtyStep='0.001'))
+            async def noop(*args,**kwargs): return {}
+            monkeypatch.setattr(master_service,'resolve_bybit_credentials_for',lambda mode:(mode,'','','http://fixture.invalid','fixture'))
+            monkeypatch.setattr(master_service,'_bybit_get_symbols_by_category_cached',symbols)
+            monkeypatch.setattr(master_service,'_bybit_get_instrument_info_cached',info)
+            monkeypatch.setattr(master_service,'_fetch_bybit_ticker_cached',noop)
+            monkeypatch.setattr(master_service,'_fetch_bybit_balance_usdt_cached',noop)
+            crypto=await client.get('/api/calculator/instrument',params=dict(query,asset='crypto',broker='bybit',symbol='BTCUSDT'))
+            assert crypto.status_code==200 and crypto.json()['tick_size']=='0.10'
+    asyncio.run(exercise())
+
+
 def test_pepperstone_pip_percent_requires_equity(monkeypatch):
     _mock_pepperstone_quote_dependencies(monkeypatch)
     # A normalized distance must never authorize sizing against OANDA equity.
@@ -7458,20 +7509,28 @@ def test_pepperstone_eurusd_stop_risk_and_export(tmp_path, monkeypatch):
 
 
 def test_pepperstone_stop_units_in_edge(tmp_path, pepperstone_weekend_reference):
+    write, _ = pepperstone_weekend_reference
+    write(symbol="EURUSD",mt5_symbol="EURUSD.a",point="0.00001",trade_tick_size=0.00001,
+          bid="1.06154",ask="1.06164",tick_value="1.5395984727")
     def exercise(evaluate, click, wait_for, downloads):
         evaluate("""(() => {
             for (const [group,v] of Object.entries({'asset-toggle':'fx','broker-toggle':'pepperstone',
                  'account-toggle':'demo','pepperstone-account-type-toggle':'standard','risk-toggle':'fixed_aud'}))
                 document.querySelector('#'+group+' [data-v="'+v+'"]').click();
-            for (const [id,value] of Object.entries({'calc-symbol':'USD_JPY','calc-sl-ticks':'11.7','calc-risk':'10','calc-rr':'2'})) {
+            document.querySelector('#order-toggle [data-v="limit"]').click();
+            for (const [id,value] of Object.entries({'calc-symbol':'EURUSD','calc-limit':'1.05565','calc-sl-ticks':'117.2','calc-risk':'10','calc-rr':'2'})) {
                 const field=document.getElementById(id);
                 field.value=value;
                 field.dispatchEvent(new Event('input',{bubbles:true}));
             }
         })()""")
-        wait_for("document.getElementById('calc-stop-equivalent').textContent.includes('117 MT5 points')")
+        wait_for("document.getElementById('calc-stop-equivalent').textContent.includes('1172 MT5 points')")
         assert evaluate("document.getElementById('calc-stop-unit').value") == "pips"
-        assert "0.117 price" in evaluate("document.getElementById('calc-stop-equivalent').textContent")
+        assert "0.01172 price" in evaluate("document.getElementById('calc-stop-equivalent').textContent")
+        assert evaluate("document.getElementById('calc-chart-tick-auto').value") == '0.00001'
+        click('calc-quote')
+        wait_for("document.getElementById('calc-results').textContent.includes('No fitting lot')")
+        assert evaluate("document.getElementById('calc-pepperstone-set').disabled")
         evaluate("""(() => {
             const field=document.getElementById('calc-sl-ticks');
             field.value='117';
@@ -7480,6 +7539,7 @@ def test_pepperstone_stop_units_in_edge(tmp_path, pepperstone_weekend_reference)
             unit.dispatchEvent(new Event('change',{bubbles:true}));
         })()""")
         assert '11.7 pips' in evaluate("document.getElementById('calc-stop-equivalent').textContent")
+        assert '0.00117 price' in evaluate("document.getElementById('calc-stop-equivalent').textContent")
         click('calc-quote')
         wait_for("!document.getElementById('calc-pepperstone-set').disabled")
 

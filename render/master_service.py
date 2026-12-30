@@ -32472,6 +32472,8 @@ async def calculator_instrument(asset: str, account: str, symbol: str, broker: s
 
     if asset_norm == "fx":
         resolved_symbol = routed_symbol
+        if broker_norm == "pepperstone" and re.fullmatch(r"[A-Za-z]{1,5}", symbol.strip()):
+            raise HTTPException(status_code=400, detail="Enter the complete Forex pair, for example EURUSD.")
         mt5_reference = _pepperstone_fx_reference(resolved_symbol, account_norm) if broker_norm == "pepperstone" else (None, None, None, "")
         mt5_meta = mt5_reference[1]
         if mt5_meta is not None:
@@ -32530,11 +32532,24 @@ async def calculator_instrument(asset: str, account: str, symbol: str, broker: s
             if point_snapshot is None:
                 instrument_payload["pepperstone_mt5_point_status"] = {"available":False,"reason":instrument_payload["pepperstone_stop_guidance"]["reason"]}
             else:
+                # Numeric JSON exports are parsed with parse_float=Decimal.
+                # Match the point and pip contract without a binary float hop.
+                trade_step = None
+                if point_snapshot.get("exported_account_mode") == account_norm:
+                    raw_step = (point_snapshot.get("distance_metadata") or {}).get("trade_tick_size")
+                    if isinstance(raw_step, (Decimal, int, str)) and not isinstance(raw_step, bool):
+                        from decimal import InvalidOperation
+                        try:
+                            increment = Decimal(str(raw_step))
+                        except InvalidOperation:
+                            increment = None
+                        if increment is not None and increment.is_finite() and increment > 0:
+                            trade_step = _fmt_dec(increment)
                 instrument_payload.update(
                     {
                         "mt5_symbol": point_snapshot["mt5_symbol"],
                         "mt5_point_size": _fmt_dec(point_snapshot["point"]),
-                        "mt5_trade_increment": (point_snapshot.get("distance_metadata") or {}).get("trade_tick_size") if point_snapshot.get("exported_account_mode") == account_norm else None,
+                        "mt5_trade_increment": trade_step,
                         "ema_offset_pip_size": _fmt_dec(Decimal(1).scaleb(meta["pipLocation"])) if meta.get("pipLocation") in (-2,-4) and point_snapshot.get("exported_account_mode") == account_norm else None,
                         "mt5_point_source": point_snapshot["source"],
                         "mt5_point_timestamp": point_snapshot["timestamp"],

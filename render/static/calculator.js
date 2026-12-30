@@ -1796,7 +1796,8 @@
     if (override && !chart) throw new Error('Enter the chart increment or disable the override.');
     if (emaUnits?.key !== stopContext() || !emaUnits.trade || !emaUnits.pip) {
       if (legacy) return {ticks:raw};
-      throw new Error('Waiting for matching Pepperstone pip, point and trade tick sizes.');
+      throw new Error(emaUnits?.key === stopContext() && emaUnits.issue ||
+        'Resolve the FX symbol and check the matching Trader export for pip, point and trade tick sizes.');
     }
     const {value,scale,sizes,describe,ratio} = stopScale(raw,{...emaUnits,chart});
     if (!sizes[unit] || (unit !== 'pips' && value%scale)) throw new Error('Enter a whole count of points or ticks.');
@@ -1853,7 +1854,8 @@
     if(minimum!==null && n<minimum){el.textContent=invalid('minimum '+bound(minimum));return;}
     if(maximum!==null && n>maximum){el.textContent=invalid('maximum '+bound(maximum)+(cap?' — '+cap:''));return;}
     if(step!==null && step>0n && n%step!==0n){el.textContent=invalid('use steps of '+bound(step));return;}
-    el.textContent=g.state==='ready' && current && minimum!==null && step!==null && step>0n?'Valid':pending;
+    const delayed = g.condition === 'stale_quote' && g.reason ? g.reason : pending;
+    el.textContent=g.state==='ready' && current && minimum!==null && step!==null && step>0n?'Valid':delayed;
   }
   function receiveStopGuidance(g,key) {if(key!==stopContext())return;stopGuidance=g||null;stopGuidanceKey=key;stopGuidanceReceived=Date.now();renderStopGuidance();scheduleStopGuidanceRefresh();}
   function scheduleStopGuidanceRefresh(){
@@ -1867,6 +1869,16 @@
   async function resolveSymbolAndLoad({guidanceOnly=false}={}) {
     const symbol = currentSymbolInput();
     const guidanceKey=stopContext();
+    if (isPepperstoneFx() && /^[A-Za-z]{1,5}$/.test(symbol)) {
+      resolveController?.abort();
+      guidanceController?.abort();
+      invalidateQuote();
+      state.resolvedSymbol='';
+      canonicalEl.textContent='Enter the complete FX pair, e.g. EURUSD.';
+      renderChartTickProfile({chart_tick_size_default:'Incomplete symbol',chart_tick_size_source:canonicalEl.textContent});
+      renderStopGuidance();
+      return;
+    }
     renderStopGuidance();
     if(!guidanceOnly){invalidateQuote();canonicalEl.textContent='';if(guidanceController)guidanceController.abort();}
     if (!symbol) {
@@ -1877,7 +1889,7 @@
     if(guidanceOnly){if(guidanceController)guidanceController.abort();}else if(resolveController)resolveController.abort();
     const controller = new AbortController();
     if(guidanceOnly)guidanceController=controller;else resolveController=controller;
-    const timeout=guidanceOnly?setTimeout(()=>controller.abort(),5000):null;
+    const timeout=setTimeout(()=>controller.abort(),guidanceOnly?5000:15000);
     try {
       const requestedBroker = state.asset === 'fx' ? state.broker : 'bybit';
       const guidanceParams=new URLSearchParams({side:state.side,order_type:usesChartEntry()?'chart_entry':state.order_type,entry_price:$('calc-limit')?.value||'',risk_mode:state.risk_mode,risk_value:$('calc-risk')?.value||'',pepperstone_account_type:state.pepperstone_account_type||'razor',estimate_razor_from_standard:String(razorEstimateEnabled()),chart_tick_size:$('calc-chart-tick-size-override-enabled')?.checked?$('calc-chart-tick-size')?.value||'':''});
@@ -1888,12 +1900,19 @@
       if(guidanceOnly){if(instrument.broker!=='pepperstone'||chartSymbolKey(instrument.symbol)!==chartSymbolKey(state.resolvedSymbol))return;}
       else if(!adoptEffectiveRoute(instrument,symbol))return;
       emaUnits = {key:stopContext(), point:instrument.mt5_point_size, pip:instrument.ema_offset_pip_size,
-        chart:instrument.chart_tick_size_default, trade:instrument.mt5_trade_increment};
+        chart:instrument.chart_tick_size_default, trade:instrument.mt5_trade_increment,
+        issue:instrument.pepperstone_mt5_point_status?.reason || instrument.pepperstone_stop_guidance?.reason};
       renderEmaEquivalent();
       receiveStopGuidance(instrument.pepperstone_stop_guidance,stopContext());
       if(!guidanceOnly){loadJournalSummary(state.resolvedSymbol);loadInstrumentSpecs(state.resolvedSymbol);prewarmQuoteDependencies(state.resolvedSymbol);}
     } catch (e) {
-      if(guidanceOnly){if(guidanceKey===stopContext())renderStopGuidance();return;}
+      if(isPepperstoneFx() && guidanceKey===stopContext() && (guidanceOnly?guidanceController:resolveController)===controller){
+        const issue='Instrument lookup failed. Check the symbol and Trader export, then re-enter the symbol.';
+        emaUnits={key:guidanceKey,issue};
+        renderChartTickProfile({chart_tick_size_default:'Unavailable',chart_tick_size_source:issue});
+        receiveStopGuidance(null,guidanceKey);
+      }
+      if(guidanceOnly)return;
       if (e.name === 'AbortError') {
         return;
       }
