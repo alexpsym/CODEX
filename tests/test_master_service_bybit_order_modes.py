@@ -747,3 +747,181 @@ def test_bounce_independent_wire(tmp_path,monkeypatch):
     assert record["target"]=="114" and record["oid"]=="bounce-id"
     book.update(record["key"],closed=True)
     assert book.owns_entry("demo","XYZUSDT","conditional")
+
+
+
+def test_exit_observation_preserves_collection(monkeypatch, tmp_path):
+    from shared import bybit_linear_exits as e
+    import time
+    import json,subprocess,shutil
+    service = master_service
+    now = [5.]
+    monkeypatch.setattr(service, "_open_orders_now", lambda: now[0])
+    monkeypatch.setattr(service, "_OPEN_ORDERS_CACHE", {"version": 81})
+    monkeypatch.setattr(service, "_OPEN_ORDERS_LAST_GOOD_ITEMS", {})
+    monkeypatch.setattr(service, "_exit_jobs", {})
+    monkeypatch.setattr(service, "_pepperstone_local_tracker_rows", lambda: [])
+    monkeypatch.setattr(service, "_enrich_open_item_with_trade_context", lambda row: None)
+    monkeypatch.setattr(service, "_PRICE_TARGETS", {})
+    scope = e.credential_scope("demo","https://api-demo.bybit.com","dummy","secret","DEMO_EXPLICIT")
+    monkeypatch.setattr(e,"scope_for",lambda _:scope)
+    ledger=e.ExitBook(tmp_path/"orders")
+    monkeypatch.setattr(e,"ExitBook",lambda:ledger)
+    key=ledger.register(scope,dict(symbol="XRPUSDT",orderLinkId="E",positionIdx=0,side="Sell",
+                                  qty="674.5",stopLoss="0.7694"),"0.7649","0.0001")
+    ledger.update(key,status=e.READY,verified=time.time(),target_id="T",seq="4",covered="674.5")
+    base=dict(category="linear",instrument="XRPUSDT",broker="Bybit",account="demo",position_idx=0)
+    position=dict(base,type="Position",side="Sell",id="position",size="674.5",_price_broker=dict(
+        symbol="XRPUSDT",positionIdx=0,side="Sell",size="674.5",seq=4,stopLoss="0.7694",
+        takeProfit="0",avgPrice="0.7670",createdTime="1"))
+    target=dict(base,type="Order",side="Buy",id="T",_price_broker=dict(
+        orderId="T",orderStatus="New",orderType="Limit",price="0.7649",timeInForce="GTC",
+        side="Buy",reduceOnly=True,leavesQty="674.5",symbol="XRPUSDT",positionIdx=0))
+    def overlay(items,errors,warnings,version,complete):
+        service._pair_exit_evidence(items)
+        for row in items:
+            service._enrich_price_edit(row)
+            row.pop("_exit_peer",None)
+        return dict(items=items,errors=errors,warnings=warnings,version=version,updated_at="demo")
+    monkeypatch.setattr(service,"_open_orders_payload",overlay)
+    reads=[]
+    def observe(k,*,observe):
+        assert observe is True and k==key
+        reads.append(k)
+    monkeypatch.setattr(ledger,"reconcile",observe)
+    cycles=[]
+    async def scenario():
+        owner=service._OpenOrdersService()
+        job=service._OpenOrdersJob(owner,[],"demo",81)
+        owner.job=job
+        monkeypatch.setattr(service,"_OPEN_ORDERS_SERVICES",{asyncio.get_running_loop():owner})
+        gate=asyncio.Event()
+        calls=[]
+        async def reader(row):
+            calls.append(row["type"])
+            await gate.wait()
+            return {"items":[row]}
+        def add(name,row):
+            return job.add(name,dict(broker="Bybit",account="demo",category="linear",source_type=name,
+                                     endpoint="/v5/order/realtime"),lambda:reader(row))
+        pos=add("positions",position)
+        order=add("orders",target)
+        def confirmed(expected):
+            cycles.append([dict(x) for x in job.payload["items"] if x["type"]=="Position"][0])
+            assert len(job.payload["items"])==2
+            assert all(row["exit_ready"] is expected for row in job.payload["items"])
+        async def settle():
+            for _ in range(40):
+                if not job.pending:
+                    return
+                await asyncio.sleep(.01)
+            pytest.fail("snapshot did not settle")
+        try:
+            gate.set()
+            await settle()
+            confirmed(True)
+            for cycle in range(3):
+                gate.clear()
+                now[0]+=61
+                job.poll()
+                assert job.pending and not job.payload["warnings"]
+                confirmed(True)
+                before=job.version
+                await service._run_linear_exit(ledger,key,True)
+                job.poll()
+                assert job.authoritative and job.version==before and not job.obsolete
+                confirmed(True)
+                gate.set()
+                await settle()
+                confirmed(True)
+            assert len(calls)==8 and reads==[key]*3
+            stable=owner.revision
+            for _ in range(4):
+                await asyncio.sleep(.005)
+                job.poll()
+                assert owner.revision==stable
+            # A contradictory order cannot inherit the healthy position flag.
+            for change in ({"price":"0.75"},{"side":"Sell"},{"reduceOnly":False},
+                           {"orderId":"other"},{"leavesQty":"0.1"},{"timeInForce":"IOC"}):
+                order["items"]=[dict(target,_price_broker=dict(target["_price_broker"],**change))]
+                job.publish()
+                confirmed(False)
+            order["items"]=[target]
+            job.publish()
+            confirmed(True)
+            order["state"]="failed"
+            order["errors"]=[dict(message="source timeout")]
+            job.publish()
+            confirmed(False)
+            order["state"]="pending"
+            job.publish()
+            confirmed(False)
+            order.update(state="complete",errors=[])
+            job.publish()
+            confirmed(True)
+            order["items"]=[]
+            job.publish()
+            assert not job.payload["items"][0]["exit_ready"]
+            order["items"]=[target]
+            order["state"]="pending"
+            now[0]+=181
+            job.publish()
+            confirmed(False)
+            order.update(state="complete",last_success=now[0])
+            job.publish()
+            confirmed(True)
+            ledger.update(key,verified=time.time()-16)
+            job.publish()
+            confirmed(False)
+            ledger.update(key,verified=time.time())
+            job.publish()
+            confirmed(True)
+            owner.job=service._OpenOrdersJob(owner,[],"replacement",81)
+            revision=owner.revision
+            job.publish()
+            assert owner.revision==revision
+        finally:
+            await job.close()
+            await owner.close()
+    asyncio.run(scenario())
+    harness=r"""
+const fs=require('fs'),assert=require('assert');
+class Element {
+  constructor(tag=''){this.tag=tag;this.children=[];this.parentNode=null;this.style={};this._text='';this.dataset={};this.handlers={};}
+  set textContent(v){this.innerHTML='';this._text=String(v);}
+  get textContent(){return this._text+this.children.map(c=>c.textContent).join('');}
+  set innerHTML(v){this.children.forEach(c=>c.parentNode=null);this.children=[];this._text=String(v);}
+  appendChild(c){this.insertBefore(c,null);return c;}
+  insertBefore(c,b){if(c===b)return;if(c.parentNode)c.remove();const i=b?this.children.indexOf(b):this.children.length;this.children.splice(i,0,c);c.parentNode=this;}
+  remove(){if(this.parentNode){const p=this.parentNode;p.children.splice(p.children.indexOf(this),1);this.parentNode=null;}}
+  addEventListener(e,f){this.handlers[e]=f;} setAttribute(k,v){this[k]=v;} querySelector(){return null;}
+}
+const tbody=new Element('tbody'),table=new Element('table');table.querySelector=()=>tbody;
+const elements={'open-orders-table':table};for(const id of ['open-orders-status','open-orders-empty','refresh-btn','open-orders-errors','open-orders-warnings'])elements[id]=new Element();
+global.window={__OPEN_ORDERS_TESTING__:true,addEventListener(){}};
+global.document={hidden:false,getElementById:id=>elements[id]||null,createElement:t=>new Element(t),addEventListener(){}};
+global.BroadcastChannel=undefined;global.setInterval=()=>1;global.clearInterval=()=>{};
+global.fetch=()=>new Promise(()=>{});
+let expiry;
+global.setTimeout=(cb,ms)=>{if(ms<=15000)expiry=cb;return 1;};
+eval(fs.readFileSync(process.argv[1],'utf8'));
+for(const item of JSON.parse(fs.readFileSync(0,'utf8'))){
+  window.__openOrdersTestHooks.render([item],[],[]);
+  assert.strictEqual(tbody.children.length,1);
+  assert(tbody.children[0].textContent.includes(item.exit_status));
+  if(item.exit_ready){
+    assert(tbody.textContent.includes('other trades'));
+    assert(!tbody.textContent.includes('refresh required'));
+    const cached={...item,exit_verified_at:Date.now()/1000-16};
+    window.__openOrdersTestHooks.render([cached],[],[]);
+    assert(!tbody.textContent.includes(item.exit_status));
+    window.__openOrdersTestHooks.render([item],[],[]);
+    expiry();
+    assert(!tbody.textContent.includes(item.exit_status));
+  }
+}
+"""
+    result=subprocess.run([shutil.which("node") or r"C:\Program Files\nodejs\node.exe","-e",harness,
+                           str(ROOT/"render/static/open_orders.js")],input=json.dumps(cycles),
+                           text=True,capture_output=True,timeout=20)
+    assert result.returncode==0,result.stderr

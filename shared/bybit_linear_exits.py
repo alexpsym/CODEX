@@ -485,11 +485,16 @@ def correlate(book, row):
 def display(record,row,now):
     label, note=record["status"],record["note"]
     stamp=record["verified"] or record["started"]
-    if label!=HELP and (now-stamp>max(15,record["next"]-stamp+8) or now<stamp or row.get("source_stale") or row.get("source_pending")):
+    if label!=HELP and (now-stamp>max(15,record["next"]-stamp+8) or now<stamp or
+            row.get("source_stale") or row.get("exit_source_failed") or
+            (row.get("source_pending") and row.get("source_stale") is not False)):
         return HELP+" — stale broker evidence; check Bybit"
     if row.get("type")=="Order" and label==READY and row.get("id")==record.get("target_id"):
         raw=row.get("_price_broker") or {}
+        close_side = "Sell" if record["side"] == "Buy" else "Buy"
         if (raw.get("orderId")!=record["target_id"] or raw.get("reduceOnly") is not True or
+                raw.get("side")!=close_side or raw.get("orderType")!="Limit" or raw.get("timeInForce")!="GTC" or
+                number(raw.get("triggerPrice") or 0) or str(raw.get("positionIdx"))!=str(record["idx"]) or
                 raw.get("orderStatus") not in ACTIVE or number(raw.get("price") or 0)!=number(record["target"]) or
                 number(raw.get("leavesQty") or 0)!=number(record["covered"])):
             return HELP+" - target changed; verifying"

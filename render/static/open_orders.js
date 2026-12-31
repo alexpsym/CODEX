@@ -710,7 +710,8 @@
         status.style.display='block';
         status.style.maxWidth='23em';
         status.style.whiteSpace='normal';
-        const uncertain=item.source_stale||item.source_pending;
+        const uncertain=item.source_stale||item.exit_source_failed||
+          (item.source_pending&&item.source_stale!==false);
         const expire=()=>{
           status.textContent='Check Bybit exits — refresh required';
           status.style.color='var(--danger,#f87171)';
@@ -721,7 +722,11 @@
         if(uncertain) expire();
         else if(item.exit_ready){
           status.textContent+=' · Check other trades and active strategies before shutdown.';
-          entry.exitTimer=setTimeout(expire,Math.max(0,Math.min(15000,Number(item.exit_ttl)||0)));
+          // Rendering a cached row or late response cannot renew its broker evidence.
+          const age=Date.now()-Number(item.exit_verified_at)*1000;
+          const remaining=Math.min(15000,Number(item.exit_ttl)||0,15000-age);
+          if(!Number.isFinite(remaining)||age<0||remaining<=0) expire();
+          else entry.exitTimer=setTimeout(expire,remaining);
         }
         entry.action.appendChild(status);
       }
@@ -853,7 +858,9 @@
       const payload=await fetchJson('/api/open-orders/version');const nextVersion=Number(payload?.version);
       const revision=Number(payload.progress_revision||0);
       if(Number.isFinite(nextVersion)&&(refreshNeedsRecovery||knownVersion===null||nextVersion!==knownVersion||revision!==knownRevision))await refresh('progress');
-    }catch(_){}finally{versionInFlight=null;}})();
+    }catch(_){
+      refreshNeedsRecovery=true;
+    }finally{versionInFlight=null;}})();
     return versionInFlight;
   };
   const startVersionPolling=()=>{if(versionPollTimer) return; versionPollTimer=setInterval(pollVersion,POLL_MS);};

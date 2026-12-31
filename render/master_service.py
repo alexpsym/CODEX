@@ -24027,6 +24027,26 @@ def _linear_owner(row, book):
     return record
 
 
+def _pair_exit_evidence(items):
+    # Require the matching position and exact resting target, even if only
+    # one of their two sources has finished its latest request.
+    pairs = {}
+    for row in items:
+        if (row.get("source_key") and row.get("broker") == "Bybit"
+                and row.get("category") == "linear" and row.get("type") in {"Position", "Order"}):
+            key = (row.get("account"), row.get("instrument"), str(row.get("position_idx")))
+            pairs.setdefault(key, []).append(row)
+    for group in pairs.values():
+        for row in group:
+            candidates = [peer for peer in group if peer["type"] != row["type"]]
+            if row["type"] == "Position":
+                candidates = [peer for peer in candidates if (peer.get("_price_broker") or {}).get("reduceOnly") is True
+                              and (peer.get("_price_broker") or {}).get("stopOrderType") not in {"StopLoss","PartialStopLoss"}]
+            if len(candidates)==1:
+                peer=candidates[0]
+                row["_exit_peer"] = {k:peer.get(k) for k in ("type","id","source_pending","source_stale","exit_source_failed","_price_broker")}
+
+
 def _show_linear_exit(row, raw):
     book = exits.ExitBook()
     try:
@@ -24045,6 +24065,12 @@ def _show_linear_exit(row, raw):
             else:
                 _exit_jobs[key] = loop.create_task(_run_linear_exit(book, key, True))
         row["exit_status"] = exits.display(record, row, now)
+        row["exit_verified_at"] = record["verified"]
+        if row["exit_status"] == exits.READY and row.get("source_key"):
+            peer = row.get("_exit_peer")
+            if (not peer or (row.get("type")=="Position" and peer.get("id")!=record.get("target_id"))
+                    or exits.display(record, peer, now) != exits.READY):
+                row["exit_status"] = "Refresh both Bybit exits - incomplete or conflicting trade rows"
         row["exit_ttl"] = max(0, int((record["verified"] + 15 - now)*1000))
         active = row["exit_status"] == exits.READY
         if active and not row["exit_ttl"]:
@@ -24053,6 +24079,8 @@ def _show_linear_exit(row, raw):
         row["exit_ready"] = active
         position = row["type"] == "Position"
         if row.get("source_stale") or row.get("source_pending"):
+            if active and position:
+                row["take_profit"] = record["target"]
             return raw, "Refresh broker state before editing"
         if (position and not active) or (not position and record["status"] != exits.PENDING):
             return raw, "Edit only on the verified position after setup"
@@ -25888,7 +25916,10 @@ def _observe_linear_exit(book, key):
 async def _run_linear_exit(book, key, observe):
     try:
         await asyncio.to_thread(book.reconcile, key, observe=observe)
-        if observe or any(r["key"]==key and r["status"]!=exits.PENDING for r in book.all()):
+        # Dashboard observation is read-only. The next version poll republishes
+        # the ledger against the same sources, including slow in-flight reads.
+        if not observe and any(r["key"]==key and not r.get("handover_at")
+                               and r["status"]!=exits.PENDING for r in book.all()):
             _invalidate_open_orders_cache()
     except Exception:
         BYBIT_LOGGER.exception("Independent exit ledger unavailable. Check broker protection.")
@@ -41211,7 +41242,9 @@ class _OpenOrdersJob:
             stale = False
             for raw, retained in rows:
                 row = dict(raw, source_key=key, collection_version=self.version,
-                           source_stale=retained and not routine_update, source_pending=retained and state == "pending",
+                           source_stale=retained and not routine_update,
+                           source_pending=retained and state == "pending",
+                           exit_source_failed=state == "failed" or bool(entry["errors"] or entry["warnings"]),
                            source_last_success_at=entry["last_success_at"])
                 if retained and not routine_update:
                     stale = True
@@ -41252,6 +41285,12 @@ class _OpenOrdersJob:
         if self.payload is not None:
             prior = {key: value for key, value in self.payload.items()
                      if key not in {"updated_at", "last_success_at", "progress_revision", "timings"}}
+            # A countdown is not a new broker read. The browser expires the
+            # original timestamp even if this payload is replayed.
+            if any("exit_ttl" in item for item in payload["items"]):
+                for snapshot in (prior, comparable):
+                    snapshot["items"] = [{k: v for k, v in item.items() if k != "exit_ttl"}
+                                         if "exit_ttl" in item else item for item in snapshot["items"]]
             if prior == comparable:
                 return
         self.service.revision += 1
@@ -41494,8 +41533,10 @@ def _open_orders_payload(items, errors, warnings, collection_version, coverage_c
         items = _trendline_dashboard_rows(items)
     except (TrendlinePlanError, OSError):
         warnings = list(warnings) + [{"broker": "Trendline", "message": "Saved plan display unavailable; broker rows retained."}]
+    _pair_exit_evidence(items)
     for row in items:
         _enrich_price_edit(row)
+        row.pop("_exit_peer",None)
     items.sort(key=lambda row: (0 if str(row.get("broker")).lower() == "oanda" else 1,
                                 0 if row.get("account") == "live" else 1))
     pending_diagnostics: Dict[str, int] = {}
