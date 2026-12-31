@@ -34,6 +34,7 @@ import hmac
 import hashlib
 from decimal import Decimal, ROUND_CEILING, ROUND_FLOOR
 from shared.bounce_particulars import positive as positive_decimal
+from shared import bybit_linear_exits as exits
 from shared.bounce_sessions import WorkerStatus, entry_approach, entry_trigger, entry_wait_detail
 from datetime import datetime, timedelta, timezone
 from dataclasses import dataclass
@@ -577,19 +578,32 @@ def _place_or_amend_conditional_market(
     if reporter:
         reporter.publish("submitting", detail="Waiting for broker acknowledgement.", submission_attempted=True,
                          approach=approach)
+    book = exits.ExitBook()
+    scope = exits.scope_for(MODE)
+    if scope.fingerprint != exits.credential_scope(MODE,BASE_URL,API_KEY,API_SECRET,scope.profile).fingerprint:
+        raise ValueError("Bounce protection credentials changed; do not submit")
+    if not sl or not tp:
+        raise ValueError("Bounce needs a target and entry stop")
     if tracked_order_id:
         body_amend["orderId"] = tracked_order_id
         body_amend["qty"] = qty
-        if tp is not None:
-            body_amend["takeProfit"] = f"{tp:.12f}".rstrip("0").rstrip(".")
+        protection = next((r for r in book.all() if r["scope"]==vars(scope)
+                          and r["entry"]==order_link_id and r["oid"]==tracked_order_id
+                          and r["owner"]=="Bounce" and r["instrument"]==symbol),None)
+        if not protection or protection["status"]!=exits.PENDING:
+            raise ValueError("Pre-upgrade or uncertain Bounce order: automatic conversion disabled")
         if sl is not None:
             body_amend["stopLoss"] = f"{sl:.12f}".rstrip("0").rstrip(".")
         try:
+            proposal=dict(trigger=body_amend["triggerPrice"],stop=body_amend["stopLoss"],
+                          qty=str(qty),target=f"{tp:.12f}".rstrip("0").rstrip("."),at=time.time())
+            book.update(protection["key"],amending=proposal)
             amend_resp = _signed_post("/v5/order/amend", body_amend, timeout=10)
         except BrokerRequestError as exc:
             # These broker codes expressly reject the change for its direction.
             # Reconcile the original ID on the next poll before considering an amend.
             if exc.rejection_code == (110092 if trigger_direction == 1 else 110093):
+                book.update(protection["key"],amending=None)
                 raise TriggerMoved("Bybit rejected the amendment after price moved. Checking the existing order.",
                                    approach, broker_rejection=True) from None
             raise
@@ -629,11 +643,18 @@ def _place_or_amend_conditional_market(
     if sl is not None:
         body_create["stopLoss"] = f"{sl:.12f}".rstrip("0").rstrip(".")
 
+    body_create.update(positionIdx=POSITION_IDX,slTriggerBy="LastPrice")
+    intent=exits.stage_entry(book,scope,body_create,grid=tick,owner="Bounce")
     create_resp = _signed_post("/v5/order/create", body_create, timeout=10)
     create_result = create_resp.get("result") if isinstance(create_resp, dict) else {}
     created_order_id = str((create_result or {}).get("orderId") or "")
     if not created_order_id:
         raise BrokerRequestError("Bybit create acknowledgement lacked an order ID. Reconcile by the existing order link.")
+    try:
+        book.update(intent,oid=created_order_id)
+    except ValueError:
+        # Worker may already be reading this exact link.
+        print("[EXIT] Checking broker identity via registered entry link")
     cache_bybit_demo_tpsl_request(
         order_id=created_order_id,
         order_link_id=order_link_id,
@@ -786,7 +807,8 @@ def _advance_tracked_entry(symbol: str, tracked: dict, reporter=None) -> str:
     if reporter:
         reporter.publish(state, detail="Triggered; final execution is unconfirmed. Check the existing broker order."
                          if state == "triggered" else "")
-    if state == "filled":
+    if state == "filled" and not exits.ExitBook().owns_entry(MODE, symbol, tracked["link"]):
+        # Legacy sessions alone keep their original attached-market handling.
         # A symbol match alone does not identify a position safe to modify.
         pos = _get_open_position(symbol)
         confirmed_settings = all(positive_decimal(row.get(k)) == positive_decimal(v)
@@ -1265,7 +1287,7 @@ def main() -> None:
                         tracked = tracked_orders[sym]
 
                     if revision != applied_revision:
-                        tracked["requested_protection"] = {"stopLoss": sl, "takeProfit": tp, "qty": qty}
+                        tracked["requested_protection"] = {"stopLoss": sl, "qty": qty}
                     applied_revision = revision
                     accepted_risk = SL_TICKS, RR_RATIO, RISK_PCT
                     tracked["requested_trigger"] = trigger

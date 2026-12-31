@@ -24018,6 +24018,52 @@ def _price_reason(row, raw):
     return ""
 
 
+def _linear_owner(row, book):
+    if row.get("broker") != "Bybit" or row.get("category") != "linear":
+        return None
+    record = exits.for_account(book.all(), row)
+    if row.get("exit_link") and (not record or record["entry"] != row["exit_link"]):
+        raise exits.Unsafe("Exit ownership changed. Reload this row.")
+    return record
+
+
+def _show_linear_exit(row, raw):
+    book = exits.ExitBook()
+    try:
+        record = _linear_owner(row, book)
+        if not record:
+            return raw, ""
+        key = record["key"]
+        row["exit_link"] = record["entry"]
+        now = time.time()
+        if record.get("handover_at") and record["next"] <= now and key not in _exit_jobs and record["status"] == exits.READY:
+            try:
+                loop = asyncio.get_running_loop()
+            except RuntimeError:
+                if _exit_supervisor and not _exit_supervisor.done():
+                    _exit_supervisor.get_loop().call_soon_threadsafe(_observe_linear_exit, book, key)
+            else:
+                _exit_jobs[key] = loop.create_task(_run_linear_exit(book, key, True))
+        row["exit_status"] = exits.display(record, row, now)
+        row["exit_ttl"] = max(0, int((record["verified"] + 15 - now)*1000))
+        active = row["exit_status"] == exits.READY
+        if active and not row["exit_ttl"]:
+            active = False
+            row["exit_status"] = "Refresh both exits at Bybit"
+        row["exit_ready"] = active
+        position = row["type"] == "Position"
+        if row.get("source_stale") or row.get("source_pending"):
+            return raw, "Refresh broker state before editing"
+        if (position and not active) or (not position and record["status"] != exits.PENDING):
+            return raw, "Edit only on the verified position after setup"
+        raw = exits.snapshot(record, raw, position)
+        row["take_profit"] = record["target"]
+        return raw, ""
+    except Exception:
+        row.update(exit_status="Action required - refresh and check Bybit exits", exit_ready=False)
+        return raw, "Cannot verify exit ownership"
+
+
 def _enrich_price_edit(row):
     if row.get("trendline_local"):
         row["price_edit"] = {"fields": [], "reason": "No confirmed broker object"}
@@ -24034,7 +24080,8 @@ def _enrich_price_edit(row):
         row["_price_broker"] = raw
         row.update(stop_loss=raw.get("stopLoss"), take_profit=raw.get("takeProfit"))
         row["entry_price" if row.get("type") == "Position" else "order_price"] = raw.get("avgPrice" if row.get("type") == "Position" else "price")
-    reason = _price_reason(row, raw)
+    raw, lock_reason = _show_linear_exit(row, raw)
+    reason = lock_reason or _price_reason(row, raw)
     target = hashlib.sha256((scope + json.dumps(_price_lifecycle(row, raw))).encode()).hexdigest()
     levels = _price_levels(raw, row.get("type") == "Position")
     unit = Decimal(row["_price_distance_unit"]) if row.get("_price_distance_unit") else _calculator_context_distance_unit(row, local_lookup=False)
@@ -24246,6 +24293,13 @@ async def _price_reconcile(operation):
         row = operation["row"]
         started = time.monotonic()
         raw = await _price_read(row, _price_credentials(row))
+        if operation.get("exit_key"):
+            book = exits.ExitBook()
+            await asyncio.to_thread(book.reconcile, operation["exit_key"], observe=True)
+            current = _linear_owner(row, book)
+            if not current or current.get("edit") or current["status"] not in {exits.READY, exits.PENDING}:
+                return operation
+            raw = exits.snapshot(current, raw, row["type"]=="Position")
         levels = _price_levels(raw, row["type"] == "Position")
         # Legacy reservations retain their recorded single-field contract.
         # New entry operations carry every intended level, including known absence.
@@ -24255,8 +24309,8 @@ async def _price_reconcile(operation):
         if all(_price_decimal(levels[field]) == _price_decimal(value) for field, value in expected.items()):
             operation["status"] = "confirmed"
             operation["message"] = "Saved; exact broker level confirmed"
-            _PRICE_CONFIRMED[_price_scope(row)] = (started, dict(raw))
-            updated = dict(row, _price_broker=dict(raw), _price_read_started=started)
+            _PRICE_CONFIRMED[_price_scope(row)] = (started, dict(raw, takeProfit="0") if operation.get("exit_key") else dict(raw))
+            updated = dict(row, _price_broker=_PRICE_CONFIRMED[_price_scope(row)][1], _price_read_started=started)
             updated.update(stop_loss=raw["stopLoss"], take_profit=raw["takeProfit"])
             updated["entry_price" if row["type"] == "Position" else "order_price"] = levels["entry"]
             operation["item"] = _enrich_price_edit(updated)
@@ -24367,7 +24421,18 @@ async def _amend_open_order(payload):
             raise HTTPException(409, "Another amendment for this row has an unresolved outcome; reconcile it first")
         credentials = _price_credentials(row)
         raw = await _price_read(row, credentials)
-        levels = _price_levels(raw, row["type"] == "Position")
+        book = exits.ExitBook()
+        try:
+            managed = _linear_owner(row, book)
+            if managed:
+                if not row.get("exit_link"):
+                    raise exits.Unsafe("Refresh the managed trade before editing")
+                view = exits.snapshot(managed, raw, row["type"] == "Position")
+            else:
+                view = raw
+        except exits.Unsafe as exc:
+            raise HTTPException(409, str(exc))
+        levels = _price_levels(view, row["type"] == "Position")
         if not isinstance(payload["base"], dict) or set(payload["base"]) != set(levels) | {"unit"} or any(
                 _price_decimal(str(payload["base"][k])) != _price_decimal(levels[k]) for k in (levels if field == "entry" else {"entry", field})):
             raise HTTPException(409, "Current levels/entry anchor changed; reload this cell. Draft retained")
@@ -24434,6 +24499,12 @@ async def _amend_open_order(payload):
             operation.update(status="confirmed", message="Saved; broker level already equal (no write)", item=_enrich_price_edit(updated))
         else:
             operations[op_id] = operation
+            if managed:
+                try:
+                    managed = await asyncio.to_thread(exits.edit_intent, book, managed["key"], raw, field, prospective, op_id)
+                    operation["exit_key"] = managed["key"]
+                except (exits.Unsafe, ValueError) as exc:
+                    raise HTTPException(409, str(exc))
             _price_store(operation)  # Durable reservation BEFORE the only mutation.
             body = {"category": row["category"], "symbol": row["instrument"], _PRICE_FIELDS[field]: _fmt_dec(price)}
             if row["type"] == "Order":
@@ -24451,9 +24522,18 @@ async def _amend_open_order(payload):
                 body[trigger] = settings[trigger]
                 path = "/v5/position/trading-stop"
             try:
-                await _bybit_signed_post(**credentials, path=path, body=body)
+                if managed:
+                    body.pop("takeProfit", None)
+                    if field == "take_profit":
+                        path = "/v5/order/amend"
+                        body = (dict(category="linear", symbol=row["instrument"], orderId=managed["target_id"],
+                                     price=_fmt_dec(price)) if row["type"]=="Position" else None)
+                if body:
+                    await _bybit_signed_post(**credentials, path=path, body=body)
                 operation["status"] = "pending"
             except BybitSignedAPIError as exc:
+                if managed:
+                    exits.rejected_edit(book, managed["key"], op_id)
                 operation.update(status="rejected", message=_safe_bybit_diagnostic_text(exc, api_key=credentials["api_key"], api_secret=credentials["api_secret"]))
             except Exception:
                 pass  # Transport/HTTP uncertainty cannot authorize another write.
@@ -25794,6 +25874,50 @@ def _entry_price_for_bybit_submit_validation(
 # Local scheduled cancellation is separate from the master/terminal shutdown lifecycle.
 from shared.bybit_order_expiry import ExpiryQueue, DEFAULT_QUEUE as BYBIT_EXPIRY_QUEUE_PATH, credential_scope, sanitize_diagnostic, diagnostic_message
 from tools.bybit_order_expiry_worker import start_worker as _start_bybit_expiry_worker
+from shared import bybit_linear_exits as exits
+
+_exit_jobs = {}
+_exit_supervisor = None
+
+
+def _observe_linear_exit(book, key):
+    if key not in _exit_jobs:
+        _exit_jobs[key] = asyncio.create_task(_run_linear_exit(book, key, True))
+
+
+async def _run_linear_exit(book, key, observe):
+    try:
+        await asyncio.to_thread(book.reconcile, key, observe=observe)
+        if observe or any(r["key"]==key and r["status"]!=exits.PENDING for r in book.all()):
+            _invalidate_open_orders_cache()
+    except Exception:
+        BYBIT_LOGGER.exception("Independent exit ledger unavailable. Check broker protection.")
+    finally:
+        _exit_jobs.pop(key, None)
+
+
+async def _linear_exit_supervisor():
+    while True:
+        try:
+            book = exits.ExitBook()
+            for item in await asyncio.to_thread(book.all):
+                key = item["key"]
+                if (key not in _exit_jobs and item["next"] <= time.time()
+                        and item["status"] not in {exits.READY, exits.HELP}):
+                    _exit_jobs[key] = asyncio.create_task(_run_linear_exit(book,key,False))
+        except Exception:
+            BYBIT_LOGGER.exception("Exit ledger unavailable. Check broker.")
+            await asyncio.sleep(10)
+        await asyncio.sleep(.25)
+
+
+@app.on_event("startup")
+async def _start_linear_exits():
+    global _exit_supervisor
+    if APP_PROFILE != "local":
+        return
+    if _exit_supervisor is None or _exit_supervisor.done():
+        _exit_supervisor = asyncio.create_task(_linear_exit_supervisor())
 
 _BYBIT_EXPIRY_START_ERROR = ""
 
@@ -25925,19 +26049,17 @@ class BybitExpiryOutcomeWarning(RuntimeError):
 
 
 def _require_bybit_entry_protection(payload: dict) -> None:
-    trade_mode = str(payload.get("trade_mode", "linear")).lower()
-    # Full only supports Market. A paired Partial limit TP disarms its SL on
-    # trigger, even if zero units fill. Never downgrade an explicit instruction
-    # or create an independent closing order against an unconfirmed position.
-    if trade_mode not in {"spot", "options"}:
-        for key in ("tpOrderType", "tp_order_type", "take_profit_order_type"):
-            if key in payload and str(payload[key]).strip().lower() != "market":
-                raise ValueError("Bybit linear entries support market TP triggers only. A paired limit TP can cancel the protective stop before filling.")
-        if any(key in payload for key in ("tpLimitPrice", "tp_limit_price", "take_profit_limit_price")):
-            raise ValueError("Bybit TP limit price rejected: no safe independent stop binding on entry.")
-        for key in ("tpslMode", "tpsl_mode"):
-            if key in payload and str(payload[key]).strip().lower() != "full":
-                raise ValueError("Bybit linear entries require Full market protection. Partial protection cannot be substituted.")
+    """Linear targets are always real limits. Do not accept broker overrides."""
+    if str(payload.get("trade_mode","linear")).lower() in {"spot","options"}:
+        return
+    for field in ("tpOrderType","tp_order_type","take_profit_order_type"):
+        if field in payload and str(payload[field]).strip().lower()!="limit":
+            raise ValueError("Bybit protected targets require an independent reduce-only limit.")
+    if any(key in payload for key in ("tpLimitPrice","tp_limit_price","take_profit_limit_price")):
+        raise ValueError("Bybit uses the calculated target itself, not a second limit price.")
+    for key in ("tpslMode","tpsl_mode"):
+        if key in payload and str(payload[key]).strip().lower()!="full":
+            raise ValueError("Bybit requires a Full market SL; Partial is unsupported.")
 
 
 async def _place_bybit_order(
@@ -26150,6 +26272,7 @@ async def _place_bybit_order(
             if stop_loss_offset is not None
             else _parse_trigger_price(payload.get("stop_loss_price"))
         )
+    requested_linear_target = take_profit
     take_profit = _normalize_linear_price(take_profit)
     stop_loss = _normalize_linear_price(stop_loss)
     if take_profit is not None:
@@ -26256,8 +26379,6 @@ async def _place_bybit_order(
     folder_is_entry, folder_lifecycle_refs = _bybit_early_folder_lifecycle(
         account=account, category=category, symbol=symbol, side=side,
         position_idx=body.get("positionIdx"), quantity=qty_val)
-    _log_webhook_event(request_id, "order_request", {"payload": body})
-
     if expiry_requested:
         try:
             await asyncio.to_thread(_start_bybit_expiry_worker, BYBIT_EXPIRY_QUEUE_PATH)
@@ -26276,10 +26397,49 @@ async def _place_bybit_order(
                 raise ValueError("Expiry elapsed before submission")
         except Exception as exc:
             raise ValueError("Expiry could not be safely scheduled; no order sent. Check local worker/storage and deadline, then retry.") from exc
+    native_key = None
+    if _request_state is not None:
+        body["orderLinkId"] = _request_state["client_order_id"]
+    if category == "linear" and (take_profit is not None or
+            take_profit_offset is not None or planned_target_price is not None):
+        if _expiry_spec and _request_state is not None:
+            raise ValueError("Conflicting order link reservations")
+        if order_type == "market" and planned_entry_price:
+            if not body.get("stopLoss") and stop_loss_offset is not None and not planned_stop_price:
+                body["stopLoss"] = _fmt_dec(Decimal(str(planned_entry_price))+Decimal(str(stop_loss_offset)))
+            if not body.get("takeProfit") and take_profit_offset is not None and not planned_target_price:
+                body["takeProfit"] = _fmt_dec(Decimal(str(planned_entry_price))+Decimal(str(take_profit_offset)))
+        if order_type=="limit" and not body.get("takeProfit") and take_profit_offset is not None:
+            body["takeProfit"]=_fmt_dec(Decimal(str(body["price"]))+Decimal(str(take_profit_offset)))
+        if order_type=="limit" and not body.get("stopLoss") and stop_loss_offset is not None:
+            body["stopLoss"]=_fmt_dec(Decimal(str(body["price"]))+Decimal(str(stop_loss_offset)))
+        if not body.get("stopLoss") and planned_stop_price:
+            body["stopLoss"] = str(planned_stop_price)
+        if not body.get("takeProfit") and planned_target_price:
+            body["takeProfit"] = str(planned_target_price)
+        if not body.get("takeProfit") or not body.get("stopLoss") or not tick_size_dec:
+            raise ValueError("Entry requires an absolute SL and target and verified tick size.")
+        if requested_linear_target is not None and Decimal(str(requested_linear_target)) != Decimal(str(body["takeProfit"])):
+            raise ValueError("Requested TP would change; recalculate before submitting.")
+        intended_limit=body["takeProfit"]
+        book = exits.ExitBook()
+        scope = credential_scope(_mode, base_url, api_key, api_secret, key_source)
+        offset = take_profit_offset if level_anchor_mode == "actual_fill" and order_type=="market" else None
+        body.update(tpslMode="Full",slOrderType="Market")
+        if order_type=="limit" or planned_entry_price:
+            anchor=Decimal(body["price"]) if order_type=="limit" else Decimal(str(planned_entry_price))
+            direction=1 if side=="Buy" else -1
+            if (Decimal(body["takeProfit"])-anchor)*direction<=0 or (anchor-Decimal(body["stopLoss"]))*direction<=0:
+                raise ValueError("Invalid protection direction")
+        if tick_size_dec and Decimal(str(body["takeProfit"]))%tick_size_dec:
+            raise ValueError("Target must be on the Bybit limit price grid")
+        native_key = await asyncio.to_thread(exits.stage_entry, book, scope, body, grid=tick_size_dec,
+                                              owner="Trendline" if _request_state is not None else "Calculator",
+                                              offset=offset)
+    _log_webhook_event(request_id, "order_request", {"payload": body})
     data: Dict[str, object] = {}
     try:
         if _request_state is not None:
-            body["orderLinkId"] = _request_state["client_order_id"]
             _request_state["posted"] = True
         data = await _bybit_signed_post(
             base_url=base_url,
@@ -26316,6 +26476,11 @@ async def _place_bybit_order(
             response_body=data,
         ) from exc
     except BybitSignedAPIError as exc:
+        if native_key and str(exc.ret_code) in {"10001","110001","110003","110004","110007","110012","110017","110020","110029","110032","110045","110047","110052","110055","110057","110058","110059","110061","110068","110090"}:
+            try:
+                book.update(native_key, closed=True, note="Broker rejected entry")
+            except ValueError:
+                BYBIT_LOGGER.warning("Entry rejection awaiting exact-link verification.")
         if expiry_record:
             if exc.ret_code in (None, 0, "0", 10000, "10000", 10016, "10016"):
                 raise BybitExpiryOutcomeWarning(_expiry_public_record(expiry_record)) from exc
@@ -26377,6 +26542,11 @@ async def _place_bybit_order(
         )
     order_result = data.get("result", {}) or {}
     order_id = order_result.get("orderId")
+    if native_key and order_id:
+        try:
+            book.update(native_key, oid=str(order_id))
+        except Exception:
+            BYBIT_LOGGER.warning("Accepted entry awaiting durable link reconciliation. Do not resubmit.")
     if _initial_classifications is not None:
         _initial_classifications = dict(_initial_classifications, accepted_order_id=str(order_id or ""),
             accepted_scope={"account_id": None, "position_idx": body.get("positionIdx")})
@@ -26394,6 +26564,8 @@ async def _place_bybit_order(
     attached_sl = _normalize_linear_price(_parse_bybit_price_level(body.get("stopLoss")))
     initial_stop_loss = attached_sl if attached_sl is not None else planned_stop_price
     initial_take_profit = attached_tp if attached_tp is not None else planned_target_price
+    if native_key:
+        initial_take_profit = _parse_bybit_price_level(intended_limit)
     has_attached_order_create_tpsl = attached_tp is not None or attached_sl is not None
     context_save_error: Optional[str] = None
     post_submit_warnings: List[str] = [expiry_binding_warning] if expiry_binding_warning else []
@@ -26463,7 +26635,7 @@ async def _place_bybit_order(
             parent_order_link_id=None,
             symbol=symbol,
             side=side,
-            take_profit=_parse_bybit_price_level(body.get("takeProfit")),
+            take_profit=initial_take_profit,
             stop_loss=_parse_bybit_price_level(body.get("stopLoss")),
             source="order_create_request",
         )
@@ -26471,7 +26643,11 @@ async def _place_bybit_order(
     tpsl_error: Optional[str] = None
     tp_order: Optional[Dict[str, object]] = None
     tp_error: Optional[str] = None
-    if category == "linear" and order_type == "limit" and has_attached_order_create_tpsl:
+    if native_key:
+        tpsl_result = {"status":"native_stop_attached_limit_pending","takeProfit":str(intended_limit), "stopLoss":body["stopLoss"],
+                        "tpOrderType":"Limit", "slOrderType":"Market",
+                        "verification":"Check Open Orders and Positions before closing LTT"}
+    elif category == "linear" and order_type == "limit" and has_attached_order_create_tpsl:
         BYBIT_LOGGER.info(
             "WEBHOOK_TPSL %s limit_order_tpsl_attached_to_create symbol=%s orderId=%s tp=%s sl=%s",
             request_id, symbol, order_id, attached_tp, attached_sl
@@ -26839,7 +27015,9 @@ async def _place_bybit_order(
         "planned_stop_price": planned_stop_price,
         "planned_target_price": planned_target_price,
         "submit_level_adjustments": payload.get("_submit_level_adjustments"),
-        "status_message": "Limit order accepted by Bybit. TP/SL was attached to the entry order; live position verification will only be possible after fill." if (category == "linear" and order_type == "limit" and has_attached_order_create_tpsl) else "",
+        "status_message": ("Keep LTT running. Entry has market SL instructions. Wait for separate limit confirmation on the Dashboard."
+                           if native_key else "Limit entry accepted with attached market SL."
+                           if category == "linear" and order_type == "limit" and has_attached_order_create_tpsl else ""),
         "journal_context_saved": journal_context_saved,
         "warnings": post_submit_warnings,
         "context_save_error": context_save_error,
@@ -30432,7 +30610,7 @@ CALCULATOR_TEMPLATE = """<!doctype html>
                 <select id="calc-ema-offset-unit" aria-label="Entry offset unit"><option value="points">MT5 points</option><option value="pips">Pips</option></select>
                 <span id="calc-ema-equivalent" class="muted"></span><div class="muted">Trader determines order direction from the last closed candle relative to this EMA.</div></td></tr>
               <tr id="calc-order-type-wrap"><th>Order type</th><td><div class="group toggle" id="order-toggle"><button type="button" data-v="market" class="active">Market</button><button type="button" data-v="limit">Limit</button></div></td></tr>
-              <tr id="calc-bybit-exit-notice" hidden><th>Bybit linear exits</th><td>Market and limit entries use market TP triggers. A fill can be worse than the target. A paired limit TP can remove the stop before filling.</td></tr>
+              <tr id="calc-bybit-exit-notice" hidden><th>Bybit linear exits</th><td>Full market SL on entry. Keep LTT running through all fills until the separate reduce-only limit and stop are confirmed in Open Orders and Positions. Check every trade and strategy before shutdown.</td></tr>
               <tr><th><label for="calc-symbol">Symbol</label></th><td><input id="calc-symbol" placeholder="BTC or EUR_USD"/><div class="muted" id="calc-canonical-symbol"></div></td></tr>
               <tr id="limit-wrap" style="display:none"><th><label for="calc-limit">Limit entry</label></th><td><input id="calc-limit" type="number" step="any"/></td></tr>
             </tbody>

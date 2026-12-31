@@ -703,6 +703,28 @@
       }
       entry.item=item;entry.present=true;
       entry.action.innerHTML='';renderActionCell(item,entry.action,{allowAction:true});
+      if(entry.exitTimer) clearTimeout(entry.exitTimer);
+      if(item.exit_status){
+        const status=document.createElement('small');
+        status.setAttribute('role','status');
+        status.style.display='block';
+        status.style.maxWidth='23em';
+        status.style.whiteSpace='normal';
+        const uncertain=item.source_stale||item.source_pending;
+        const expire=()=>{
+          status.textContent='Check Bybit exits — refresh required';
+          status.style.color='var(--danger,#f87171)';
+        };
+        status.textContent=item.exit_status;
+        status.style.color=item.exit_ready?'var(--green,#34d399)':
+          /Action required|Retrying/.test(item.exit_status)?'var(--danger,#f87171)':'var(--muted,#94a3b8)';
+        if(uncertain) expire();
+        else if(item.exit_ready){
+          status.textContent+=' · Check other trades and active strategies before shutdown.';
+          entry.exitTimer=setTimeout(expire,Math.max(0,Math.min(15000,Number(item.exit_ttl)||0)));
+        }
+        entry.action.appendChild(status);
+      }
       const tr=entry.tr;tr.className=item.source_stale?'stale-row':'';
       tr.title=item.source_stale?safeDiagnostic(item.stale_reason||'Last-known-good broker state'):item.source_last_success_at?'Last successful source read: '+formatTimestamp(item.source_last_success_at):'';
       if(item.bounce_detail)tr.title=[tr.title,item.bounce_detail].filter(Boolean).join(' | ');
