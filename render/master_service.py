@@ -24059,6 +24059,7 @@ def _show_linear_exit(row, raw):
             return raw, ""
         key = record["key"]
         row["exit_link"] = record["entry"]
+        row["exit_order_id"] = record.get("target_id")
         now = time.time()
         if record.get("handover_at") and record["next"] <= now and key not in _exit_jobs and record["status"] == exits.READY:
             try:
@@ -24254,6 +24255,10 @@ async def _price_read(row, credentials):
     raw = matches[0]
     if raw.get("symbol") != row["instrument"]:
         reject("symbol_mismatch", field="symbol", matches=1)
+    # A managed position has no attached TP. Never substitute its independent
+    # limit into the native protection inventory or the trading-stop request.
+    if position and row.get("exit_link") and row.get("exit_order_id") and raw.get("takeProfit") in ("", None):
+        raw = dict(raw, takeProfit="0")
     required = ("size", "avgPrice", "stopLoss", "takeProfit") if position else ("price", "qty", "stopLoss", "takeProfit")
     for field in required:
         if not isinstance(raw.get(field), str) or not raw[field].strip():
@@ -24275,6 +24280,28 @@ async def _price_read(row, credentials):
         BYBIT_LOGGER.info("PRICE_PREFLIGHT_EXACT_ORDER cursor_present=true matches=1 account=%s category=%s symbol=%s id=%s",
                           row["account"], row["category"], row["instrument"], row["id"])
     return raw
+
+
+async def _verified_exit_levels(row, raw, credentials, record):
+    position = row["type"] == "Position"
+    try:
+        exits.require(record and row.get("exit_link") == record["entry"] and not record.get("edit")
+                      and record["status"] == (exits.READY if position else exits.PENDING),
+                      "Exit ownership unresolved. Refresh this trade.")
+        if not position:
+            return exits.snapshot(record, raw, False)
+        exits.require(row.get("exit_order_id") and row["exit_order_id"] == record.get("target_id")
+                      and raw.get("positionStatus") == "Normal" and raw.get("tpslMode") == "Full"
+                      and exits.number(raw["stopLoss"]) == exits.number(record["stop"]),
+                      "Position stop or target identity changed. Reload this trade.")
+        orders = await _price_read_pages(row, credentials, "/v5/order/realtime", {
+            "category":"linear", "symbol":row["instrument"], "orderFilter":"Order", "openOnly":"0", "limit":"50"})
+        leg = [o for o in orders if o["positionIdx"] == record["idx"]]
+        exits.require(len(leg)==1, "Missing or ambiguous closing order. Refresh this trade.")
+        exits.check_limit(record, leg[0])
+        return dict(exits.snapshot(record, raw, True), takeProfit=leg[0]["price"])
+    except (exits.Unsafe, KeyError, ArithmeticError, ValueError, TypeError) as exc:
+        raise HTTPException(409, "Cannot verify the independent limit and remaining size. Reload the trade.") from exc
 
 
 async def _price_protection(row, raw, credentials):
@@ -24308,6 +24335,9 @@ async def _price_protection(row, raw, credentials):
             settings[trigger] = "LastPrice"
         elif len(matching) == 1 and level > 0:
             order = matching[0]
+            if row.get("exit_link") and (order.get("side") != ("Sell" if raw["side"]=="Buy" else "Buy")
+                    or order.get("orderStatus") != "Untriggered"):
+                raise HTTPException(409, "The market stop is no longer active on this leg.")
             if (_price_decimal(str(order.get("triggerPrice"))) != level
                     or _price_decimal(str(order.get("qty"))) != _price_decimal(str(raw["size"]))
                     or order.get("triggerBy") not in {"LastPrice", "MarkPrice", "IndexPrice"}):
@@ -24324,14 +24354,18 @@ async def _price_reconcile(operation):
     try:
         row = operation["row"]
         started = time.monotonic()
-        raw = await _price_read(row, _price_credentials(row))
+        credentials = _price_credentials(row)
+        raw = await _price_read(row, credentials)
+        native = dict(raw)
         if operation.get("exit_key"):
             book = exits.ExitBook()
             await asyncio.to_thread(book.reconcile, operation["exit_key"], observe=True)
             current = _linear_owner(row, book)
-            if not current or current.get("edit") or current["status"] not in {exits.READY, exits.PENDING}:
+            if (not current or current["key"] != operation["exit_key"] or current.get("edit")
+                    or current["status"] not in {exits.READY, exits.PENDING}):
                 return operation
-            raw = exits.snapshot(current, raw, row["type"]=="Position")
+            await _price_protection(row, raw, credentials)
+            raw = await _verified_exit_levels(row, raw, credentials, current)
         levels = _price_levels(raw, row["type"] == "Position")
         # Legacy reservations retain their recorded single-field contract.
         # New entry operations carry every intended level, including known absence.
@@ -24341,8 +24375,11 @@ async def _price_reconcile(operation):
         if all(_price_decimal(levels[field]) == _price_decimal(value) for field, value in expected.items()):
             operation["status"] = "confirmed"
             operation["message"] = "Saved; exact broker level confirmed"
-            _PRICE_CONFIRMED[_price_scope(row)] = (started, dict(raw, takeProfit="0") if operation.get("exit_key") else dict(raw))
+            _PRICE_CONFIRMED[_price_scope(row)] = (started, native)
             updated = dict(row, _price_broker=_PRICE_CONFIRMED[_price_scope(row)][1], _price_read_started=started)
+            if operation.get("exit_key"):
+                updated.pop("source_key", None)  # Exact leg readback supersedes the paired collection.
+                updated.update(source_pending=False, source_stale=False, exit_source_failed=False)
             updated.update(stop_loss=raw["stopLoss"], take_profit=raw["takeProfit"])
             updated["entry_price" if row["type"] == "Position" else "order_price"] = levels["entry"]
             operation["item"] = _enrich_price_edit(updated)
@@ -24397,9 +24434,15 @@ async def refresh_open_order_price(payload: Dict[str, object]):
                 credentials = _price_credentials(row)
                 raw = await _price_read(row, credentials)
                 await _price_protection(row, raw, credentials)
-                updated = dict(row, _price_broker=dict(raw), _price_read_started=started,
+                native = raw
+                if row.get("exit_link"):
+                    raw = await _verified_exit_levels(row, raw, credentials, _linear_owner(row, exits.ExitBook()))
+                updated = dict(row, _price_broker=dict(native), _price_read_started=started,
                                entry_price=raw.get("avgPrice"), order_price=raw.get("price"),
                                stop_loss=raw["stopLoss"], take_profit=raw["takeProfit"])
+                if row.get("exit_link"):
+                    updated.pop("source_key", None)
+                    updated.update(source_pending=False, source_stale=False, exit_source_failed=False)
                 item = _enrich_price_edit(updated)
                 if item["price_edit"].get("target") != payload["target"] or not item["price_edit"]["fields"]:
                     raise HTTPException(409, "Selected row lifecycle changed; review the position")
@@ -24459,7 +24502,7 @@ async def _amend_open_order(payload):
             if managed:
                 if not row.get("exit_link"):
                     raise exits.Unsafe("Refresh the managed trade before editing")
-                view = exits.snapshot(managed, raw, row["type"] == "Position")
+                view = await _verified_exit_levels(row, raw, credentials, managed)
             else:
                 view = raw
         except exits.Unsafe as exc:
@@ -24526,7 +24569,7 @@ async def _amend_open_order(payload):
             observed_at = time.monotonic()
             _PRICE_CONFIRMED[_price_scope(row)] = (observed_at, dict(raw))
             updated = dict(row, _price_broker=dict(raw), _price_read_started=observed_at,
-                           stop_loss=raw["stopLoss"], take_profit=raw["takeProfit"])
+                           stop_loss=view["stopLoss"], take_profit=view["takeProfit"])
             updated["entry_price" if row["type"] == "Position" else "order_price"] = levels["entry"]
             operation.update(status="confirmed", message="Saved; broker level already equal (no write)", item=_enrich_price_edit(updated))
         else:

@@ -6458,6 +6458,10 @@ def test_price_editor_recovers_and_saves_with_unrelated_broker_failure(monkeypat
         assert confirmed["status"] == "confirmed" and len(state["writes"]) == 1
         return dict(initial=initial, fresh=fresh, request=request, confirmed=confirmed)
     fixture = _run_scoped_price_mock_io(serialize())
+    _run_recovery_controls(fixture, stop=True)
+
+
+def _run_recovery_controls(fixture, *, stop):
     node = shutil.which("node") or r"C:\Program Files\nodejs\node.exe"
     headers = re.findall(r"<th>(.*?)</th>", master_service.OPEN_ORDERS_TEMPLATE)
     harness = r"""
@@ -6499,7 +6503,9 @@ const storage={};window.localStorage={getItem:k=>storage[k]||null,setItem:(k,v)=
 let count=0;window.crypto={randomUUID:()=>('operation_browser_'+String(++count).padStart(4,'0'))};
 
 
-const fixture=JSON.parse(process.argv[3]);let row=fixture.initial;
+"""
+    if stop:
+        harness += r"""const fixture=JSON.parse(process.argv[3]);let row=fixture.initial;
 const reply=(data,status=200)=>({ok:status===200,status,json:async()=>data,text:async()=>JSON.stringify(data)});
 let snapshot={version:1,progress_revision:1,items:[row],pending:true,core_complete:false,errors:['OANDA demo maintenance'],sources:[{state:'pending'}]};
 let reads=0,writes=0,release,refreshMode='delayed';
@@ -6536,6 +6542,38 @@ vm.runInThisContext(fs.readFileSync(process.argv[1],'utf8'));
  console.log('scoped recovery and explicit confirmed Save passed');
 })().catch(error=>{console.error(error);process.exitCode=1;});
 
+"""
+    else:
+        harness += r"""const fixture=JSON.parse(process.argv[3]);let row=fixture.initial;
+const reply=(data,status=200)=>({ok:status===200,status,json:async()=>data,text:async()=>JSON.stringify(data)});
+let snapshot={version:1,progress_revision:1,items:[row],pending:true,core_complete:false,errors:['OANDA demo maintenance'],sources:[{state:'pending'}]};
+let reads=0,writes=0,release,refreshMode='delayed';
+global.fetch=async(url,opts={})=>{
+ if(url==='/api/open-orders/price-refresh'){
+  reads++;assert.deepStrictEqual(JSON.parse(opts.body),{target:row.price_edit.target});
+  if(refreshMode==='delayed')return new Promise(resolve=>{release=()=>resolve(reply(fixture.fresh));});
+  if(refreshMode==='stale')return reply({...fixture.fresh,item:row});
+  if(refreshMode==='replaced')return reply({...fixture.fresh,item:{...fixture.fresh.item,price_edit:{...row.price_edit,target:'replacement'}}});
+  return reply({detail:'Selected row is unavailable'},409);
+ }
+ if(url==='/api/open-orders/amend'){writes++;assert.deepStrictEqual(JSON.parse(opts.body),fixture.request);return reply(fixture.confirmed);}
+ if(url==='/api/open-orders/amend-status')return reply({status:'unknown',message:'Outcome unresolved'});
+ if(url.includes('/version'))return reply({version:1,progress_revision:1});
+ return reply(snapshot);
+};
+vm.runInThisContext(fs.readFileSync(process.argv[1],'utf8'));
+(async()=>{
+ const hooks=window.__openOrdersTestHooks;await hooks.refresh('progress');
+ let tr=tbody.children[0],sl=cell(tr,'Take Profit');edit(sl).click();enter(sl,'0.769');const typed=input(sl);typed.focus();typed.setSelectionRange(3,5);
+ // An ordinary pending publication does not prove fresh row readiness.
+ snapshot={...snapshot,items:[{...row,_price_read_started:2,price_edit:{...row.price_edit,levels:{...row.price_edit.levels,take_profit:'0.7691'}}}]};await hooks.refresh('progress');
+ const recovering=find(sl,'Reload').click();assert(release);assert.strictEqual(typed.value,'0.769');assert(find(sl,'Save').disabled);assert.strictEqual(writes,0);await hooks.pollVersion();assert.strictEqual(writes,0);
+ release();await recovering;assert.strictEqual(input(sl),typed);assert.strictEqual(typed.selectionStart,3);assert.strictEqual(document.activeElement,typed);assert.strictEqual(select(sl).value,'price');assert(!find(sl,'Save').disabled);assert.strictEqual(reads,1);assert.strictEqual(writes,0);
+ // Use the production browser request and the real server's serialized confirmed response.
+ await find(sl,'Save').click();assert.strictEqual(writes,1);assert(sl.textContent.includes('Saved'));assert(sl.textContent.includes('0.769'));assert(cell(tr,'Stop Loss').textContent.includes('0.7652'));assert(cell(tr,'Entry / Order').textContent.includes('0.7665'));
+
+ assert(fixture.confirmed.item.exit_ready);
+})().catch(error=>{console.error(error);process.exitCode=1;});
 """
     result = subprocess.run([node, "-e", harness, str(ROOT / "render/static/open_orders.js"), json.dumps(headers), json.dumps(fixture)], capture_output=True, text=True, timeout=30)
     assert result.returncode == 0, result.stdout + result.stderr
@@ -7647,3 +7685,168 @@ def test_trader_lifecycle_publication_uses_numeric_epoch():
     body=source.split("void PublishDesktopLifecycle()",1)[1].split("\n}",1)[0]
     assert "datetime utc=TimeGMT()" in body
     assert r'\"sampled_at\":"+IntegerToString((long)utc)' in body
+
+def _independent_price_fixture(monkeypatch,tmp_path,buy):
+    import time,copy
+    from shared import bybit_linear_exits as e
+    service,state=_price_edit_fixture(monkeypatch,tmp_path,position=True,tiny=True,
+                                      idx=0 if buy else 2,side="Buy" if buy else "Sell")
+    credentials=("demo","dummy","secret","https://api-demo.bybit.com","DEMO_EXPLICIT")
+    import bybit_credentials
+    monkeypatch.setattr(bybit_credentials,"resolve_bybit_credentials_for",lambda _:credentials)
+    monkeypatch.setattr(service,"resolve_bybit_credentials_for",lambda _:credentials)
+    scope=e.scope_for("demo")
+    book=e.ExitBook(tmp_path/"protection")
+    monkeypatch.setattr(e,"ExitBook",lambda:book)
+    monkeypatch.setattr(service,"_exit_jobs",{})
+    raw=state["raw"]
+    stop,target=("0.7652","0.7692") if buy else ("0.7698","0.7640")
+    raw.update(positionStatus="Normal",avgPrice="0.7665",stopLoss=stop,takeProfit="",seq="44",size="743.1")
+    row=state["row"]
+    row.update(entry_price="0.7665",_price_broker=dict(raw),take_profit="",stop_loss=stop,
+               _price_distance_unit="0.0001",source_stale=False,source_pending=False)
+    entry=dict(symbol=raw["symbol"],positionIdx=raw["positionIdx"],side=raw["side"],
+               qty=raw["size"],orderLinkId="entry",stopLoss=stop,orderStatus="Filled",orderId="opening",cumExecQty=raw["size"])
+    key=book.register(scope,entry,target,"0.0001")
+    now=time.time()
+    book.update(key,oid="opening",target_id="owned",seq="44",status=e.READY,covered=raw["size"],verified=now,
+                handover_at=now,terminal=True,opened=raw["size"],sent=now,position_seen=True,out="0",next=now+5)
+    record,=book.all()
+    monkeypatch.setitem(service._exit_jobs,key,True)
+    close="Sell" if buy else "Buy"
+    order=dict(symbol=raw["symbol"],side=close,positionIdx=raw["positionIdx"],orderId="owned",
+               orderLinkId=record["limit"],orderType="Limit",timeInForce="GTC",orderStatus="New",
+               reduceOnly=True,price=target,qty=raw["size"],leavesQty=raw["size"],cumExecQty="0")
+    state.update(order=order,book=book,key=key,orders=[order])
+    def stops():
+        return [dict(symbol=raw["symbol"],positionIdx=raw["positionIdx"],side=close,orderId="independent-stop",
+                     orderType="Market",stopOrderType="StopLoss",orderStatus="Untriggered",qty=raw["size"],
+                     triggerPrice=raw["stopLoss"],triggerBy="IndexPrice")]
+    class Sim:
+        def __init__(self,scope):
+            self.scope=scope
+            self.client=self
+        def close(self):
+            pass
+        def read(self,path,symbol,**kw):
+            if path=="position/list":
+                rows=[raw]
+            elif kw.get("orderLinkId"):
+                rows=[entry] if kw["orderLinkId"]=="entry" else state["orders"]
+            elif kw.get("orderFilter")=="StopOrder":
+                rows=stops()
+            else:
+                assert path=="order/realtime"
+                rows=state["orders"]
+            return {"list":copy.deepcopy(rows)}
+        def send(self,*args):
+            pytest.fail("No secondary create or resize allowed")
+    monkeypatch.setattr(e,"ExitTransport",Sim)
+    async def get(path,params,**kwargs):
+        state["reads"].append((path,dict(params)))
+        if path=="/v5/position/list":
+            rows=[raw]
+        else:
+            assert path=="/v5/order/realtime"
+            rows=stops() if params["orderFilter"]=="StopOrder" else state["orders"]
+        return {"retCode":0,"result":{"category":"linear","list":copy.deepcopy(rows)}}
+    async def market(url,path,params,**kwargs):
+        item=dict(symbol=raw["symbol"],lastPrice="0.7683" if buy else "0.7655",
+                  indexPrice="0.7665",markPrice="0.7665",priceFilter={"tickSize":"0.0001"})
+        return {"result":{"list":[item]}}
+    async def send(path,body,**kwargs):
+        state["writes"].append((path,dict(body)))
+        if state["mode"]=="reject":
+            raise service.BybitSignedAPIError(path=path,ret_code=10001,ret_msg="rejected",recv_window="5000",
+                                             http_status=200,response_body={})
+        if path=="/v5/order/amend":
+            assert set(body)=={"symbol","orderId","category","price"} and body["orderId"]=="owned"
+            order["price"]=body["price"]
+        else:
+            assert path=="/v5/position/trading-stop" and "takeProfit" not in body
+            assert body["positionIdx"]==raw["positionIdx"] and body["tpslMode"]=="Full"
+            raw["stopLoss"]=body["stopLoss"]
+        return {"retCode":0,"result":{"orderId":"owned"}}
+    monkeypatch.setattr(service,"_bybit_signed_get",get)
+    monkeypatch.setattr(service,"_bybit_signed_post",send)
+    monkeypatch.setattr(service,"_bybit_market_get_async",market)
+    service._enrich_price_edit(row)
+    assert row["exit_ready"],row.get("exit_status")
+    return service,state
+
+
+def test_limit_price_long_recovery_and_save(monkeypatch,tmp_path):
+    _exercise_limit_editor(monkeypatch,tmp_path,True)
+
+
+def test_limit_price_short_recovery_and_save(monkeypatch,tmp_path):
+    _exercise_limit_editor(monkeypatch,tmp_path,False)
+
+
+def _exercise_limit_editor(monkeypatch,tmp_path,buy):
+    import copy
+    s,st=_independent_price_fixture(monkeypatch,tmp_path,buy)
+    async def scenario():
+        row,limit=st["row"],st["order"]
+        async def refresh():
+            return await s.refresh_open_order_price({"target":row["price_edit"]["target"]})
+        # Replay the same position without independent ownership. A blank
+        # field still cannot be treated as confirmed absence on legacy trades.
+        old=dict(row)
+        old.pop("exit_link")
+        old.pop("exit_order_id")
+        with pytest.raises(s.HTTPException) as conflict:
+            await s._price_read(old,s._price_credentials(old))
+        assert conflict.value.status_code==409 and "takeProfit" in conflict.value.detail
+        fresh=await refresh()
+        assert fresh["item"]["take_profit"]==limit["price"]
+        assert fresh["item"]["_price_broker"]["takeProfit"]=="0"
+        def body(item,field,value,op,mode="price"):
+            info=item["price_edit"]
+            return dict(target=info["target"],base=dict(info["levels"],unit=info["unit"]),
+                        field=field,value=value,mode=mode,operation_id=op)
+        new="0.769" if buy else "0.7635"
+        request=body(fresh["item"],"take_profit",new,"operation_browser_0001")
+        for mismatch in [dict(orderId="wrong"),dict(orderLinkId="other"),dict(reduceOnly=False),
+                         dict(leavesQty="2"),dict(price="0.7"),dict(positionIdx=1),dict(side=row["side"])]:
+            st["orders"]=[dict(limit,**mismatch)]
+            with pytest.raises(s.HTTPException) as err:
+                await s.amend_open_order(request)
+            assert err.value.status_code==409 and not st["writes"]
+        for missing in [[],[limit,dict(limit)]]:
+            st["orders"]=missing
+            with pytest.raises(s.HTTPException) as err:
+                await refresh()
+            assert err.value.status_code==409
+        st["orders"]=[limit]
+        before=dict(st["raw"])
+        for change in (dict(size="1"),dict(stopLoss="0"),dict(seq="45"),dict(takeProfit="0.771")):
+            st["raw"].update(change)
+            with pytest.raises(s.HTTPException) as blocked:
+                await s.amend_open_order(request)
+            assert blocked.value.status_code==409 and not st["writes"]
+            st["raw"].update(before)
+        confirmed=await s.amend_open_order(request)
+        assert confirmed["status"]=="confirmed",str(confirmed)[:210]
+        assert confirmed["item"]["exit_ready"] and confirmed["item"]["take_profit"]==new
+        assert (await s.amend_open_order(request))["status"]=="confirmed" and len(st["writes"])==1
+        fixture=dict(initial=copy.deepcopy(row),fresh=fresh,request=request,confirmed=confirmed)
+        again=await refresh()
+        assert again["item"]["price_edit"]["levels"]["take_profit"]==new
+        ticks=body(again["item"],"take_profit","35","second_limit_edit_001","ticks")
+        updated=await s.amend_open_order(ticks)
+        assert updated["status"]=="confirmed",str(updated)[:150]
+        assert limit["price"]==("0.77" if buy else "0.763") and not st["raw"]["takeProfit"]
+        old=limit["price"]
+        sl=body(updated["item"],"stop_loss","0.7651" if buy else "0.7699","separate_stop_edit_01")
+        changed=await s.amend_open_order(sl)
+        assert changed["status"]=="confirmed" and changed["item"]["exit_ready"]
+        assert limit["price"]==old and st["raw"]["stopLoss"]==sl["value"]
+        st["mode"]="reject"
+        rejected=await s.amend_open_order(body(changed["item"],"take_profit",new if buy else "0.762","rejected_target_001"))
+        assert rejected["status"]=="rejected" and limit["price"]==old
+        assert len(st["writes"])==4 and st["raw"]["takeProfit"]==""
+        return fixture
+    fixture=asyncio.run(scenario())
+    if buy:
+        _run_recovery_controls(fixture,stop=False)

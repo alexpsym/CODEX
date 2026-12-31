@@ -529,6 +529,19 @@ def snapshot(record, raw, position, *, verify=True):
     return dict(raw,takeProfit=record["target"])
 
 
+def check_limit(record, order):
+    """The exact independent closing order, including any partial execution."""
+    require(order["symbol"] == record["instrument"] and order["orderId"] == record["target_id"]
+            and order["orderLinkId"] == record["limit"] and order["reduceOnly"] is True
+            and order["side"] == ("Sell" if record["side"]=="Buy" else "Buy")
+            and int(order["positionIdx"]) == record["idx"] and order["orderType"] == "Limit"
+            and order["timeInForce"] == "GTC" and order["orderStatus"] in ACTIVE
+            and not number(order.get("triggerPrice") or 0)
+            and number(order["leavesQty"]) == number(record["covered"]) > 0
+            and number(order["price"]) == number(record["target"]),
+            "Limit identity, price or coverage changed")
+
+
 def assert_leg(client, r, position_row, raw):
     require(vars(client.scope)==r["scope"],"Wrong execution profile")
     if not position_row:
@@ -539,14 +552,11 @@ def assert_leg(client, r, position_row, raw):
         return
     pos=position(client,r["instrument"],r["idx"])
     order=lookup(client,r["instrument"],r["limit"])
+    require(order, "Cannot find owned limit")
+    check_limit(r, order)
     require(pos and str(pos["seq"])==r["seq"]==str(raw["seq"]) and pos["side"]==r["side"]
             and number(pos["size"])==number(r["covered"]) and number(pos["stopLoss"])==number(r["stop"])
-            and pos.get("tpslMode")=="Full" and not number(pos.get("takeProfit") or 0)
-            and order and order["orderId"]==r["target_id"] and order["reduceOnly"] is True
-            and int(order["positionIdx"])==r["idx"] and order["orderType"]=="Limit"
-            and order["side"]!=r["side"] and order["orderStatus"] in ACTIVE
-            and number(order["leavesQty"])==number(r["covered"])
-            and number(order["price"])==number(r["target"]),"Exit ownership or coverage changed")
+            and pos.get("tpslMode")=="Full" and not number(pos.get("takeProfit") or 0),"Exit ownership or coverage changed")
 
 
 def rejected_edit(book, key, op):
