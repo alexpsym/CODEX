@@ -20753,8 +20753,11 @@ async def _enrich_bybit_open_position_funding_impl(
     ]
     if not current_positions:
         return warnings
+    for position in current_positions:
+        position.update(funding_paid=None, funding_received=None, net_funding=None)
     now_ms = int(time.time() * 1000)
     lifecycle_starts: Dict[int, int] = {}
+    funding_endpoint = "/v5/execution/list"
     try:
         for category in sorted({str(position.get("category") or "") for position in current_positions}):
             scoped = [position for position in current_positions if str(position.get("category") or "") == category]
@@ -20787,7 +20790,8 @@ async def _enrich_bybit_open_position_funding_impl(
             if job is not None:
                 job.publish_enrichment_progress(positions, warnings)
         if len(lifecycle_starts) != len(current_positions):
-            raise ValueError("Current position lifecycle start could not be established")
+            raise ValueError("Current position lifecycle start could not be established. Funding unavailable; broker exposure is reported separately.")
+        funding_endpoint = "/v5/account/transaction-log"
         transactions = await _fetch_bybit_open_funding_transactions_cached(
             base_url=base_url,
             api_key=api_key,
@@ -20805,7 +20809,7 @@ async def _enrich_bybit_open_position_funding_impl(
                 account=account_context,
                 category="account",
                 source_type="settled funding",
-                endpoint="/v5/account/transaction-log",
+                endpoint=funding_endpoint,
                 settlement_coin="multiple",
                 api_key=api_key,
                 api_secret=api_secret,
@@ -25915,12 +25919,23 @@ def _observe_linear_exit(book, key):
 
 async def _run_linear_exit(book, key, observe):
     try:
-        await asyncio.to_thread(book.reconcile, key, observe=observe)
-        # Dashboard observation is read-only. The next version poll republishes
-        # the ledger against the same sources, including slow in-flight reads.
-        if not observe and any(r["key"]==key and not r.get("handover_at")
-                               and r["status"]!=exits.PENDING for r in book.all()):
-            _invalidate_open_orders_cache()
+        # One setup can pass through repeated readback/retry states. Refresh the
+        # affected leg on actual progress, never restart the entire generation.
+        def step():
+            def current():
+                return next((r for r in book.all() if r["key"] == key), None)
+            before = None if observe else current()
+            book.reconcile(key, observe=observe)
+            if before and not before.get("handover_at"):
+                after = current()
+                if after and any(before.get(k) != after.get(k) for k in ("opened", "target_id", "covered")):
+                    return after
+            return None
+
+        changed = await asyncio.to_thread(step)
+        service = _OPEN_ORDERS_SERVICES.get(asyncio.get_running_loop())
+        if changed and service and service.job and service.job.authoritative:
+            service.job.refresh_exit_leg(changed)
     except Exception:
         BYBIT_LOGGER.exception("Independent exit ledger unavailable. Check broker protection.")
     finally:
@@ -41100,6 +41115,18 @@ class _OpenOrdersJob:
         self.metrics["enrichment_progress_publications"] += 1
         self.publish()
 
+    def refresh_exit_leg(self, record):
+        # Coalesce fills while a read is in flight. Only re-read a source
+        # whose snapshot predates the changed leg, respecting failed backoff.
+        for source in self.sources.values():
+            meta = source["meta"]
+            if (meta["broker"] == "Bybit" and meta["account"] == record["scope"]["mode"]
+                    and meta["category"] == "linear" and meta["source_type"] in {"positions","orders"}
+                    and meta.get("settlement_coin") == ("USDC" if record["instrument"].endswith("USDC") else "USDT")
+                    and source["state"] in {"complete","pending"}):
+                source["exit_refresh"] = True
+        self.poll()
+
     async def ensure_funding(self, account):
         positions = [entry for entry in self.sources.values() if entry["meta"]["broker"] == "Bybit"
                      and entry["meta"]["account"] == account and entry["meta"]["source_type"] == "positions"]
@@ -41149,7 +41176,7 @@ class _OpenOrdersJob:
             elif entry["updated"] is not None and entry["meta"]["source_type"] != "auth preflight":
                 # Snapshot polls never refetch healthy sources every few seconds.
                 age = now - entry["updated"]
-                if age >= _OPEN_ORDERS_SOURCE_REFRESH_SECONDS or (deliberate and age >= 5.0 and not was_pending and not has_failures):
+                if entry.pop("exit_refresh", False) or age >= _OPEN_ORDERS_SOURCE_REFRESH_SECONDS or (deliberate and age >= 5.0 and not was_pending and not has_failures):
                     entry["attempts"] = 0
                     self.launch(entry)
         self.publish()

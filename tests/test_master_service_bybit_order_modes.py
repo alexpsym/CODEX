@@ -925,3 +925,202 @@ for(const item of JSON.parse(fs.readFileSync(0,'utf8'))){
                            str(ROOT/"render/static/open_orders.js")],input=json.dumps(cycles),
                            text=True,capture_output=True,timeout=20)
     assert result.returncode==0,result.stderr
+
+def test_same_slot_market_reentry(tmp_path,monkeypatch):
+    _check_demo_reentry("XRPUSDT",tmp_path,monkeypatch)
+
+
+def test_new_symbol_market_reentry(tmp_path,monkeypatch):
+    _check_demo_reentry("ETHUSDT",tmp_path,monkeypatch)
+
+
+def _check_demo_reentry(replacement,tmp_path,monkeypatch):
+    import json, subprocess, shutil, time
+    from shared import bybit_linear_exits as e
+    s=master_service
+    monkeypatch.setattr(s,"_OPEN_ORDERS_CACHE",{"version":91})
+    monkeypatch.setattr(s,"_OPEN_ORDERS_LAST_GOOD_ITEMS",{})
+    monkeypatch.setattr(s,"_PRICE_TARGETS",{})
+    monkeypatch.setattr(s,"_exit_jobs",{})
+    monkeypatch.setattr(s,"_pepperstone_local_tracker_rows",lambda:[])
+    monkeypatch.setattr(s,"_load_pending_webhooks",lambda:[])
+    monkeypatch.setattr(s,"_trendline_dashboard_rows",lambda rows:rows)
+    monkeypatch.setattr(s,"_load_bounce_traders",lambda:[])
+    monkeypatch.setattr(s,"_lookup_trade_context_for_open_item",lambda *_:None)
+    monkeypatch.setattr(s,"_enrich_open_item_with_trade_context",lambda *_:None)
+    monkeypatch.setattr(s,"_bybit_expiry_for_order",lambda *args,**kwargs:None)
+    scope=e.credential_scope("demo","https://api-demo.bybit.com","dummy","secret","DEMO_EXPLICIT")
+    ledger=e.ExitBook(tmp_path/"verified")
+    monkeypatch.setattr(e,"ExitBook",lambda:ledger)
+    monkeypatch.setattr(e,"scope_for",lambda mode:scope)
+    def intent(symbol,side,link):
+        body=dict(category="linear",symbol=symbol,positionIdx=0,side=side,orderLinkId=link,qty="5",
+                  stopLoss="80" if side=="Buy" else "120",orderType="Market",timeInForce="IOC")
+        return ledger.register(scope,body,"125" if side=="Buy" else "75","1")
+    current=[intent("XRPUSDT","Buy","open-one")]
+    ledger.update(current[0],target_id="first",status=e.READY,covered="5",seq="10",verified=time.time())
+    history=[]
+    async def drive():
+        owner=s._OpenOrdersService()
+        job=s._OpenOrdersJob(owner,[],"demo",91)
+        owner.job=job
+        monkeypatch.setattr(s,"_OPEN_ORDERS_SERVICES",{asyncio.get_running_loop():owner})
+        phase=["initial"]
+        async def positions(**kw):
+            if phase[0]=="flat":return [],[]
+            if phase[0]=="failure":return [],[dict(message="Temporary timeout",transient=True)]
+            old=phase[0]=="initial"
+            return [dict(symbol="XRPUSDT" if old else replacement,positionIdx=0,positionId="slot",
+                         side="Buy" if old else "Sell",size="5",avgPrice="100",markPrice="100",takeProfit="0",
+                         stopLoss="80" if old else "120",createdTime="1",openTime="10" if old else "20",
+                         seq="10" if old else "20",updatedTime="21",positionStatus="Normal",tpslMode="Full")],[]
+        async def orders(**kw):
+            if phase[0] in {"flat","fill"}:return [],[]
+            old=phase[0]=="initial"
+            return [dict(symbol="XRPUSDT" if old else replacement,positionIdx=0,orderId="first" if old else "second",
+                         side="Sell" if old else "Buy",qty="5",leavesQty="5",price="125" if old else "75",
+                         timeInForce="GTC",orderStatus="New",orderType="Limit",reduceOnly=True,createdTime="23")],[]
+        async def yes(**kwargs):return True
+        async def incomplete(*args,**kwargs):return []
+        monkeypatch.setattr(s,"_fetch_bybit_positions_for_category",positions)
+        monkeypatch.setattr(s,"_fetch_bybit_orders_for_category",orders)
+        monkeypatch.setattr(s,"_confirm_bybit_position_still_open",yes)
+        monkeypatch.setattr(s,"_fetch_bybit_current_position_executions",incomplete)
+        creds=dict(base_url=scope.environment,api_key="dummy",api_secret="secret")
+        async def read(kind):
+            return await s._collect_bybit_open_items(**creds,account_context="demo",skip_auth=True,enrich_funding=False,
+                position_categories=["linear"] if kind=="positions" else [],
+                order_categories=["linear"] if kind=="orders" else [])
+        def add(kind):
+            return job.add(kind,dict(broker="Bybit",account="demo",category="linear",settlement_coin="USDT",
+                           source_type=kind,endpoint="/v5/position/list"),lambda:read(kind),config=creds)
+        pos=add("positions")
+        target=add("orders")
+        async def capture(state):
+            phase[0]=state
+            if state!="initial":
+                job.launch(pos)
+                job.launch(target)
+            for _ in range(100):
+                if not job.pending:
+                    break
+                await asyncio.sleep(.01)
+            assert not job.pending, state
+            job.publish()
+            view=job.payload
+            history.append(view["items"])
+            if state=="flat":
+                assert not view["items"]
+                return
+            trade,=[r for r in view["items"] if r["type"]=="Position"]
+            assert trade["exit_ready"] == (state not in {"fill","failure"}),trade.get("exit_status")
+            assert trade["net_funding"] is None
+            if state=="new":
+                assert trade["exit_link"]=="market-two" and trade["instrument"]==replacement
+                assert any("lifecycle" in str(x) for x in view["warnings"])
+        try:
+            await capture("initial")
+            ledger.update(current[0],closed=True)
+            await capture("flat")
+            key=intent(replacement,"Sell","market-two")
+            ledger.update(key,status=e.WAIT,verified=time.time())
+            await capture("fill")
+            assert not history[-1][0]["exit_ready"]
+            # Simulate a newer authoritative source run winning a delayed close result.
+            stale_run=pos["run"]
+            prior=pos["reader"]
+            delay=asyncio.Event()
+            async def late_empty():
+                await delay.wait()
+                return {"items":[]}
+            pos["reader"]=late_empty
+            lag=asyncio.create_task(job.run_source(pos,stale_run))
+            await asyncio.sleep(0)
+            pos["reader"]=prior
+            ledger.update(key,target_id="second",status=e.READY,seq="20",covered="5",verified=time.time())
+            await capture("new")
+            delay.set()
+            await lag
+            job.publish()
+            assert any(row["type"]=="Position" and row["exit_ready"] for row in job.payload["items"])
+            await capture("new")
+            n=pos["run"]
+            job.refresh_exit_leg(ledger.all()[0])
+            job.refresh_exit_leg(ledger.all()[0])
+            assert pos["run"]==n+1 and target["run"]>1
+            for _ in range(100):
+                if not job.pending:
+                    break
+                await asyncio.sleep(.01)
+            assert not job.pending
+            job.poll()
+            for _ in range(100):
+                if not job.pending:
+                    break
+                await asyncio.sleep(.01)
+            assert not job.pending and pos["run"]==n+2
+            await capture("failure")
+            await capture("new")
+            ledger.update(key,closed=True)
+            await capture("flat")
+        finally:
+            await owner.close()
+    asyncio.run(drive())
+    harness=r"""
+const fs=require('fs'),assert=require('assert');
+class Element {
+  constructor(tag=''){this.tag=tag;this.children=[];this.parentNode=null;this.style={};this._text='';this.dataset={};this.handlers={};}
+  set textContent(v){this.innerHTML='';this._text=String(v);}
+  get textContent(){return this._text+this.children.map(c=>c.textContent).join('');}
+  set innerHTML(v){this.children.forEach(c=>c.parentNode=null);this.children=[];this._text=String(v);}
+  appendChild(c){this.insertBefore(c,null);return c;}
+  insertBefore(c,b){if(c===b)return;if(c.parentNode)c.remove();const i=b?this.children.indexOf(b):this.children.length;this.children.splice(i,0,c);c.parentNode=this;}
+  remove(){if(this.parentNode){const p=this.parentNode;p.children.splice(p.children.indexOf(this),1);this.parentNode=null;}}
+  addEventListener(e,f){this.handlers[e]=f;} setAttribute(k,v){this[k]=v;} querySelector(){return null;}
+}
+const tbody=new Element('tbody'),table=new Element('table');table.querySelector=()=>tbody;
+const elements={'open-orders-table':table};for(const id of ['open-orders-status','open-orders-empty','refresh-btn','open-orders-errors','open-orders-warnings'])elements[id]=new Element();
+global.window={__OPEN_ORDERS_TESTING__:true,addEventListener(){}};
+global.document={hidden:false,getElementById:id=>elements[id]||null,createElement:t=>new Element(t),addEventListener(){}};
+global.BroadcastChannel=undefined;global.setInterval=()=>1;global.clearInterval=()=>{};
+global.fetch=()=>new Promise(()=>{});
+let expiry;
+global.setTimeout=(cb,ms)=>{if(ms<=15000)expiry=cb;return 1;};
+
+const code=fs.readFileSync(process.argv[1],'utf8');
+eval(code.replace('={render,rowKey,','={postClose,render,rowKey,'));
+const hooks=window.__openOrdersTestHooks;
+const frames=JSON.parse(fs.readFileSync(0,'utf8'));
+const fakeResult=data=>({ok:true,text:async()=>JSON.stringify(data)});
+let actions=0,verified=0;
+global.fetch=async url=>{
+ if(url.endsWith('/close')){actions++;return fakeResult({ok:true});}
+ if(url.endsWith('/verify-action')){verified++;return fakeResult({verified:true});}
+ return new Promise(()=>{});
+};
+(async()=>{
+ const old=frames[0].find(item=>item.type==='Position');
+ hooks.render(frames[0],[],[]);
+ assert(tbody.textContent.includes(old.exit_status));
+ await hooks.postClose(old,new Element('button'));
+ expiry();
+ await new Promise(resolve=>setImmediate(resolve));
+ for(const items of frames.slice(1)){
+   hooks.render(items,[],[]);
+   assert.strictEqual(tbody.children.length,items.length);
+   const trade=items.find(item=>item.type==='Position');
+   if(!trade){assert.strictEqual(tbody.children.length,0);continue;}
+   assert(tbody.textContent.includes(trade.instrument));
+   assert(tbody.textContent.includes(trade.stop_loss));
+   assert(!tbody.textContent.includes('0.7658'));
+   assert.strictEqual(tbody.textContent.includes(old.exit_status),trade.exit_ready);
+ }
+ assert.strictEqual(actions,1);
+ assert.strictEqual(verified,1);
+ assert(tbody.children.length===0);
+})().catch(error=>{console.error(error);process.exitCode=1;});
+"""
+    result=subprocess.run([shutil.which("node") or r"C:\Program Files\nodejs\node.exe","-e",harness,
+                           str(ROOT/"render/static/open_orders.js")],input=json.dumps(history),
+                           text=True,capture_output=True,timeout=15)
+    assert result.returncode==0,result.stderr

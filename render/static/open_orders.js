@@ -146,7 +146,7 @@
         const payload = await fetch('/api/open-orders/verify-action', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({ ...row, action: state.action, close_response: state.response })});
         const text = await payload.text(); const data = text ? JSON.parse(text) : {};
         if (!payload.ok) throw new Error(parseApiError(data, payload));
-        if (data.verified) { state.verifyStatus='verified'; state.message = `${state.action === 'close' ? 'Close':'Cancel'} verified.`; setBadge(state.message); refresh().catch((err)=>setBadge(`Verified; refresh failed: ${safeDiagnostic(err?.message||err,'request failed without diagnostic details')}`)); return; }
+        if (data.verified) { if(pendingManualActions.get(key)===state)pendingManualActions.delete(key); state.verifyStatus='verified'; state.message = `${state.action === 'close' ? 'Close':'Cancel'} verified.`; setBadge(state.message); refresh().catch((err)=>setBadge(`Verified; refresh failed: ${safeDiagnostic(err?.message||err,'request failed without diagnostic details')}`)); return; }
         if (data.still_open && i === VERIFY_SCHEDULE_MS.length - 1) { pendingManualActions.delete(key); setBadge(`${state.action === 'close' ? 'Close':'Cancel'} submitted but still appears open after verification.`); refresh().catch(()=>{}); return; }
       } catch (err) {
         pendingManualActions.delete(key); setBadge(`Verification failed; refresh required: ${safeDiagnostic(err?.message||err,'request failed without diagnostic details')}`); refresh().catch(()=>{}); return;
@@ -189,8 +189,15 @@
       const state = pendingManualActions.get(key); if (state) { state.verifyStatus = 'accepted_verifying'; state.message = `${action === 'close' ? 'Close' : 'Cancel'} submitted. Verifying...`; state.response = data; }
       setBadge(`${action === 'close' ? 'Close' : 'Cancel'} submitted. Verifying...`);
       broadcastStateChange({action,broker:row.broker,account:row.account,category:row.category,symbol:row.instrument,order_id:row.id});
-      render((window.__openOrdersItems || []).filter((it)=>brokerObjectKey(it)!==key), window.__openOrdersErrors || [], window.__openOrdersWarnings || []);
-      verifyManualAction(row, key);
+      const current=window.__openOrdersItems || [];
+      render(row.broker==='Bybit'?current:current.filter(it=>brokerObjectKey(it)!==key), window.__openOrdersErrors || [], window.__openOrdersWarnings || []);
+      verifyManualAction(row, key).finally(()=>{
+        if(state && pendingManualActions.get(key)===state){
+          pendingManualActions.delete(key);
+          setBadge('Verification incomplete; refresh broker state before another action.');
+          refresh().catch(()=>{});
+        }
+      });
     } catch (err) {
       pendingManualActions.delete(key); btn.disabled = false; btn.textContent = prev; setBadge(safeDiagnostic(err?.message||err,'Action failed'));
     }
@@ -301,7 +308,10 @@
   Object.assign(classificationOptions,{target_mode:['','rr','ticks'],risk_mode:['','percent','fixed_aud','fixed_qty']});
   const timeframeLabels = {'1m':'1MIN','5m':'5MIN','15m':'15MIN','30m':'30MIN','1h':'1H','4h':'4H','1d':'1D','1w':'1W','1mo':'1MO'};
   const classificationRows = new Map();
-  const classificationKey = item => item.display_id && item.trendline_plan_id ? rowKey(item) : rowKey(item)+'|'+(item.price_edit?.target||'')+'|'+(item.classification_target||'unlinked');
+  const classificationKey = item => {
+    const key=item.display_id && item.trendline_plan_id ? rowKey(item) : rowKey(item)+'|'+(item.price_edit?.target||'')+'|'+(item.classification_target||'unlinked');
+    return item.exit_link ? key+'|entry:'+item.exit_link : key;
+  };
   const priceColumns={29:'entry',31:'stop_loss',32:'take_profit'};
   const priceLabels={entry:'Entry / Order',stop_loss:'Stop Loss',take_profit:'Take Profit'};
   const priceStorage='ltt-open-order-amendments-v1';
@@ -688,7 +698,9 @@
     for(const entry of classificationRows.values())entry.present=false;
     const desired=[];
     for(let item of items){
-      if(pendingManualActions.has(brokerObjectKey(item)))continue;
+      // A Bybit position slot is reusable. The action lock disables its button,
+      // but must never hide authoritative inventory (including a subsequent fill).
+      if(item.broker!=='Bybit' && pendingManualActions.has(brokerObjectKey(item)))continue;
       const key=classificationKey(item);let entry=classificationRows.get(key);
       if(!entry){const tr=document.createElement('tr');entry={key,tr,item,present:true,cells:new Map(),prices:new Map(),saving:null};classificationRows.set(key,entry);
         rowValues(item).forEach((_,i)=>{const td=document.createElement('td');tr.appendChild(td);const field=columnField(item,i);if(field){
