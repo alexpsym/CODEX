@@ -389,6 +389,8 @@ class ExitBook:
                 r.pop("sl_read",None)
                 r.pop("readback",None)
                 r.pop("editing",None)
+                # Preserve this native exit identity for closed-PnL imports.
+                r["stop_id"] = native[0].get("orderId")
                 r.update(out=exact(executed),writes=0,attempts=0,covered=exact(net),seq=str(pos["seq"]))
                 r.setdefault("confirmed_at",self.clock())
                 if final:

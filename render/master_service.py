@@ -7940,6 +7940,11 @@ def _preserve_workbook_manual_fields(
     current: Dict[str, object], workbook_row: Dict[str, object]
 ) -> Dict[str, object]:
     merged = dict(current)
+    if current.get("source") == "bybit_execution_history_grouped":
+        # Re-import must not replace authored levels with the entry plan.
+        for field in ("stop_loss", "take_profit"):
+            if workbook_row.get(field) not in (None, ""):
+                merged[field] = workbook_row[field]
     for field in _JOURNAL_WORKBOOK_MANUAL_PRESERVE_FIELDS:
         if field not in workbook_row:
             continue
@@ -11518,8 +11523,28 @@ def _group_bybit_execution_history_rows_into_completed_trades(records: List[Dict
         "bybit_commission_includes_funding": True,
         "bybit_commission_funding_sign_convention": "CSV Fees Paid: positive cost, negative credit",
     }
+    _attach_bybit_journal_protection(trades, mode)
     trades = [project_commission_cashflow(row) for row in trades]
     return trades, unmatched, diag
+
+def _attach_bybit_journal_protection(rows, mode):
+    from shared import bybit_journal_protection as protection
+
+    if not rows:
+        return
+    evidence = _bybit_journal_evidence(mode)
+    for row in rows:
+        protection.resolve(row, mode, **evidence, bounce=_bounce_context_for_journal(row))
+
+
+def _bybit_journal_evidence(mode):
+    from shared import bybit_journal_protection as protection
+
+    return dict(history=protection.exit_history(exits.DATABASE) if APP_PROFILE == "local" else [],
+                amendments=list(_price_operations().values()) if APP_PROFILE == "local" else [],
+                cache=load_bybit_demo_tpsl_cache(path=TRADING_JOURNAL_STATE_PATH) if mode == "demo" else {},
+                contexts=_load_trade_contexts())
+
 
 def _parse_bybit_trade_history_csv_with_diagnostics(path: Path, account_mode: str='demo') -> Tuple[List[Dict[str, object]], List[str], Dict[str, object]]:
     df = pd.read_csv(path, encoding='utf-8-sig')
@@ -24444,6 +24469,7 @@ async def _price_reconcile(operation):
             updated.update(stop_loss=raw["stopLoss"], take_profit=raw["takeProfit"])
             updated["entry_price" if row["type"] == "Position" else "order_price"] = levels["entry"]
             operation["item"] = _enrich_price_edit(updated)
+            operation["confirmed_ns"] = time.time_ns()
             operation["status"] = "confirmed"
         else:
             operation["message"] = "Awaiting broker evidence; requested value retained"
@@ -28442,28 +28468,8 @@ def _resolve_bybit_tpsl(
     if source:
         return stop_loss, take_profit, source, debug
 
-    symbol = str(entry.get("symbol") or "").strip().upper()
-    side = str(entry.get("side") or "").strip().lower()
-    expected_child_side = "sell" if side in {"buy", "long"} else "buy"
-    close_ms = int(_to_float(entry.get("updatedTime")) or 0)
-    heuristic_matches: List[Dict[str, object]] = []
-    for candidate in fallback_candidates:
-        if str(candidate.get("symbol") or "").strip().upper() != symbol:
-            continue
-        candidate_side = str(candidate.get("side") or "").strip().lower()
-        if expected_child_side and candidate_side and candidate_side != expected_child_side:
-            continue
-        if not _is_tpsl_order(candidate):
-            continue
-        ts = int(_to_float(candidate.get("createdTime")) or _to_float(candidate.get("updatedTime")) or 0)
-        if close_ms and ts and abs(ts - close_ms) > 30 * 60 * 1000:
-            continue
-        heuristic_matches.append(candidate)
-    debug["heuristic_match_count"] = len(heuristic_matches)
-    stop_loss, take_profit, source = _extract_from_children(heuristic_matches, "heuristic_fallback")
-    if source:
-        return stop_loss, take_profit, source, debug
-
+    # Nearby child orders can belong to a later position on the same leg.
+    debug["heuristic_match_count"] = 0
     if isinstance(cache_entry, dict):
         stop_loss = _parse_bybit_price_level(cache_entry.get("stop_loss"))
         take_profit = _parse_bybit_price_level(cache_entry.get("take_profit"))
@@ -28536,9 +28542,16 @@ def _normalize_bybit_closed_pnl_row(
     vwap = str(ctx.get("vwap") or "").strip() if isinstance(ctx, dict) else ""
     aths_atls = str(ctx.get("aths_atls") or "").strip() if isinstance(ctx, dict) else ""
     round_number = str(ctx.get("round_number") or "").strip() if isinstance(ctx, dict) else ""
-    fallback_attempted = isinstance(ctx, dict)
-    fallback_stop_loss = _to_float(ctx.get("stop_loss")) if isinstance(ctx, dict) else None
-    fallback_take_profit = _to_float(ctx.get("take_profit")) if isinstance(ctx, dict) else None
+    # A market-window classification is not protection evidence.
+    fallback_attempted = isinstance(ctx, dict) and (
+        ctx.get("order_id") == order_id and bool(order_id)
+        or bool(ctx.get("order_link_id")) and ctx["order_link_id"] in
+        (raw_refs.get("parentOrderLinkId"), raw_refs.get("orderLinkId"))
+    ) and (str(ctx.get("account")).lower() == mode and ctx.get("instrument") == symbol
+           and str(ctx.get("broker")).lower() == "bybit"
+           and _normalize_side_for_comparison(ctx.get("side")) == _normalize_side_for_comparison(side_value))
+    fallback_stop_loss = _to_float(ctx.get("stop_loss")) if fallback_attempted else None
+    fallback_take_profit = _to_float(ctx.get("take_profit")) if fallback_attempted else None
     if stop_loss is None and fallback_stop_loss is not None:
         stop_loss = fallback_stop_loss
     if take_profit is None and fallback_take_profit is not None:
@@ -28596,8 +28609,8 @@ def _normalize_bybit_closed_pnl_row(
                 "aths_atls": aths_atls,
                 "round_number": round_number,
                 "open_time": resolved_open_time,
-                "stop_loss": stop_loss if stop_loss is not None else ctx.get("stop_loss"),
-                "take_profit": take_profit if take_profit is not None else ctx.get("take_profit"),
+                "stop_loss": stop_loss,
+                "take_profit": take_profit,
                 "status": "CLOSED",
             }
         )
@@ -28777,6 +28790,10 @@ def _backfill_trade_row_context_fields(row: Dict[str, object]) -> Dict[str, obje
             metrics["timeframe"] = timeframe
             patched["metrics"] = metrics
 
+    # Import already resolved protection from the opening. Classification can
+    # also match a closing execution or a time window, neither owns prices.
+    if source_text in {"bybit", "bybit_execution_history_grouped"}:
+        ctx = dict(ctx, stop_loss=None, take_profit=None)
     if patched.get("stop_loss") in (None, "") and ctx.get("stop_loss") not in (None, ""):
         patched["stop_loss"] = _to_float(ctx.get("stop_loss")) if _to_float(ctx.get("stop_loss")) is not None else ctx.get("stop_loss")
     if patched.get("take_profit") in (None, "") and ctx.get("take_profit") not in (None, ""):
@@ -29274,7 +29291,6 @@ async def _sync_bybit_closed_pnl_window(
     orders_by_id: Dict[str, List[Dict[str, object]]] = defaultdict(list)
     orders_by_link_id: Dict[str, List[Dict[str, object]]] = defaultdict(list)
     orders_by_parent_link_id: Dict[str, List[Dict[str, object]]] = defaultdict(list)
-    fallback_order_buckets: Dict[str, List[Dict[str, object]]] = defaultdict(list)
 
     def _register_order(item: Dict[str, object]) -> None:
         if not isinstance(item, dict):
@@ -29282,30 +29298,12 @@ async def _sync_bybit_closed_pnl_window(
         order_id = str(item.get("orderId") or "").strip()
         order_link_id = str(item.get("orderLinkId") or "").strip()
         parent_link_id = str(item.get("parentOrderLinkId") or "").strip()
-        symbol = str(item.get("symbol") or "").strip().upper()
-        side = str(item.get("side") or "").strip().lower()
-        bucket_ts = int(_to_float(item.get("createdTime")) or _to_float(item.get("updatedTime")) or 0)
-        bucket = str(bucket_ts // 60000) if bucket_ts else "na"
-        stop_order_type = str(item.get("stopOrderType") or "").strip().lower()
-        key = f"{symbol}|{side}|{bucket}|{stop_order_type}"
-        fallback_order_buckets[key].append(item)
         if order_id:
             orders_by_id[order_id].append(item)
         if order_link_id:
             orders_by_link_id[order_link_id].append(item)
         if parent_link_id:
             orders_by_parent_link_id[parent_link_id].append(item)
-
-    def _candidate_buckets(symbol: str, opposite_side: str, close_ms: int) -> List[Dict[str, object]]:
-        symbol_norm = str(symbol or "").strip().upper()
-        bucket = str(close_ms // 60000) if close_ms else "na"
-        results: List[Dict[str, object]] = []
-        for bucket_key in {bucket, str(int(bucket) - 1) if bucket.isdigit() else bucket, str(int(bucket) + 1) if bucket.isdigit() else bucket}:
-            prefix = f"{symbol_norm}|{opposite_side}|{bucket_key}|"
-            for key, values in fallback_order_buckets.items():
-                if key.startswith(prefix):
-                    results.extend(values)
-        return results
 
     for settle_coin in ("USDT", "USDC"):
         for order_filter in (None, "StopOrder", "BidirectionalTpslOrder"):
@@ -29402,7 +29400,9 @@ async def _sync_bybit_closed_pnl_window(
 
     rows: List[Dict[str, object]] = []
     dropped_invalid_rows: List[Dict[str, object]] = []
-    tpsl_cache = load_bybit_demo_tpsl_cache() if mode == "demo" else {}
+    from shared import bybit_journal_protection as protection
+    evidence = _bybit_journal_evidence(mode)
+    tpsl_cache = evidence["cache"]
     pending_context = []
     saved_by_execution = defaultdict(list)
     for saved in _get_trading_journal_rows():
@@ -29441,13 +29441,6 @@ async def _sync_bybit_closed_pnl_window(
                     or order_link_id
                 ).strip()
                 linked_orders = orders_by_parent_link_id.get(parent_link_id, [])
-                entry_side = str(entry.get("side") or "").strip().lower()
-                opposite_side = "sell" if entry_side in {"buy", "long"} else "buy"
-                fallback_candidates = _candidate_buckets(
-                    str(entry.get("symbol") or ""),
-                    opposite_side,
-                    updated_ms,
-                )
                 cache_entry: Optional[Dict[str, object]] = None
                 cache_match_type = "none"
                 if mode == "demo":
@@ -29461,6 +29454,9 @@ async def _sync_bybit_closed_pnl_window(
                         open_time_ms=int(_to_float(entry.get("createdTime")) or 0) or None,
                         close_time_ms=updated_ms or None,
                     )
+                if cache_match_type == "symbol_side_time" or (cache_entry and (
+                        cache_entry.get("symbol") != entry.get("symbol") or cache_entry.get("account") != mode)):
+                    cache_entry, cache_match_type = None, "none"
                 stop_loss, take_profit, tpsl_source_raw, tpsl_debug = _resolve_bybit_tpsl(
                     entry=entry,
                     order_candidates=order_candidates,
@@ -29468,7 +29464,7 @@ async def _sync_bybit_closed_pnl_window(
                     linked_orders=linked_orders,
                     orders_by_link_id=orders_by_link_id,
                     orders_by_parent_link_id=orders_by_parent_link_id,
-                    fallback_candidates=fallback_candidates,
+                    fallback_candidates=[],
                     cache_entry=cache_entry,
                 )
                 tpsl_source = tpsl_source_raw
@@ -29482,6 +29478,30 @@ async def _sync_bybit_closed_pnl_window(
                     stop_loss=stop_loss,
                     take_profit=take_profit,
                 )
+                # A reduce-only order describes the closing side. Resolve the
+                # opening before looking up classification or persisting prices.
+                owner = protection.exit_owner(evidence["history"], mode, entry)
+                if owner:
+                    resolved_side, side_source = owner["side"], "independent_exit"
+                elif (order_match.get("reduceOnly") is True and order_match.get("orderId") == order_id
+                      and order_match.get("side") in ("Buy", "Sell")):
+                    resolved_side = "Buy" if order_match["side"] == "Sell" else "Sell"
+                    side_source = "reduce_only_exit"
+                protection_refs = dict(orderId=order_id, parentOrderLinkId=parent_link_id,
+                                       orderLinkId=order_link_id)
+                opening = dict(source="bybit", broker="bybit", category="linear", account=mode,
+                               symbol=entry.get("symbol"), side=resolved_side or "", raw_refs=protection_refs,
+                               entry_price=entry.get("avgEntryPrice"))
+                # Keep exact native history. Confirmed edits and owned exits
+                # precede older generated request/context values.
+                if not tpsl_source_raw.startswith("cached_request:"):
+                    opening.update(stop_loss=stop_loss, take_profit=take_profit)
+                protection.resolve(opening, mode, **evidence, bounce=_bounce_context_for_journal(opening))
+                sources = protection_refs.get("protection_sources")
+                if sources:
+                    stop_loss = opening.get("stop_loss") or stop_loss
+                    take_profit = opening.get("take_profit") or take_profit
+                    tpsl_source = "+".join(sorted(set(sources.values())))
                 resolved_ctx = _resolve_bybit_closed_pnl_trade_context(
                     account_mode=mode,
                     category="linear",
@@ -29530,6 +29550,7 @@ async def _sync_bybit_closed_pnl_window(
                         "updated_time": _ms_to_iso(max([x for x in order_update_candidates if x > 0])) if any(x > 0 for x in order_update_candidates) else None,
                     },
                     raw_refs_extra={
+                        **protection_refs,
                         "orderLinkId": order_link_id or order_match.get("orderLinkId"),
                         "parentOrderLinkId": order_match.get("parentOrderLinkId"),
                         "tpsl_source": tpsl_source,
@@ -47686,7 +47707,7 @@ def _import_uploaded_trading_journal_file(
                     if row_id in workbook_map:
                         workbook_manual = {
                             key: value for key, value in workbook_map[row_id].items()
-                            if key in _JOURNAL_WORKBOOK_MANUAL_PRESERVE_FIELDS
+                            if key in _JOURNAL_WORKBOOK_MANUAL_PRESERVE_FIELDS | {"stop_loss", "take_profit"}
                             and value not in (None, "")
                         }
                         row = _preserve_workbook_manual_fields(row, workbook_manual)
