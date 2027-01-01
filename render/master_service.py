@@ -3115,6 +3115,8 @@ def _build_trading_journal_view_snapshot(
         _TRADING_JOURNAL_VIEW_CACHE["key"] = "snapshot"
         _TRADING_JOURNAL_VIEW_CACHE["payload"] = safe_result
         APP_LOGGER.info("trading_journal_snapshot_build_done sync_id=%s caller=%s elapsed=%.6fs cached=False mode=master_journal", snapshot_sync_id, snapshot_caller, time.perf_counter() - snapshot_started)
+        if sync_caller == "resync":
+            return dict(safe_result, _stats2_saved=source_balance_seeds)
         return safe_result
     rows = _sanitize_oanda_commission_fields([
         _backfill_trade_row_context_fields(r)
@@ -10398,6 +10400,8 @@ def _build_journal_balance_timelines(
         if not key:
             continue
         source = str(bal.get("balance_source") or bal.get("source") or "excel_account_balance").strip().lower()
+        if source in {"bybit_usdt_wallet", "oanda_current_balance"}:
+            continue  # STATS2 point-in-time display, never a historical seed
         visible_as_of = bal.get("as_of")
         raw_refs = bal.get("raw_refs") if isinstance(bal.get("raw_refs"), dict) else {}
         if not visible_as_of:
@@ -46411,6 +46415,7 @@ def _verify_imported_account_balance_snapshot(
                 "oanda_account_summary",
                 "broker_account_summary",
                 "oanda_broker_summary",
+                "oanda_current_balance",
                 "oanda_transaction_export_balance",
             }
         )
@@ -47449,6 +47454,7 @@ def _import_uploaded_trading_journal_file(
                 workbook_source_preflight,
                 oanda_transaction_export_balance,
                 allow_equivalent_authoritative_balance=True,
+                persisted_oanda_export_balance=_is_oanda_transaction_export_balance(oanda_transaction_export_balance),
             )
             fast_path_noop = (
                 bool(
@@ -47602,6 +47608,52 @@ def _import_uploaded_trading_journal_file(
                     "derived_refresh": derived_refresh,
                 }
 
+            # Duplicate uploads already returned. Query only the imported account.
+            imported_accounts = {str(r.get("account_label") or r.get("account") or "").strip().upper()
+                                 for r in rows}
+            if "BYBIT LIVE" in imported_accounts:
+                imported_accounts.add("BYBIT")
+            if is_bybit_csv:
+                imported_accounts = {"BYBIT DEMO" if mode == "demo" else "BYBIT"}
+            statement_seed = oanda_transaction_export_balance
+            if _is_oanda_transaction_export_balance(statement_seed):
+                imported_accounts.add(_canonical_oanda_account_label(statement_seed))
+            observations, balance_warnings = _refresh_stats2_balances(imported_accounts)
+            observed_labels = set(observations)
+            observations = _match_stats2_accounts(
+                observations, workbook_source_preflight.get("balances"), balance_warnings)
+            inference_warnings.extend(balance_warnings)
+            if _is_oanda_transaction_export_balance(oanda_transaction_export_balance):
+                statement = oanda_transaction_export_balance
+                label = _canonical_oanda_account_label(statement)
+                current = observations.get(label)
+                if current and current["currency"] == statement.get("currency") and (
+                    _parse_iso_datetime(current["as_of"]) >=
+                    (_parse_persisted_oanda_export_balance_timestamp(statement.get("as_of"))
+                     or datetime.max.replace(tzinfo=timezone.utc))
+                ):
+                    # The statement still supplies each historic Balance After.
+                    # Carry the newer observation through recovery and verification too.
+                    oanda_transaction_export_balance = current
+                else:
+                    observations.pop(label, None)
+                    previous = [b for b in _snapshot_balance_items(workbook_source_preflight)
+                                if _canonical_oanda_account_label(b) == label]
+                    if len(previous) == 1:
+                        prior = previous[0]
+                        saved_at = _parse_persisted_oanda_export_balance_timestamp(
+                            prior.get("timeline_as_of") or prior.get("as_of"))
+                        reported_at = _parse_persisted_oanda_export_balance_timestamp(statement.get("as_of"))
+                        # Never remove a verified account binding by falling back
+                        # to an anonymous export after a rejected broker read.
+                        identity = prior.get("account_identity")
+                        mismatch = (label in observed_labels and not current) or (
+                            identity and identity != statement.get("account_identity"))
+                        if mismatch or (saved_at and (not reported_at or saved_at > reported_at)
+                                        and prior.get("balance") is not None):
+                            oanda_transaction_export_balance = None
+                            inference_warnings.append(f"{label} saved balance retained. "
+                                                      "Statement identity or date did not supersede it.")
             if workbook_had_original:
                 workbook_backup_bytes = workbook_path.read_bytes()
             should_hydrate = False
@@ -47839,8 +47891,8 @@ def _import_uploaded_trading_journal_file(
             for item in [
                 *previous_pending_balances,
                 *(
-                    [oanda_transaction_export_balance]
-                    if isinstance(oanda_transaction_export_balance, dict)
+                    [statement_seed]
+                    if isinstance(statement_seed, dict)
                     else []
                 ),
             ]:
@@ -48242,7 +48294,7 @@ def _import_uploaded_trading_journal_file(
                             "Affected Trade Log rows and the Oanda account balance were saved; derived workbook refresh queued."
                             if incremental_affected_row_ids
                             else "The Oanda account balance was saved; derived workbook refresh queued."
-                        ),
+                        ) + (" " + " ".join(balance_warnings) if balance_warnings else ""),
                         "uploaded_name": name,
                         "file_type": suffix,
                         "rows_parsed": len(rows),
@@ -48293,6 +48345,16 @@ def _import_uploaded_trading_journal_file(
             manual_import_snapshot = _build_manual_import_authoritative_snapshot(
                 persist_sqlite=False
             )
+            manual_import_snapshot = dict(manual_import_snapshot, _stats2_observations=observations)
+            if observations:
+                if (oanda_transaction_export_balance or {}).get("source") == "oanda_current_balance":
+                    current = oanda_transaction_export_balance
+                    manual_import_snapshot["balances"] = [
+                        b for b in _snapshot_balance_items(manual_import_snapshot)
+                        if _canonical_oanda_account_label(b) != current["label"]
+                    ] + [current]
+            if oanda_transaction_export_balance:
+                manual_import_snapshot["_stats2_statement"] = oanda_transaction_export_balance
             pending_balance_verification = _verify_imported_account_balance_snapshot(
                 manual_import_snapshot,
                 oanda_transaction_export_balance,
@@ -48380,7 +48442,7 @@ def _import_uploaded_trading_journal_file(
                     oanda_transaction_export_balance,
                     persisted_oanda_export_balance=_is_oanda_transaction_export_balance(
                         oanda_transaction_export_balance
-                    ),
+                    ) or oanda_transaction_export_balance.get("source") == "oanda_current_balance",
                     persisted_pepperstone_statement_balance=(
                         _is_pepperstone_mt5_statement_balance(
                             oanda_transaction_export_balance
@@ -48647,6 +48709,8 @@ def _import_uploaded_trading_journal_file(
             fast_verification = (sync_result or {}).get("fast_verification") or {}
             calendar_exclusions = (fast_verification.get("diagnostics") or {}).get("calendar_missing_open_time_row_ids")
         result["warnings"].extend(_calendar_open_time_warnings(calendar_exclusions))
+        if balance_warnings:
+            result["message"] += " " + " ".join(balance_warnings)
         if (sync_result or {}).get("deferred_live_months"):
             months = ", ".join(sync_result["deferred_live_months"])
             result["warnings"].append(f"Bybit Live monthly P&L still needs verification for {months}. Demo import is complete.")
@@ -49215,6 +49279,106 @@ async def open_master_journal_file() -> JSONResponse:
     return JSONResponse({"ok": True, "master_journal_path": str(path.resolve()), "open_polish": polish})
 
 
+
+
+# These are point-in-time STATS2 observations. Never use a present-day wallet
+# to infer the balance of a historical fill or to reconstruct its P/L.
+_STATS2_BROKERS = {
+    "BYBIT": ("live", "https://api.bybit.com"),
+    "BYBIT DEMO": ("demo", "https://api-demo.bybit.com"),
+    "OANDA LIVE": ("live", "https://api-fxtrade.oanda.com"),
+    "OANDA DEMO": ("demo", "https://api-fxpractice.oanda.com"),
+}
+
+
+async def _read_stats2_balance(label):
+    mode, host = _STATS2_BROKERS[label]
+    if label.startswith("BYBIT"):
+        resolved, key, secret, base, _ = resolve_bybit_credentials_for(mode)
+        if resolved != mode or base.rstrip("/") != host or not key or not secret:
+            raise ValueError("Bybit account configuration mismatch")
+        payload = await _bybit_signed_get(
+            base_url=host, api_key=key, api_secret=secret,
+            path="/v5/account/wallet-balance", params={"accountType": "UNIFIED", "coin": "USDT"},
+            timeout_s=5.0, connect_s=2.0, read_s=5.0,
+        )
+        wallet, = payload["result"]["list"]
+        if wallet["accountType"] != "UNIFIED":
+            raise ValueError("Unexpected wallet type")
+        coin, = [c for c in wallet["coin"] if c["coin"] == "USDT"]
+        value, currency = coin["walletBalance"], "USDT"
+        source, identity = "bybit_usdt_wallet", key
+    else:
+        config = _get_oanda_config(mode)
+        identity = config["account_id"]
+        if config["mode"] != mode or config["base_url"] != host or not identity:
+            raise ValueError("OANDA account configuration mismatch")
+        payload = await _fetch_oanda_json(
+            base_url=host, account_id=identity, api_key=config["token"],
+            endpoint="/accounts/{account_id}/summary", mode=mode, timeout_s=3.0,
+        )
+        account = payload["account"]
+        if account["id"] != identity:
+            raise ValueError("OANDA returned a different account")
+        value, currency = account["balance"], account["currency"]
+        source = "oanda_current_balance"
+    amount = float(Decimal(str(value)))
+    if not math.isfinite(amount) or not currency:
+        raise ValueError("Incomplete broker balance")
+    return dict(account=label, label=label, account_label=label, account_mode=mode,
+                balance=amount, currency=currency, source=source, balance_source=source,
+                account_identity=hashlib.sha256((host + "/" + identity).encode()).hexdigest()[:20],
+                as_of=_utc_now_iso())
+
+
+def _refresh_stats2_balances(labels):
+    """Called in the synchronous journal worker, once per operation, never on page reads."""
+    async def collect():
+        async def observe(label):
+            try:
+                return await asyncio.wait_for(_read_stats2_balance(label), timeout=12)
+            except Exception as exc:
+                APP_LOGGER.warning("STATS2 balance unavailable account=%s reason=%s",
+                                   label, type(exc).__name__)
+                return None
+
+        return await asyncio.gather(*(observe(label) for label in requested))
+
+    requested = sorted(set(labels).intersection(_STATS2_BROKERS))
+    if not requested:
+        return {}, []
+    results = asyncio.run(collect())
+    balances = {label: row for label, row in zip(requested, results) if row is not None}
+    warnings = [f"{label} current balance unavailable. Check the last recorded balance."
+                for label in requested if label not in balances]
+    return balances, warnings
+
+
+def _match_stats2_accounts(observations, saved, warnings):
+    """Check against the same saved rows that supplied the journal snapshot."""
+    if saved is None:
+        return observations
+    accepted = {}
+    for label, item in observations.items():
+        aliases = {"BYBIT", "BYBIT LIVE"} if label == "BYBIT" else {label}
+        matches = [b for b in saved if str(b.get("account_label") or b.get("account") or
+                                            b.get("label") or "").strip().upper() in aliases]
+        if not matches:
+            continue
+        prior = matches[0]
+        if (len(matches) != 1 or prior.get("currency") != item["currency"]
+                or prior.get("account_identity") not in (None, "", item["account_identity"])):
+            warnings.append(f"{label} balance retained. Check account identity and currency.")
+            continue
+        accepted[label] = item
+    return accepted
+
+
+def _stats2_resync_result(result, warnings):
+    if warnings:
+        result["warnings"] = [*(result.get("warnings") or []), *warnings]
+        result["message"] = " ".join([str(result.get("message") or ""), *warnings]).strip()
+    return result
 
 
 def _expected_dashboard_balance_map(snapshot: Optional[Dict[str, object]]) -> Dict[str, Dict[str, object]]:
@@ -49902,7 +50066,11 @@ def _run_trading_journal_resync(*, force_full: bool = False, max_seconds: float 
 
         APP_LOGGER.info("master_journal_workbook_sync_start sync_id=%s caller=resync path=%s prebuilt_snapshot=True reserved_before_snapshot=True", request_id, path)
 
+        t0 = time.perf_counter()
+        observations, balance_warnings = _refresh_stats2_balances(_STATS2_BROKERS)
+        timings["broker_balances"] = round(time.perf_counter() - t0, 6)
         fingerprint = _resync_source_fingerprint(path)
+        balance_only_hash = None
         fast_snapshot, fast_path_reason, fast_path_diagnostics = (None, "explicit_full_resync", {}) if force_full else _resync_fast_path_snapshot(path, fingerprint)
         if isinstance(fast_snapshot, dict) and os.name == "nt" and APP_PROFILE == "local":
             from tools.master_journal_workbook import _forex_test_reconciliation_due
@@ -49910,6 +50078,8 @@ def _run_trading_journal_resync(*, force_full: bool = False, max_seconds: float 
                 fast_snapshot, fast_path_reason = None, "forex_test_reconciliation_due"
         if isinstance(fast_snapshot, dict):
             t0 = time.perf_counter()
+            # The workbook fingerprint cannot detect a deposit or funding payment.
+            fast_snapshot = dict(fast_snapshot, _stats2_observations=observations)
             verification = _fast_verify_trading_journal_workbook(path, expected_snapshot=fast_snapshot, preservation_source=path)
             timings["fast_verification"] = round(time.perf_counter() - t0, 6)
             timings["total"] = round(time.perf_counter() - started, 6)
@@ -49932,13 +50102,19 @@ def _run_trading_journal_resync(*, force_full: bool = False, max_seconds: float 
                     "fast_verification": verification,
                     "status_code": 200,
                 }
-                return payload
+                return _stats2_resync_result(payload, balance_warnings)
             APP_LOGGER.warning("trading_journal_resync_fast_verify_failed request_id=%s reason=%s error=%s", request_id, fast_path_reason, verification.get("error"))
+            if verification.get("error") == "stats2_balance_changed" and _resync_source_fingerprint(path) == fingerprint:
+                balance_only_hash = hashlib.sha256(path.read_bytes()).hexdigest()
         else:
             APP_LOGGER.info("trading_journal_resync_fast_path_not_used request_id=%s reason=%s diagnostics=%s", request_id, fast_path_reason, fast_path_diagnostics)
 
         t0 = time.perf_counter()
         snapshot = _build_trading_journal_view_snapshot(force=True, skip_external_balances=True, skip_live_account_refresh=True, sync_id=request_id, sync_caller="resync") or {}
+        observations = _match_stats2_accounts(observations, snapshot.get("_stats2_saved"), balance_warnings)
+        snapshot = dict(snapshot, _stats2_observations=observations)
+        if balance_only_hash:
+            snapshot["_stats2_only_hash"] = balance_only_hash
         timings["snapshot_build"] = round(time.perf_counter() - t0, 6)
         t0 = time.perf_counter()
         sync = _sync_master_journal_workbook_unlocked(defer_github_sync=True, prebuilt_snapshot=snapshot if isinstance(snapshot, dict) else {}, sync_caller="resync", sync_id=request_id, deadline=deadline)
@@ -49992,7 +50168,7 @@ def _run_trading_journal_resync(*, force_full: bool = False, max_seconds: float 
         if verification is not None:
             payload["fast_verification"] = verification
         payload.setdefault("status_code", 200 if ok else 500)
-        return payload
+        return _stats2_resync_result(payload, balance_warnings)
     finally:
         timings.setdefault("total", round(time.perf_counter() - started, 6))
         APP_LOGGER.info("trading_journal_resync_done request_id=%s elapsed=%.6fs", request_id, timings.get("total") or 0.0)

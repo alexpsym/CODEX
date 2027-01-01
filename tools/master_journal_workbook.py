@@ -6412,7 +6412,7 @@ def _write_account_balance_source_metadata(
         return
     clean_evidence_source = str(balance_evidence_source or "").strip()
     preserve_offset = (
-        clean_source.strip().lower() == "pepperstone_mt5_statement_balance"
+        clean_source.strip().lower() in {"pepperstone_mt5_statement_balance", "bybit_usdt_wallet", "oanda_current_balance"}
         or clean_evidence_source.lower() == "pepperstone_mt5_deal_balance"
     )
     metadata_payload = {
@@ -24061,6 +24061,8 @@ def verify_saved_journal_workbook(path, *, expected_snapshot=None):
                         continue
                     return dict(ok=False, error='generated_projection_inputs_changed',
                                 diagnostics={'id': identity, 'field': header})
+            if not _stats2_observation_matches(wb, expected_snapshot.get('_stats2_observations')):
+                return dict(ok=False, error='stats2_balance_changed', diagnostics={})
         return dict(ok=True, diagnostics={'saved_package_projection_verified': True,
                     'protected_cell_count': len(record.get('protected', {})), 'mapping_issues': issues,
                     'calendar_missing_open_time_row_ids': sorted(calendar_missing_open_time_ids),
@@ -24487,6 +24489,105 @@ def _saved_bounce_bindings(incoming, previous, eligible_ids):
     return bindings
 
 
+def _stats2_observation_matches(wb, observations):
+    if not observations:
+        return True
+    saved = _read_stats2_account_balances(wb)
+    for label, observed in observations.items():
+        matches = [b for b in saved if _incremental_account_balance_label(b) == label]
+        if not matches:
+            continue
+        if len(matches) != 1:
+            return False
+        row = matches[0]
+        if any(row.get(k) != observed.get(k) for k in
+               ("balance", "currency", "balance_source", "account_identity")):
+            return False
+    return True
+
+
+def _stats2_publication_balances(source, snapshot, account_balance, old, record):
+    """Only current reads and dated native evidence can adopt a legacy balance.
+    Never infer ownership of the other metrics on the same row.
+    """
+    saved = _read_stats2_account_balances(source)
+    displayed = {_incremental_account_balance_label(b) for b in saved}
+    updates = {k: v for k, v in (snapshot.get('_stats2_observations') or {}).items() if k in displayed}
+    statement = account_balance or snapshot.get('_stats2_statement')
+    if statement and not snapshot.get('_demo_statement_balance'):
+        updates[_incremental_account_balance_label(statement)] = statement
+    # Offline accounts use the existing normalized journal timeline. Only
+    # advance an older checkpoint, never a date-less or conflicting projection.
+    for item in snapshot.get('balances') or []:
+        label = _incremental_account_balance_label(item)
+        if label == 'PEPPERSTONE DEMO' and snapshot.get('_demo_statement_balance'):
+            continue
+        if label not in {'BINANCE', 'PEPPERSTONE LIVE', 'PEPPERSTONE DEMO'} or label in updates:
+            continue
+        if item.get('balance_source') not in {
+            'authoritative_trade_balance', 'cashflow_anchor_plus_trades', 'pepperstone_mt5_statement_balance'
+        } and item.get('balance_evidence_source') != 'pepperstone_mt5_deal_balance':
+            continue
+        matches = [b for b in saved if _incremental_account_balance_label(b) == label]
+        if len(matches) != 1 or sum(_incremental_account_balance_label(b) == label
+                                    for b in snapshot['balances']) != 1:
+            continue
+        prior, = matches
+        before = _as_datetime(prior.get('timeline_as_of') or prior.get('as_of'))
+        after = _as_datetime(item.get('as_of'))
+        if before and after and after > before and (
+                item.get('account_identity') == prior.get('account_identity')
+                and item.get('currency') == prior.get('currency') and item.get('balance') is not None):
+            updates[label] = item
+
+    for label, item in updates.items():
+        matches = [b for b in saved if _incremental_account_balance_label(b) == label]
+        if len(matches) != 1 or _incremental_account_balance_label(item) != label:
+            raise ValueError(f"Missing or ambiguous STATS2 account {label}")
+        prior, = matches
+        if prior['account'].upper() not in ({'BYBIT', 'BYBIT LIVE'} if label == 'BYBIT' else {label}):
+            raise ValueError(f"Unexpected STATS2 label for {label}")
+        if (not item.get('currency') or item['currency'] != prior['currency']
+                or not math.isfinite(float(item['balance']))
+                or (prior.get('account_identity')
+                    and prior['account_identity'] != item.get('account_identity'))):
+            raise ValueError(f"STATS2 account identity, amount or currency mismatch for {label}")
+        if prior['balance_source'] in {'bybit_usdt_wallet', 'oanda_current_balance'}:
+            before = _as_datetime(prior.get('timeline_as_of'))
+            after = _as_datetime(item.get('as_of'))
+            if not before or not after or after < before:
+                raise ValueError(f"Older balance cannot replace the current STATS2 balance for {label}")
+        for field in ('balance', 'as_of'):
+            key = json.dumps([STATS2_SHEET, 'balance:' + label, field])
+            cell = old.get(key)
+            if field == 'as_of' and cell is None:
+                continue
+            if cell is None or cell.data_type == 'f' or any(
+                    key in fields and fields[key] != _saved_journal_value(cell)
+                    for fields in (record['cells'], record.get('protected', {}))):
+                raise ValueError(f"STATS2 balance for {label} has a formula or saved edit")
+    return updates
+
+
+def _stats2_projection(updates, old, desired_book):
+    desired, balance_metadata = {}, {}
+    for label, item in updates.items():
+        # A funded account need not have any trades in the projection.
+        # Bind to the saved row, keeping its authored style and links.
+        for field, value in (('balance', item['balance']), ('as_of', item.get('as_of'))):
+            key = json.dumps([STATS2_SHEET, 'balance:' + label, field])
+            if key in old and value is not None:
+                wanted = copy(old[key])
+                wanted.value = float(value) if field == 'balance' else str(value)
+                desired[key] = wanted
+        _write_account_balance_source_metadata(
+            desired_book, label, item.get('balance_source') or item.get('source'),
+            item.get('as_of'), item.get('account_identity'), item.get('balance_evidence_source'))
+        name = _account_balance_source_defined_name(label)
+        balance_metadata[name] = desired_book.defined_names[name].attr_text
+    return desired, balance_metadata
+
+
 def _saved_journal_update(path, snapshot, *, incremental, account_balance=None,
                           expected_survivor_row_ids=None, statistics_builder=None, new_row_ids=None,
                           stop_resync=False):
@@ -24509,6 +24610,28 @@ def _saved_journal_update(path, snapshot, *, incremental, account_balance=None,
             raise ValueError('; '.join(issues) or 'Trade Log identity mapping unavailable')
         incoming = [dict(r) for r in snapshot.get('items', [])]
         snapshot = deepcopy(snapshot)
+        if (stop_resync and not incremental and not identity_repairs and not new_row_ids
+                and record.get('preserved') and snapshot.get('_stats2_only_hash') == source_hash):
+            # All other inputs and saved cells passed normal fast verification.
+            # Use the same inverse-audited patcher without rebuilding unrelated reports.
+            updates = _stats2_publication_balances(source, snapshot, None, old, record)
+            desired, metadata = _stats2_projection(updates, old, source)
+            operations = {}
+            for key, cell in desired.items():
+                if _saved_journal_value(old[key]) != _saved_journal_value(cell):
+                    operations[cell.coordinate] = (cell, old[key])
+                record['cells'][key] = _saved_journal_value(cell)
+                record.get('protected', {}).pop(key, None)
+            record['balance_metadata'] = metadata
+            audit = _saved_journal_patch(original, candidate, source,
+                {STATS2_SHEET: operations} if operations else {}, record, compact_trade_rows=False)
+            if _saved_journal_identity(path) != original_identity or path.read_bytes() != original:
+                raise RuntimeError('Source changed during STATS2 refresh')
+            details = dict(protected=[], mapping_issues=issues, changed_cells=audit,
+                           source_sha256=source_hash, candidate_sha256=hashlib.sha256(candidate.read_bytes()).hexdigest())
+            return dict(ok=True, path=str(path), candidate_path=str(candidate), inserted_row_ids=[],
+                        updated_row_ids=[], affected_row_ids=[], diagnostics=dict(
+                            saved_edits=details, preservation_contract_verified=True, stats2_only=True))
         numbering = {}
         balance_expected, balance_metadata = None, {}
         if incremental:
@@ -24746,7 +24869,26 @@ def _saved_journal_update(path, snapshot, *, incremental, account_balance=None,
                 name = _account_balance_source_defined_name(label)
                 balance_metadata[name] = desired_book.defined_names[name].attr_text
                 confirmed_balance_cells.update(keys)
+            updates = _stats2_publication_balances(source, snapshot, account_balance, old, record)
+            frozen_accounts = {'balance:' + _incremental_account_balance_label(b)
+                               for b in _read_stats2_account_balances(source)
+                               if b['balance_source'] in {'bybit_usdt_wallet', 'oanda_current_balance'}}
+            # Offline balances rejected by the date/identity checks must not
+            # slip through the generic projection just because a cell is owned.
+            frozen_accounts.update({'balance:BINANCE', 'balance:PEPPERSTONE LIVE',
+                                    'balance:PEPPERSTONE DEMO'})
+            if demo_import:
+                # The validated replacement workflow also owns subsequent
+                # statements for that same verified Demo account.
+                frozen_accounts.discard('balance:PEPPERSTONE DEMO')
+            if '_stats2_observations' in snapshot:
+                frozen_accounts.update({'balance:BYBIT', 'balance:BYBIT DEMO',
+                                        'balance:OANDA DEMO', 'balance:OANDA LIVE'})
             desired, projected_rows, projected_headers, _ = _saved_journal_map(desired_book)
+            balance_cells, metadata = _stats2_projection(updates, old, desired_book)
+            desired.update(balance_cells)
+            confirmed_balance_cells.update(balance_cells)
+            balance_metadata.update(metadata)
             operations, protected, inserted, updated = {}, [], [], []
             append_donor_rows = {}
             owned = dict(record['cells'])
@@ -24767,10 +24909,18 @@ def _saved_journal_update(path, snapshot, *, incremental, account_balance=None,
                     protected.append([cell.parent.title, cell.coordinate, 'saved calculation input'])
                     protected_values[key] = value
                     continue
-                if effective_changed and not callable(statistics_builder) and cell.parent.title not in (TRADE_LOG_SHEET, SYMBOLS_SHEET):
+                if cell.parent.title == STATS2_SHEET and key not in confirmed_balance_cells:
+                    _, account, field = json.loads(key)
+                    if account in frozen_accounts and field in ('balance', 'as_of', 'currency'):
+                        # A local rebuild or an unavailable broker must not roll a
+                        # saved checkpoint back to a calculated or cached amount.
+                        if key not in owned or owned[key] != value:
+                            protected_values[key] = value
+                        continue
+                if key not in confirmed_balance_cells and effective_changed and not callable(statistics_builder) and cell.parent.title not in (TRADE_LOG_SHEET, SYMBOLS_SHEET):
                     continue
                 previous = owned.get(key)
-                if stop_repair_only and key not in recalculated and key not in historical_r_metrics:
+                if stop_repair_only and key not in confirmed_balance_cells and key not in recalculated and key not in historical_r_metrics:
                     prior_metric = prior_metrics.get(key, wanted.value)
                     if prior_metric == wanted.value:
                         if previous is not None and previous != value:
@@ -24809,9 +24959,10 @@ def _saved_journal_update(path, snapshot, *, incremental, account_balance=None,
                     protected.append([cell.parent.title, cell.coordinate, 'saved edit/clear'])
                     protected_values[key] = value
                     continue
+                if key in confirmed_balance_cells or value != next_value:
+                    owned[key] = next_value
                 if value != next_value:
                     operations.setdefault(cell.parent.title, {})[cell.coordinate] = (wanted, cell)
-                    owned[key] = next_value
                     protected_values.pop(key, None)
                     if cell.parent.title == TRADE_LOG_SHEET:
                         updated.append(json.loads(key)[1])
@@ -25900,6 +26051,9 @@ def _saved_journal_patch(original, candidate, wb, operations, ownership, *, appe
         try:
             if check.sheetnames != wb.sheetnames:
                 raise RuntimeError('Saved workbook sheet order changed')
+            for name, expected_text in ownership.get('balance_metadata', {}).items():
+                if getattr(check.defined_names.get(name), 'attr_text', None) != expected_text:
+                    raise RuntimeError('Saved STATS2 provenance did not match')
             if not data_only:
                 for sheet, updates in operations.items():
                     for coordinate, (wanted, _) in updates.items():
