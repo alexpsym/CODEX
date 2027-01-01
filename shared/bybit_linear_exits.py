@@ -185,7 +185,9 @@ class ExitBook:
             if not row:
                 return
             r=json.loads(row[0])
-            if r["status"]==HELP or (r["status"]==READY and not observe) or (now<r["next"] and not observe):
+            # Late exact amendment evidence is recoverable by observation only.
+            late = observe and r.get("edit") and r.get("note")=="Amendment ambiguous; no replay"
+            if (r["status"]==HELP and not late) or (r["status"]==READY and not observe) or (now<r["next"] and not observe):
                 return
             if observe and r.get("edit") and not r.get("handover_at"):
                 # A fresh broker read may already contain a fill. Complete setup on that read.

@@ -444,16 +444,25 @@
   const finishPriceOperation=(entry,state,data)=>{
     const d=state.draft;if(!d?.operation)return;
     if(data.status==='confirmed'){
-      priceApply(entry,data.item);delete priceOperations[d.operation];persistPriceOperations();
+      priceApply(entry,data.item);
+      for(const row of classificationRows.values()){
+        if(row!==entry && row.item.exit_link && row.item.exit_link===data.item?.exit_link){
+          priceApply(row,data.item);
+          const sibling=row.prices.get(state.field);
+          if(sibling?.draft?.operation===d.operation){sibling.draft=null;renderPriceCell(row,sibling);}
+        }
+      }delete priceOperations[d.operation];persistPriceOperations();
       state.draft=null;state.saved=true;state.savedValue=entry.item.price_edit?.levels?.[state.field];renderPriceCell(entry,state);
     }else if(data.status==='rejected'){
       delete priceOperations[d.operation];persistPriceOperations();d.operation=null;d.message=data.message||'Broker rejected amendment';
-    }else d.message=data.message||'Awaiting broker evidence; do not resubmit';
+    }else d.message=data.message||'Checking Bybit automatically. Do not send the same change again.';
     for(const other of entry.prices.values()){if(other.draft)updatePriceCell(entry,other);else renderPriceCell(entry,other);}
   };
   const reconcilePriceOperations=async()=>{
+    const seen=new Set();
     for(const entry of classificationRows.values())for(const state of entry.prices.values()){
-      const d=state.draft;if(!d?.operation||d.checking||d.sending)continue;
+      const d=state.draft;if(!d?.operation||d.checking||d.sending||seen.has(d.operation))continue;
+      seen.add(d.operation);
       d.checking=true;
       try{
         const response=await fetch('/api/open-orders/amend-status',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({operation_id:d.operation})});
@@ -688,13 +697,29 @@
     updateCellAvailability(entry,state);select.focus?.();
   };
   const rowValues = item => [item.venue||item.broker,resolveAccountLabel(item),item.asset,item.category,item.side,item.order_type,item.instrument,item.stop_loss_ticks,item.target_mode_display,item.take_profit_ticks,item.risk_mode_display,item.risk_value_display,item.risk_reward,item.timeframe,item.is_test_trade,item.setup,item.pattern,item.ema,item.vwap,item.aths_atls,item.round_number,item.webhook_mode,item.webhook_status,item.webhook_classification,item.planned_entry_price,item.planned_stop_price,item.planned_target_price,item.type,item.quantity_is_estimate?`${item.size??''} (est.)`:item.size,item.local_tracking?item.manual_fill_price:(item.entry_price||item.order_price),item.current_price,item.stop_loss,item.take_profit,item.leverage,item.type==='Position'?item.funding_paid:null,item.type==='Position'?item.funding_received:null,item.type==='Position'?item.net_funding:null,formatOpened(item),item.status];
+  const dashboardWarnings=(items,warnings)=>{
+    const supplemental=new Map();
+    warnings=warnings.filter(entry=>{
+      const reason=String(entry?.message||entry?.error||'');
+      if(entry?.broker!=='Bybit'||entry?.source_type!=='settled funding'||
+         !reason.includes('Current position lifecycle start could not be established'))return true;
+      const rows=items.filter(x=>x.broker==='Bybit'&&x.account===entry.account&&x.type==='Position'&&x.net_funding==null);
+      for(const row of rows)supplemental.set(row,'Funding unavailable: fill history cannot verify when this position opened. No zero assumed.');
+      return !rows.length;
+    });
+    warnings=[...new Map(warnings.map(w=>[JSON.stringify(w),w])).values()];
+    return {supplemental,alerts:warnings};
+  };
   const render=(items,errors=[],warnings=[],coverage=window.__openOrdersCoverage||{})=>{
     items=items.filter(item=>!(item.trendline_local===true&&trendlineDismissals.has(rowKey(item))));
     items=items.map(item=>{const expiry=expiryStatusRecords.get(item.order_expiry?.id);
       if(expiry&&Number(expiry.revision)>=Number(item.order_expiry.revision||0)&&expiry.mode===item.order_expiry.mode&&expiry.environment===item.order_expiry.environment&&expiry.order_link_id===item.order_expiry.order_link_id)item={...item,order_expiry:expiry};
       const previous=classificationRows.get(classificationKey(item))?.item;return preferReferencePrice(preferNewerLocalFill(item,previous),previous);});
     window.__openOrdersItems=Array.isArray(items)?items:[];window.__openOrdersErrors=Array.isArray(errors)?errors:[];window.__openOrdersWarnings=Array.isArray(warnings)?warnings:[];
-    if(!tbody)return;hasData=Boolean(items.length);renderDiagnostics(errorsBox,errorsList,errors,'Source errors');renderDiagnostics(warningsBox,warningsList,warnings,'Source warnings');
+    if(!tbody)return;
+    const {supplemental,alerts}=dashboardWarnings(items,warnings);
+    warnings=alerts;
+    hasData=Boolean(items.length);renderDiagnostics(errorsBox,errorsList,errors,'Source errors');renderDiagnostics(warningsBox,warningsList,warnings,'Source warnings');
     for(const entry of classificationRows.values())entry.present=false;
     const desired=[];
     for(let item of items){
@@ -750,6 +775,11 @@
         const state=entry.prices.get(priceColumns[i]);const resume=Object.values(priceOperations).find(op=>op.target===item.price_edit?.target&&op.field===state.field);
         if(resume&&!state.draft)openPriceCell(entry,state,resume);renderPriceCell(entry,state);
       }else if(i===30&&item.local_tracking){renderReferencePriceCell(tr.children[i],item);
+      }else if(i>=35&&i<=37&&item.type==='Position'){
+        const td=tr.children[i],note=value==null&&supplemental.get(item);
+        td.textContent=note?'Unavailable':String(fmt(value));
+        td.title=note||'';
+        td.setAttribute('aria-label',note||td.textContent);
       }else{const expiry=item.order_expiry;const suffix=expiry&&i===rowValues(item).length-1?` ? Local expiry ${new Date(expiry.deadline_ms).toLocaleString('en-AU',{timeZone:'Australia/Brisbane',hour12:false})} Australia/Brisbane | ${expiry.status_label} | worker ${expiry.worker_healthy === true ? "running" : expiry.worker_healthy === false ? "unavailable" : "status pending"}${expiry.last_error ? " | " + expiry.last_error : ""}`:'';const text=String(fmt(value))+suffix;if(tr.children[i].textContent!==text)tr.children[i].textContent=text;}});
       desired.push(tr);
     }
@@ -788,7 +818,7 @@
         hasSnapshot=true;refreshNeedsRecovery=false;
         window.__openOrdersCoverage={pending:Boolean(payload.pending),empty_confirmed:payload.empty_confirmed===true,core_complete:payload.core_complete===true};
         render(payload.items||[],payload.errors||[],payload.warnings||[],window.__openOrdersCoverage);
-        const errors=(payload.errors||[]).length,warnings=(payload.warnings||[]).length;
+        const errors=(payload.errors||[]).length,warnings=dashboardWarnings(payload.items||[],payload.warnings||[]).alerts.length;
         const pending=(payload.sources||[]).filter((source)=>source.state==='pending').length;
         const status=payload.pending?(hasData?'Updating broker data':'Loading broker data'):payload.core_complete?'Updated':'Broker data incomplete';
         const details=[pending?pending+' sources pending':'',errors?errors+' errors':'',warnings?warnings+' warnings':''].filter(Boolean).join(', ');

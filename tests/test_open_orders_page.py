@@ -7850,3 +7850,313 @@ def _exercise_limit_editor(monkeypatch,tmp_path,buy):
     fixture=asyncio.run(scenario())
     if buy:
         _run_recovery_controls(fixture,stop=False)
+
+def test_bybit_limit_recovery_mounted_dashboard(monkeypatch,tmp_path):
+    """One browser, real routes, private ledger and an exchange with delayed order visibility."""
+    import time, json, socket, subprocess, urllib.request, threading, copy
+    import uvicorn,websocket, asyncio
+    from shared import bybit_linear_exits as e
+    s,state=_independent_price_fixture(monkeypatch,tmp_path,False)
+    raw,limit,book=state["raw"],state["order"],state["book"]
+    monkeypatch.setattr(s,"_OPEN_ORDERS_CACHE",dict(version=1))
+    monkeypatch.setattr(s,"_OPEN_ORDERS_SERVICES",{})
+    monkeypatch.setattr(s,"_PRICE_LOCKS",{})
+    for name in ("_upsert_trade_context","_upsert_calculator_trade_context","_delete_pending_webhook",
+                 "_schedule_dropbox_upload_state_backup","cache_bybit_demo_tpsl_request"):
+        monkeypatch.setattr(s,name,lambda *args,**kw:None)
+    monkeypatch.setenv("BYBIT_POSITION_MODE","one_way")
+    monkeypatch.setattr(s,"_exit_jobs",{})
+    monkeypatch.setattr(s,"_log_webhook_event",lambda *args,**kw:None)
+    monkeypatch.setattr(s,"_PRICE_TARGETS",{})
+    monkeypatch.setattr(s,"_PRICE_CONFIRMED",{})
+    monkeypatch.setattr(s,"_PRICE_OPERATIONS_PATH",tmp_path/"ops.json")
+    writes=[]
+    submitted=[]
+    delay=[]
+    control=dict(mode="ok",empty=True)
+    fixture=s._bybit_signed_post
+    factory=e.ExitTransport
+    scope=e.scope_for("demo")
+    initial=book.all()[0]
+    book.update(initial["key"],closed=True)
+    async def lookup(symbol,*a,**kw):
+        sym=symbol
+        return dict(symbol=sym,_category="linear",priceFilter={"tickSize":"0.0001"})
+    async def quotes(url,path,params,**kw):
+        return {"result":{"list":[dict(symbol=params["symbol"],lastPrice="0.7608",bid1Price="0.7607",
+                        ask1Price="0.7609",priceFilter={"tickSize":"0.0001"})]}}
+    monkeypatch.setattr(s,"_bybit_lookup_symbol",lookup)
+    monkeypatch.setattr(s,"_bybit_get_async",quotes)
+    monkeypatch.setattr(s,"_bybit_market_get_async",quotes)
+    monkeypatch.setattr(s,"credential_scope",lambda *args:scope)
+    async def positions(*args,**kwargs):return [raw]
+    async def wait(**kwargs):return raw
+    monkeypatch.setattr(s,"_fetch_bybit_positions",positions)
+    monkeypatch.setattr(s,"_wait_for_position_entry",wait)
+    class Broker(factory):
+        def read(self,path,symbol,**params):
+            if control["empty"]:return {"list":[]}
+            if path=="execution/list":
+                return {"list":[dict(symbol=symbol,orderId="opening",side="Sell",execId="only-fill",
+                                      execQty=raw["size"],execType="Trade",seq=raw["seq"],closedSize="0")]}
+            if params.get("orderLinkId")==control["entry"]["orderLinkId"]:
+                return {"list":[dict(control["entry"])]}
+            if path=="order/realtime" and params.get("orderFilter")=="Order":
+                return {"list":copy.deepcopy(state["orders"])}
+            return super().read(path,symbol,**params)
+        def send(self,action,body):
+            assert action=="create" and not state["orders"] and body["reduceOnly"] is True
+            assert body["side"]=="Buy" and body["orderType"]=="Limit" and body["timeInForce"]=="GTC"
+            limit.update(body,orderId="limit-"+str(len(submitted)),leavesQty=raw["size"])
+            state["orders"]=[limit]
+            return dict(orderId=limit["orderId"],orderLinkId=body["orderLinkId"])
+    monkeypatch.setattr(e,"ExitTransport",Broker)
+    async def post(path,body,**kwargs):
+        if path=="/v5/order/create":
+            assert body["orderType"]=="Market" and body["slOrderType"]=="Market"
+            assert "takeProfit" not in body and body["stopLoss"]=="0.7619"
+            submitted.append(dict(body))
+            control.update(empty=False,entry=dict(body,orderStatus="Filled",orderId="opening",cumExecQty=body["qty"]))
+            return dict(retCode=0,result=dict(orderId="opening",orderLinkId=body["orderLinkId"]))
+        assert path=="/v5/order/amend" and body["orderId"]==limit["orderId"]
+        assert set(body)=={"category","symbol","orderId","price"}
+        writes.append(body["price"])
+        if control["mode"]=="reject":
+            state["mode"]="reject"
+            try:return await fixture(path=path,body=body,**kwargs)
+            finally:state["mode"]="immediate"
+        if control["mode"] in {"late","ambiguous"}:
+            delay.append(body["price"])
+            raise TimeoutError("ack lost")
+        limit["price"]=body["price"]
+        raw["seq"]=str(int(raw["seq"])+1)
+        if control["mode"]=="lost":
+            raise TimeoutError("lost after Bybit accepted")
+        return {"retCode":0}
+    monkeypatch.setattr(s,"_bybit_signed_post",post)
+    def enter():
+        control["empty"]=True
+        state["orders"]=[]
+        raw.update(seq=str(int(raw["seq"])+1),symbol="XRPUSDT",positionIdx=0,avgPrice="0.7605",size="617.4",
+                   stopLoss="0.7619",takeProfit="",side="Sell")
+        state["row"].update(id=0,position_idx=0,instrument=raw["symbol"],size=raw["size"])
+        request=dict(symbol=raw["symbol"],action="sell",account="demo",quantity=raw["size"],order_type="market",
+                     planned_entry_price="0.7605",entry_price="0.7605",stop_loss_price="0.7619",take_profit_price="0.7560")
+        asyncio.run(s._place_bybit_order(request,request_id="isolated",invalidate_cache=False))
+        r,=book.all()
+        key=r["key"]
+        monkeypatch.setitem(s._exit_jobs,key,True)
+        book.update(key,oid="opening")
+        book.reconcile(key,observe=False)
+        book.update(key)  # The simulator has made the create visible.
+        book.reconcile(key,observe=False)
+        record,=book.all()
+        assert record["status"]==e.READY,record["note"]
+        assert record["target_id"]==limit["orderId"] and record["covered"]=="617.4"
+        return key
+
+    class Collector:
+        async def snapshot(self,**kwargs):
+            rows=[]
+            if not control["empty"]:
+                clean=dict(state["row"],_price_broker=dict(raw),_price_read_started=time.monotonic(),
+                           current_price="0.7608",entry_price=raw["avgPrice"],stop_loss=raw["stopLoss"],take_profit="",
+                           funding_paid=None,funding_received=None,net_funding=None)
+                peer=dict(clean,type="Order",id=limit["orderId"],_price_broker=dict(limit),
+                          side=limit["side"],source_key="sim/orders")
+                for field in ("exit_link","exit_order_id","price_edit","exit_status","exit_ready"):
+                    clean.pop(field,None)
+                clean.update(source_key="sim/positions")
+                s._pair_exit_evidence([clean,peer])
+                rows=[s._enrich_price_edit(clean)]
+                assert clean.get("exit_status"),clean["price_edit"]["reason"]
+                clean.pop("_exit_peer",None)
+            warning=dict(broker="Bybit",account="demo",source_type="settled funding",
+                         message="Current position lifecycle start could not be established")
+            return dict(items=rows,version=1,progress_revision=1,errors=[],pending=False,core_complete=True,
+                        warnings=[warning,warning,dict(message="Check stop immediately",broker="Bybit",account="demo")])
+    collector=Collector()
+    monkeypatch.setattr(s,"_OpenOrdersService",lambda:collector)
+    from fastapi import FastAPI
+    from fastapi.responses import HTMLResponse,FileResponse
+    app=FastAPI()
+    for route in s.app.routes:
+        if getattr(route,"path","") in {"/api/open-orders","/api/open-orders/price-refresh",
+                    "/api/open-orders/amend","/api/open-orders/amend-status"}:
+            app.router.routes.append(route)
+    @app.get("/orders")
+    def page():
+        return HTMLResponse(s.OPEN_ORDERS_TEMPLATE.replace("{{OPEN_ORDERS_JS_URL}}","/static/open_orders.js"))
+    @app.get("/static/open_orders.js")
+    def asset():
+        return FileResponse(ROOT/"render/static/open_orders.js")
+    @app.get("/api/open-orders/version")
+    def version():
+        return dict(version=1,progress_revision=1)
+    first=enter()
+    sock=socket.socket()
+    sock.bind(("127.0.0.1",0))
+    origin="http://127.0.0.1:"+str(sock.getsockname()[1])
+    http=uvicorn.Server(uvicorn.Config(app,lifespan="off",log_level="error",access_log=False,loop="asyncio"))
+    server=threading.Thread(target=http.run,kwargs=dict(sockets=[sock]),daemon=True)
+    server.start()
+    edge=None
+    ws=None
+    profile=tmp_path/"isolated-edge"
+    profile.mkdir()
+    try:
+        edge=subprocess.Popen([r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
+             "--headless=new","--disable-background-networking","--disable-sync","--no-first-run",
+             "--no-default-browser-check","--disable-gpu","--remote-debugging-port=0",
+             "--user-data-dir="+str(profile),"about:blank"],stdout=subprocess.DEVNULL,stderr=(tmp_path/"devtools.log").open("wb"),
+             creationflags=subprocess.CREATE_NO_WINDOW)
+        deadline=time.monotonic()+30
+        while time.monotonic()<deadline:
+            assert edge.poll() is None, (tmp_path/"devtools.log").read_text(errors="replace")[:240]
+            try:
+                port=(profile/"DevToolsActivePort").read_text().splitlines()[0]
+                if port:break
+            except (OSError,IndexError):pass
+            time.sleep(.1)
+        else:pytest.fail((tmp_path/"devtools.log").read_text(errors="replace")[:270])
+        with urllib.request.urlopen("http://127.0.0.1:"+port+"/json/list",timeout=5) as reply:
+            page=next(t for t in json.load(reply) if t["type"]=="page")
+        ws=websocket.create_connection(page["webSocketDebuggerUrl"],timeout=15,suppress_origin=True)
+        serial=0
+        def call(method,**params):
+            nonlocal serial
+            serial+=1
+            ws.send(json.dumps(dict(id=serial,method=method,params=params)))
+            while True:
+                msg=json.loads(ws.recv())
+                if msg.get("id")==serial:
+                    assert "error" not in msg,msg.get("error")
+                    return msg.get("result",{})
+        def js(expr):
+            res=call("Runtime.evaluate",expression=expr,returnByValue=True,awaitPromise=True)
+            assert "exceptionDetails" not in res,str(res)[:330]
+            return res["result"].get("value")
+        def until(expr):
+            end=time.monotonic()+12
+            while time.monotonic()<end:
+                if js(expr):return
+                time.sleep(.12)
+            pytest.fail(expr+" "+str(js("document.body.innerText.slice(-340)")))
+        def reload():
+            call("Page.navigate",url=origin+"/orders?cycle="+str(time.monotonic()))
+            time.sleep(.25)
+            until("!!document.querySelector('[aria-label=\"Edit Take Profit\"]')")
+        def save(price):
+            js("""document.querySelector('[aria-label="Edit Take Profit"]').click()""")
+            js("""(()=>{const t=document.querySelector('input[aria-label^="Take Profit"]');
+                 t.value='%s';t.dispatchEvent(new Event('input',{bubbles:true}));
+                 [...t.parentNode.querySelectorAll('button')].find(b=>b.textContent==='Save').click()})()"""%price)
+            until("document.body.innerText.includes('Saved') || document.body.innerText.includes('declined') || document.body.innerText.includes('Checking the existing')")
+        reload()
+        assert js("document.querySelector('[aria-label*=\"Funding unavailable\"]')!==null")
+        assert js("document.body.innerText.includes('Check stop immediately')")
+        save("0.7542")
+        assert limit["price"]=="0.7542" and book.all()[0]["status"]==e.READY
+        save("0.7539")
+        control["mode"]="reject"
+        save("0.7537")
+        assert limit["price"]=="0.7539"
+        control["mode"]="lost"
+        reload()
+        save("0.7535")
+        assert book.all()[0]["target"]=="0.7535"
+        control["mode"]="late"
+        save("0.7533")
+        assert len(writes)==5
+        matches=[r for r in s._price_operations().values() if r["status"] not in {"confirmed","rejected"}]
+        reserved,=matches
+        ledger=book.all()[0]
+        assert ledger["edit"]
+        # Discard all volatile editors and locks. Reopen the real durable books.
+        monkeypatch.setattr(s,"_PRICE_LOCKS",{})
+        monkeypatch.setattr(s,"_PRICE_TARGETS",{})
+        monkeypatch.setattr(s,"_PRICE_CONFIRMED",{})
+        monkeypatch.setattr(e,"ExitBook",lambda:type(book)(book.path))
+        # A matching old price cannot prove rejection, even after the edit window.
+        ledger["edit"]["at"]-=40
+        book.update(first,edit=ledger["edit"])
+        book.reconcile(first,observe=True)
+        assert book.all()[0]["status"]==e.HELP
+        assert len(writes)==5
+        # Exact readback arrives later; first model a conflicting duplicate.
+        limit["price"]=delay.pop()
+        raw["seq"]="121"
+        state["orders"]=[limit,dict(limit,orderId="unowned",orderLinkId="foreign")]
+        # Duplicate active orders must prevent read-only promotion.
+        async def target_inventory():
+            with pytest.raises(s.HTTPException):
+                await s._verified_exit_levels(state["row"],raw,s._price_credentials(state["row"]),ledger)
+        asyncio.run(target_inventory())
+        assert s._price_operations()[reserved["operation_id"]]["status"]!="confirmed"
+        state["orders"]=[limit]
+        async def recover():
+            # Keep the browser closed to prove polling needs no localStorage.
+            call("Page.navigate",url="about:blank")
+            reserved["retry_at"]=0
+            s._price_store(reserved)
+            task=asyncio.create_task(s._recover_managed_prices())
+            try:
+                for _ in range(80):
+                    if s._price_operations()[reserved["operation_id"]]["status"]=="confirmed":
+                        break
+                    await asyncio.sleep(.05)
+                assert s._price_operations()[reserved["operation_id"]]["status"]=="confirmed",s._price_operations()[reserved["operation_id"]]["message"]
+            finally:
+                task.cancel()
+                await asyncio.gather(task,return_exceptions=True)
+        asyncio.run(recover())
+        assert len(writes)==5
+        control["mode"]="ok"
+        reload()
+        save("0.7532")
+        assert raw["stopLoss"]=="0.7619" and limit["timeInForce"]=="GTC" and limit["reduceOnly"]
+        raw.update(size="0")
+        state["orders"]=[]
+        control["empty"]=True
+        book.reconcile(first,observe=True)
+        assert not book.all()
+        enter()
+        reload()
+        save("0.7531")
+        assert len(submitted)==2 and len(writes)==7
+    finally:
+        if ws:
+            try:call("Browser.close")
+            finally:ws.close()
+        if edge and edge.poll() is None:
+            if not ws and (profile/"DevToolsActivePort").exists():
+                try:
+                    with urllib.request.urlopen("http://127.0.0.1:"+port+"/json/version",timeout=3) as f:
+                        browser=json.load(f)
+                    private=websocket.create_connection(browser["webSocketDebuggerUrl"],timeout=5,suppress_origin=True)
+                    private.send(json.dumps(dict(id=1,method="Browser.close")))
+                    private.close()
+                except OSError:
+                    pass
+            edge.wait(timeout=20)
+        http.should_exit=True
+        server.join(10)
+        sock.close()
+
+
+def test_recovery_cannot_run_entry_setup(monkeypatch,tmp_path):
+    from shared import bybit_linear_exits as e
+    s,st=_independent_price_fixture(monkeypatch,tmp_path,False)
+    book,key=st["book"],st["key"]
+    book.update(key,handover_at=None,status=e.WAIT,edit=dict(op="detached-test"))
+    def no_setup(*args,**kwargs):
+        pytest.fail("Recovery must never enter pre-handover setup")
+    monkeypatch.setattr(book,"reconcile",no_setup)
+    op=dict(status="unknown",row=st["row"],field="take_profit",price="0.7542",exit_key=key,
+            operation_id="detached-test")
+    for kind in ("Order","Position"):
+        op["row"]=dict(st["row"],type=kind)
+        assert asyncio.run(s._price_reconcile(op))["status"]=="unknown"
+        op.update(retry_at=0)
+    assert not st["writes"]
+    assert book.all()[0]["edit"]["op"]=="detached-test"

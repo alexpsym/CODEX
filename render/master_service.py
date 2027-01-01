@@ -24348,22 +24348,84 @@ async def _price_protection(row, raw, credentials):
     return settings
 
 
+async def _recover_price_row(row):
+    # Caller holds the existing per-leg lock. Browser storage is only a hint:
+    # discover unresolved requests from the durable reservation after restart.
+    for op in _price_operations().values():
+        if op["status"] in {"confirmed","rejected"} or _price_scope(op["row"]) != _price_scope(row):
+            continue
+        if op.get("exit_key"):
+            if row.get("exit_link") and row["exit_link"] != op["row"].get("exit_link"):
+                current = _linear_owner(row, exits.ExitBook())
+                if current and current["key"] != op["exit_key"] and current["status"] == exits.READY:
+                    continue  # Different verified entry. Leave old outcome intact.
+            await _price_reconcile(op)
+            _price_store(op)
+            if op["status"] == "confirmed":
+                continue
+            raise HTTPException(409, op["message"])
+        raise HTTPException(409, "An earlier change is unconfirmed. Check its order and protection at Bybit.")
+
+
+async def _recover_managed_prices():
+    # Startup and browser-independent recovery. Never issue a POST here.
+    while True:
+        try:
+            for op in _price_operations().values():
+                if (op.get("exit_key") and op["status"] not in {"confirmed","rejected"}
+                        and not 0 < op.get("retry_at",0)-time.time() <= 31):
+                    async with asyncio.timeout(25):
+                        await open_order_amend_status({"operation_id":op["operation_id"]})
+        except Exception:
+            BYBIT_LOGGER.warning("Could not verify pending exit changes; check Bybit before editing.")
+        await asyncio.sleep(2)
+
+
 async def _price_reconcile(operation):
     if operation["status"] in {"confirmed", "rejected"}:
         return operation
+    if operation.get("exit_key"):
+        now = time.time()
+        if 0 < operation.get("retry_at", 0) - now <= 31:
+            return operation
+        count = min(6, operation.get("checks", 0) + 1)
+        operation.update(checks=count, retry_at=now+min(30, 2**(count-1)),
+                         message="Checking the existing order at Bybit automatically. Keep LTT running.")
+        if count >= 5:
+            operation["message"] = "Check the stop and closing order at Bybit. Verification continues automatically; do not submit again."
     try:
         row = operation["row"]
         started = time.monotonic()
         credentials = _price_credentials(row)
-        raw = await _price_read(row, credentials)
-        native = dict(raw)
         if operation.get("exit_key"):
             book = exits.ExitBook()
-            await asyncio.to_thread(book.reconcile, operation["exit_key"], observe=True)
+            prior_owner = _linear_owner(row, book)
+            if (not prior_owner or prior_owner["key"] != operation["exit_key"]
+                    or prior_owner.get("edit") and prior_owner["edit"].get("op") != operation["operation_id"]):
+                operation["message"] = "Order identity changed. Inspect both exits at Bybit before editing again."
+                return operation
+            # Pending-entry reconciliation may need to protect a new fill.
+            # Only the entry supervisor is allowed to run that setup here.
+            if prior_owner.get("handover_at") and row["type"] == "Position":
+                await asyncio.to_thread(book.reconcile, operation["exit_key"], observe=True)
             current = _linear_owner(row, book)
             if (not current or current["key"] != operation["exit_key"] or current.get("edit")
                     or current["status"] not in {exits.READY, exits.PENDING}):
                 return operation
+            # Bybit may advance seq while processing an exit change. Only an
+            # already reserved operation can follow that move, and only through
+            # the exact owner after independent SL + resting-order readback.
+            if row["type"] == "Position":
+                prior = row["_price_broker"]
+                exits.require(current["target_id"] == row.get("exit_order_id")
+                              and current.get("handover_at") and current["status"] == exits.READY
+                              and current["entry"] == row.get("exit_link")
+                              and exits.number(current["covered"]) == exits.number(prior["size"]),
+                              "Exit changed during readback")
+                row = dict(row, _price_broker=dict(prior, seq=current["seq"]))
+        raw = await _price_read(row, credentials)
+        native = dict(raw)
+        if operation.get("exit_key"):
             await _price_protection(row, raw, credentials)
             raw = await _verified_exit_levels(row, raw, credentials, current)
         levels = _price_levels(raw, row["type"] == "Position")
@@ -24373,7 +24435,6 @@ async def _price_reconcile(operation):
         if not isinstance(expected, dict) or not expected or set(expected) - _PRICE_FIELDS.keys():
             raise ValueError("Invalid recorded amendment intent")
         if all(_price_decimal(levels[field]) == _price_decimal(value) for field, value in expected.items()):
-            operation["status"] = "confirmed"
             operation["message"] = "Saved; exact broker level confirmed"
             _PRICE_CONFIRMED[_price_scope(row)] = (started, native)
             updated = dict(row, _price_broker=_PRICE_CONFIRMED[_price_scope(row)][1], _price_read_started=started)
@@ -24383,10 +24444,14 @@ async def _price_reconcile(operation):
             updated.update(stop_loss=raw["stopLoss"], take_profit=raw["takeProfit"])
             updated["entry_price" if row["type"] == "Position" else "order_price"] = levels["entry"]
             operation["item"] = _enrich_price_edit(updated)
+            operation["status"] = "confirmed"
         else:
             operation["message"] = "Awaiting broker evidence; requested value retained"
     except Exception as exc:
-        operation["message"] = "Outcome unresolved; read-only reconciliation: " + (str(exc.detail) if isinstance(exc, HTTPException) else "broker read unavailable")
+        if not operation.get("exit_key"):
+            operation["message"] = "Outcome unresolved; read-only reconciliation: " + (str(exc.detail) if isinstance(exc, HTTPException) else "broker read unavailable")
+        elif isinstance(exc, (HTTPException, exits.Unsafe)):
+            operation["message"] = "Cannot match both exits. Check the order ID, remaining size and stop at Bybit. LTT will check again."
     return operation
 
 
@@ -24427,9 +24492,7 @@ async def refresh_open_order_price(payload: Dict[str, object]):
     try:
         async with asyncio.timeout(20):
             async with _PRICE_LOCKS.setdefault(key, asyncio.Lock()):
-                if any(_price_scope(op["row"]) == _price_scope(row) and op["status"] not in {"confirmed", "rejected"}
-                       for op in _price_operations().values()):
-                    raise HTTPException(409, "Selected row has an unresolved amendment; reconcile it before editing")
+                await _recover_price_row(row)
                 started = time.monotonic()
                 credentials = _price_credentials(row)
                 raw = await _price_read(row, credentials)
@@ -24492,8 +24555,7 @@ async def _amend_open_order(payload):
             if operations[op_id]["request"] != fingerprint:
                 raise HTTPException(409, "Operation ID reused with different input")
             return _price_response(operations[op_id])
-        if any(_price_scope(op["row"]) == _price_scope(row) and op["status"] not in {"confirmed", "rejected"} for op in operations.values()):
-            raise HTTPException(409, "Another amendment for this row has an unresolved outcome; reconcile it first")
+        await _recover_price_row(row)
         credentials = _price_credentials(row)
         raw = await _price_read(row, credentials)
         book = exits.ExitBook()
@@ -24608,10 +24670,18 @@ async def _amend_open_order(payload):
                 operation["status"] = "pending"
             except BybitSignedAPIError as exc:
                 if managed:
-                    exits.rejected_edit(book, managed["key"], op_id)
-                operation.update(status="rejected", message=_safe_bybit_diagnostic_text(exc, api_key=credentials["api_key"], api_secret=credentials["api_secret"]))
+                    if str(exc.ret_code) in {"10001","110003","110017","110022","110032","110055","110058","110059","110108"}:
+                        operation.update(status="rejected", message="Bybit declined this change. Check the current order and reload the price before retrying.")
+                        _price_store(operation)
+                        exits.rejected_edit(book, managed["key"], op_id)
+                        if managed.get("handover_at") and row["type"] == "Position":
+                            await asyncio.to_thread(book.reconcile, managed["key"], observe=True)
+                else:
+                    operation.update(status="rejected", message=_safe_bybit_diagnostic_text(exc, api_key=credentials["api_key"], api_secret=credentials["api_secret"]))
             except Exception:
                 pass  # Transport/HTTP uncertainty cannot authorize another write.
+            if operation["status"] == "pending":
+                _price_store(operation)  # Keep acknowledgement distinct from execution proof.
             await _price_reconcile(operation)
         operations[op_id] = operation
         _price_store(operation)
@@ -25953,6 +26023,7 @@ from shared import bybit_linear_exits as exits
 
 _exit_jobs = {}
 _exit_supervisor = None
+_price_recovery_task = None
 
 
 def _observe_linear_exit(book, key):
@@ -26007,6 +26078,9 @@ async def _start_linear_exits():
         return
     if _exit_supervisor is None or _exit_supervisor.done():
         _exit_supervisor = asyncio.create_task(_linear_exit_supervisor())
+    global _price_recovery_task
+    if _price_recovery_task is None or _price_recovery_task.done():
+        _price_recovery_task = asyncio.create_task(_recover_managed_prices())
 
 _BYBIT_EXPIRY_START_ERROR = ""
 
