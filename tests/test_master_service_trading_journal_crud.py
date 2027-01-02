@@ -9474,6 +9474,70 @@ def test_saved_excel_actual_import_and_incremental_recovery(temp_state_paths, mo
     assert len(journal.read_master_journal_source(path)['items'])==2
 
 
+def test_pepperstone_quantity_maintenance_rejects_unproved_or_pending_changes(temp_state_paths, monkeypatch):
+    import hashlib
+    from tools import master_journal_workbook as journal
+
+    ms = master_service
+    root = temp_state_paths
+    source = root / "mapping.json"
+    book = root / "Trading Journal.xlsx"
+    book.write_bytes(b"protected")
+    monkeypatch.setattr(ms, "_journal_transaction_lock_path", lambda _: root / "fixture.lck")
+    monkeypatch.setattr(journal, "REPO_ROOT", root)
+    paths = {k: root / k for k in ("journal", "sqlite", "derived")}
+    for path in paths.values():
+        path.write_bytes(b"original")
+    change = dict(id="sig:legacy", before=dict(account="PEPPERSTONE DEMO", qty=0.03),
+                  after=dict(qty=0.08), login="123", tickets={"11": "0.03", "12": "0.04"})
+    def apply(entries):
+        source.write_text(json.dumps(dict(schema=1, workbook="old", entries=entries)))
+        ms._repair_pepperstone_historical_quantities(
+            source_path=source, reviewed_sha256=hashlib.sha256(source.read_bytes()).hexdigest(),
+            quantity_hash="reviewed", workbook_path=book, store_paths=paths, backup_dir=root / "recovery",
+            expected_revisions={"workbook": "old", "journal": "saved", "derived": "saved"},
+            expected_sqlite_rows={})
+
+    with pytest.raises(ValueError, match="ticket total"):
+        apply([change])
+    change["tickets"]["12"] = "0.05"
+    with pytest.raises(ValueError, match="reused account ticket"):
+        apply([change, dict(change, id="sig:other")])
+    monkeypatch.setattr(ms, "_read_pending_publication", lambda path: {"phase": "prepared"})
+    with pytest.raises(RuntimeError, match="publication recovery"):
+        apply([change])
+    assert book.read_bytes() == b"protected" and not (root / "recovery").exists()
+    assert all(p.read_bytes() == b"original" for p in paths.values())
+
+
+def test_pepperstone_quantity_preflight_and_partial_fills(monkeypatch):
+    from decimal import Decimal
+    from tools.master_journal_workbook import _target_r_fx_units_decimal
+
+    ms = master_service
+    saved = dict(id="sig:legacy", account="PEPPERSTONE DEMO", source="master_journal",
+                 symbol="GBPUSD", side="BUY", row_type="trade", asset_class="fx",
+                 open_time="2022-05-03T20:47:27", close_time="2022-05-03T20:54:32",
+                 entry_price=1.25073, exit_price=1.25028, qty=0.08)
+    assert _target_r_fx_units_decimal(dict(saved, qty_unit="lots"), Decimal("0.08")) == 8000
+    assert _target_r_fx_units_decimal(dict(saved, qty_unit="units"), Decimal("80")) == 80
+    assert _target_r_fx_units_decimal(dict(saved, contract_size=100), Decimal("2")) == 200
+    ms._preflight_journal_trade_matches([saved], [dict(saved)])
+    with pytest.raises(ValueError, match="historical Pepperstone quantity"):
+        ms._merge_trading_journal_row(saved, dict(saved, qty=0.03))
+    with pytest.raises(ValueError, match="Possible duplicate"):
+        ms._preflight_journal_trade_matches([saved], [dict(saved, id="sig:recomputed", qty=0.03)])
+    live = dict(saved, account="PEPPERSTONE LIVE")
+    with pytest.raises(ValueError, match="mode"):
+        ms._preflight_journal_trade_matches([saved], [live])
+    ms._preflight_journal_trade_matches([saved], [dict(live, id="sig:live")])
+    # Duplicate native deal is not another execution or another partial.
+    event = dict(deal="101", volume=0.04)
+    monkeypatch.setattr(ms, "_mt5_deal_events", lambda rows: [event, dict(event)])
+    with pytest.raises(ValueError, match="Repeated Pepperstone deal"):
+        ms._mt5_deals_rows([], {})
+
+
 def test_saved_pepperstone_test_survives_duplicate_overlap_and_resync(temp_state_paths, monkeypatch):
     import os
     import sqlite3
@@ -9544,6 +9608,10 @@ def test_saved_pepperstone_test_survives_duplicate_overlap_and_resync(temp_state
     journal._trade_allocation_state_path().parent.mkdir(parents=True)
     journal._save_trade_allocations(claims)
     snap = sample_snapshot()
+    legacy = dict(snap['items'][0], id='sig:legacy-lot', account='PEPPERSTONE DEMO',
+                  symbol='GBPUSD', qty=0.08, exit_price=1.12, is_test_trade=True,
+                  source='master_journal', notes='historical annotation')
+    snap['items'].append(legacy)
     snap['items'].extend(trades)
     snap['balances'].append(balance)
     journal._counter_build(snap, path, publish_recommendation_assets=False)
@@ -9568,6 +9636,12 @@ def test_saved_pepperstone_test_survives_duplicate_overlap_and_resync(temp_state
         saved = {r['id']: r for r in journal.read_master_journal_source(path)['items']}
         allocations = journal._load_trade_allocations()
         with closing(sqlite3.connect(ms.TRADING_JOURNAL_SQLITE_PATH)) as db:
+            key = legacy['id']
+            stored = json.loads(db.execute('SELECT payload_json FROM journal_trades WHERE id=?', (key,)).fetchone()[0])
+            for record in (saved[key], runtime[key], stored):
+                assert record['qty'] == 0.08 and record['notes'] == 'historical annotation'
+            assert sum(r['symbol'] == 'GBPUSD' and r.get('qty') == 0.08
+                       for r in journal.read_master_journal_source(path)['items']) == 1
             for r in trades:
                 rid, flag = r['id'], r['net_profit'] < 0
                 sql = json.loads(db.execute('SELECT payload_json FROM journal_trades WHERE id=?',(rid,)).fetchone()[0])

@@ -6352,6 +6352,11 @@ def _validate_journal_trade_match(existing, incoming):
         if field in {"broker", "mode"} and len(values | other) > 1:
             reject(field)
     if "trade" in types:
+        if "pepperstone" in left["broker"] and rid.startswith(("sig:", "excel:")):
+            # Legacy workbook rows have no native position ID. Neither a
+            # partial fill nor a stale spreadsheet may replace their full size.
+            if existing.get("qty") is not None and not _mt5_values_close(existing["qty"], incoming.get("qty")):
+                reject("historical Pepperstone quantity")
         for field in ("broker", "instrument"):
             if not left[field] or not right[field]:
                 reject("missing " + field)
@@ -6361,16 +6366,33 @@ def _validate_journal_trade_match(existing, incoming):
             reject("missing account")
 
 
+def _legacy_pepperstone_execution(row):
+    if (_row_type(row) != "trade" or
+            _norm_account_key(row.get("account_label") or row.get("account")) not in
+            {"PEPPERSTONE LIVE", "PEPPERSTONE DEMO"}):
+        return None
+    # A corrected quantity changes a computed signature. Never use this
+    # reduced key to merge trades. A collision requires explicit review.
+    return _trade_execution_fingerprint(dict(row, qty=1, stop_loss=None, take_profit=None))
+
+
 def _preflight_journal_trade_matches(existing, incoming):
+    legacy = {}
     index = {}
     for row in existing:
         if isinstance(row, dict):
-            index.setdefault(str(row.get("id") or "").strip(), []).append(row)
+            rid = str(row.get("id") or "").strip()
+            index.setdefault(rid, []).append(row)
+            if rid.startswith(("sig:", "excel:")) and (execution := _legacy_pepperstone_execution(row)):
+                legacy.setdefault(execution, set()).add(rid)
     for row in incoming:
         if not isinstance(row, dict):
             continue
         key = str(row.get("id") or "").strip()
         if key:
+            if legacy and (execution := _legacy_pepperstone_execution(row)):
+                if key not in index and legacy.get(execution):
+                    raise ValueError("Possible duplicate of a historical Pepperstone trade. Check native tickets.")
             for saved in index.get(key, ()):
                 _validate_journal_trade_match(saved, row)
             index.setdefault(key, []).append(row)
@@ -22031,6 +22053,9 @@ def _mt5_rows_from_deal_group(
 
 def _mt5_deals_rows(rows: List[List[object]], metadata: Dict[str, str]) -> Tuple[List[Dict[str, object]], List[str], int]:
     events = _mt5_deal_events(rows)
+    # Duplicate deal tickets must never be summed as separate partial fills.
+    if len({event["deal"] for event in events}) != len(events):
+        raise ValueError("Repeated Pepperstone deal ticket in statement")
     order_plans = _mt5_order_plans(rows)
     warnings: List[str] = []
     explicit: Dict[str, List[Dict[str, object]]] = defaultdict(list)
@@ -22341,6 +22366,59 @@ def _pepperstone_timestamp_record(row: dict, entry: dict) -> dict:
 def _repair_pepperstone_historical_timestamps(plan: dict, *, workbook_path: Path, store_paths: dict,
                                              backup_dir: Path, expected_revisions: dict,
                                              expected_sqlite_rows: dict, source_path: Path) -> dict:
+    return _repair_pepperstone_history(plan, workbook_path=workbook_path, store_paths=store_paths,
+        backup_dir=backup_dir, expected_revisions=expected_revisions, expected_sqlite_rows=expected_sqlite_rows,
+        source_path=source_path, quantity_hash=None)
+
+
+def _pepperstone_quantity_record(row, entry):
+    if (row.get("id") != entry["id"] or row.get("row_type") != "trade"
+            or not entry["id"].startswith("sig:") or "qty" in (row.get("manual_overrides") or {})
+            or "qty" in (row.get("manual_override_fields") or [])
+            or any(row.get(k) is not None for k in ("qty_raw", "original_quantity", "units"))):
+        raise ValueError("Protected or unsupported historical quantity")
+    for key, expected in entry["before"].items():
+        actual = row.get(key)
+        if actual != expected and not (isinstance(expected, float) and _mt5_values_close(actual, expected)):
+            raise ValueError("Historical quantity conflict: " + key)
+    return dict(row, qty=entry["after"]["qty"])
+
+
+def _repair_pepperstone_historical_quantities(*, source_path, reviewed_sha256, quantity_hash,
+                                              workbook_path, store_paths, backup_dir, expected_revisions,
+                                              expected_sqlite_rows):
+    """Apply a separately reviewed, hash-bound legacy lot inventory, never fuzzy matches."""
+    raw = source_path.read_bytes()
+    if hashlib.sha256(raw).hexdigest() != reviewed_sha256:
+        raise ValueError("Quantity inventory changed")
+    plan = json.loads(raw)
+    entries = plan["entries"]
+    if (not quantity_hash or not entries or plan["schema"] != 1 or plan["workbook"] != expected_revisions["workbook"]
+            or len({e["id"] for e in entries}) != len(entries)
+            or not all(k in store_paths and Path(store_paths[k]).is_file() for k in ("journal", "sqlite"))):
+        raise ValueError("Incomplete quantity repair plan")
+    used = set()
+    for entry in entries:
+        if not entry["login"] or not entry["tickets"] or set(entry["after"]) != {"qty"}:
+            raise ValueError("Missing native lot evidence")
+        total = Decimal(0)
+        for ticket, lots in entry["tickets"].items():
+            key = (entry["before"]["account"], entry["login"], ticket)
+            amount = Decimal(lots)
+            if key in used or not ticket.isdigit() or not amount.is_finite() or amount <= 0:
+                raise ValueError("Invalid or reused account ticket")
+            used.add(key)
+            total += amount
+        if total != Decimal(str(entry["after"]["qty"])):
+            raise ValueError("Quantity differs from closed ticket total")
+    plan["source_sha256"] = reviewed_sha256
+    return _repair_pepperstone_history(plan, workbook_path=workbook_path, store_paths=store_paths,
+        backup_dir=backup_dir, expected_revisions=expected_revisions, expected_sqlite_rows=expected_sqlite_rows,
+        source_path=source_path, quantity_hash=quantity_hash)
+
+
+def _repair_pepperstone_history(plan, *, workbook_path, store_paths, backup_dir, expected_revisions,
+                                expected_sqlite_rows, source_path, quantity_hash):
     """One locked, backed-up maintenance transaction; no importer or refresh.
 
     Candidates precede installation. SQLite keeps a write transaction open while
@@ -22352,7 +22430,29 @@ def _repair_pepperstone_historical_timestamps(plan: dict, *, workbook_path: Path
     workbook_path, backup_dir = Path(workbook_path), Path(backup_dir)
     if not plan["entries"]:
         return {"ok": True, "noop": True, "counts": plan["counts"]}
-    rejected = _reserve_master_journal_workbook_sync(workbook_path, "pepperstone-timestamp-repair", "timestamp_maintenance", wait_seconds=5.0)
+    kind = "quantity" if quantity_hash else "timestamp"
+    patch_record = _pepperstone_quantity_record if quantity_hash else _pepperstone_timestamp_record
+
+    def check_sources():
+        if hashlib.sha256(source_path.read_bytes()).hexdigest() != plan["source_sha256"]:
+            raise RuntimeError("Native " + kind + " source changed")
+        if quantity_hash:
+            from tools.master_journal_workbook import _forex_reconciliation_guard
+            _forex_reconciliation_guard()
+            if _read_pending_publication(workbook_path) is not None:
+                raise RuntimeError("Journal publication recovery is pending")
+            for key in ("journal", "sqlite", "derived"):
+                if not Path(store_paths[key]).is_file():
+                    raise RuntimeError("Missing quantity repair store: " + key)
+            for key, path in store_paths.items():
+                if key != "sqlite" and Path(path).exists() != (key in expected_revisions):
+                    raise RuntimeError("Quantity repair store set changed: " + key)
+            for name in {entry["statement"] for entry in plan["entries"]}:
+                if hashlib.sha256(Path(name).read_bytes()).hexdigest() != plan["sources"][name]:
+                    raise RuntimeError("Broker statement changed")
+
+    rejected = _reserve_master_journal_workbook_sync(workbook_path, f"pepperstone-{kind}-repair",
+                                                    kind + "_maintenance", wait_seconds=5.0)
     if rejected:
         raise RuntimeError("Journal transaction is busy")
     installed, originals, candidate_hashes = [], {}, {}
@@ -22363,9 +22463,10 @@ def _repair_pepperstone_historical_timestamps(plan: dict, *, workbook_path: Path
             raise ValueError("Timestamp backup directory must be unique")
         if _master_journal_lock_status(workbook_path).get("locked"):
             raise RuntimeError("Workbook is locked")
-        if hashlib.sha256(source_path.read_bytes()).hexdigest() != plan["source_sha256"]:
-            raise RuntimeError("Native timestamp source changed")
+        check_sources()
         paths = {"workbook": workbook_path, **{k: Path(v) for k, v in store_paths.items() if Path(v).exists()}}
+        if quantity_hash and not {"journal", "sqlite", "derived"}.issubset(paths):
+            raise RuntimeError("Incomplete quantity repair stores")
         for key, path in paths.items():
             if key == "sqlite":
                 continue
@@ -22393,7 +22494,9 @@ def _repair_pepperstone_historical_timestamps(plan: dict, *, workbook_path: Path
                     if rid in seen:
                         raise ValueError("Duplicate runtime Row ID")
                     seen.add(rid)
-                    data["items"][index] = _pepperstone_timestamp_record(row, entries[rid])
+                    data["items"][index] = patch_record(row, entries[rid])
+            if quantity_hash and seen != set(entries):
+                raise ValueError("Missing JSON trade")
             candidates["journal"] = json.dumps(data, ensure_ascii=False, indent=2).encode()
         if "import_cache" in originals:
             cache = json.loads(originals["import_cache"])
@@ -22404,23 +22507,30 @@ def _repair_pepperstone_historical_timestamps(plan: dict, *, workbook_path: Path
                 del files[key]
             if stale:
                 candidates["import_cache"] = json.dumps(cache, ensure_ascii=False, indent=2).encode()
-        workbook_candidate = backup_dir / "timestamp-candidate.xlsx"
-        package = prepare_pepperstone_timestamp_package(workbook_path, workbook_candidate, list(entries.values()),
-            expected_sha256=expected_revisions["workbook"], dependent_cells=plan.get("dependent_cells", []))
+        workbook_candidate = backup_dir / (kind + "-candidate.xlsx")
+        if quantity_hash:
+            from tools.master_journal_workbook import prepare_pepperstone_quantity_package
+            package = prepare_pepperstone_quantity_package(workbook_path, workbook_candidate, list(entries.values()),
+                                                           expected_sha256=expected_revisions["workbook"])
+            if package["final_sha256"] != quantity_hash or len(package["changed_cells"]) != len(entries):
+                raise ValueError("Candidate differs from verified Excel package")
+        else:
+            package = prepare_pepperstone_timestamp_package(workbook_path, workbook_candidate, list(entries.values()),
+                expected_sha256=expected_revisions["workbook"], dependent_cells=plan.get("dependent_cells", []))
         if not package["noop"]:
             candidates["workbook"] = workbook_candidate.read_bytes()
         if "sqlite" in paths:
-            conn = sqlite3.connect(paths["sqlite"], timeout=5)
+            conn = sqlite3.connect(paths["sqlite"].resolve().as_uri() + "?mode=rw", timeout=5, uri=True)
             conn.execute("BEGIN IMMEDIATE")
             for rid, entry in entries.items():
                 values = conn.execute("SELECT payload_json FROM journal_trades WHERE id=?", (rid,)).fetchall()
-                if not values:
+                if not values and not quantity_hash:
                     continue
                 if len(values) != 1 or values[0][0] != expected_sqlite_rows.get(rid):
                     raise RuntimeError("SQLite timestamp revision changed")
                 sql_originals[rid] = values[0][0]
-                sql_candidates[rid] = json.dumps(_pepperstone_timestamp_record(json.loads(values[0][0]), entry), ensure_ascii=False)
-            snapshot = plan.get("sqlite_current_stats_invalidation")
+                sql_candidates[rid] = json.dumps(patch_record(json.loads(values[0][0]), entry), ensure_ascii=False)
+            snapshot = None if quantity_hash else plan.get("sqlite_current_stats_invalidation")
             if snapshot:
                 schema = conn.execute("PRAGMA table_info(journal_stats)").fetchall()
                 if [column[1] for column in schema] != ["snapshot_id", "payload_json", "imported_at"] or schema[0][5] != 1:
@@ -22460,8 +22570,9 @@ def _repair_pepperstone_historical_timestamps(plan: dict, *, workbook_path: Path
         for key, content in originals.items():
             if paths[key].read_bytes() != content:
                 raise RuntimeError("Concurrent journal/cache change before timestamp install: " + key)
-        if hashlib.sha256(source_path.read_bytes()).hexdigest() != plan["source_sha256"] or _master_journal_lock_status(workbook_path).get("locked"):
-            raise RuntimeError("Timestamp source changed or workbook opened")
+        check_sources()
+        if _master_journal_lock_status(workbook_path).get("locked"):
+            raise RuntimeError("Workbook opened during " + kind + " repair")
         for key, data in candidates.items():
             os.replace(backup_dir / (key + ".candidate"), paths[key])
             installed.append(key)

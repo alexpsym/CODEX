@@ -21213,6 +21213,16 @@ def _validate_trade_number_font_package(source_bytes, candidate_path):
 
 
 def prepare_pepperstone_timestamp_package(path: Path, candidate_path: Path, updates: list, *, expected_sha256: str, dependent_cells=None):
+    return _prepare_pepperstone_package(path, candidate_path, updates, expected_sha256=expected_sha256,
+                                        dependent_cells=dependent_cells, quantities=False)
+
+
+def prepare_pepperstone_quantity_package(path, candidate_path, updates, *, expected_sha256):
+    return _prepare_pepperstone_package(path, candidate_path, updates, expected_sha256=expected_sha256,
+                                        dependent_cells=None, quantities=True)
+
+
+def _prepare_pepperstone_package(path, candidate_path, updates, *, expected_sha256, dependent_cells, quantities):
     """Prepare a value-only candidate; caller owns the journal lock and installation.
 
     Read with openpyxl, but never save through it: only approved cell payloads in
@@ -21235,6 +21245,9 @@ def prepare_pepperstone_timestamp_package(path: Path, candidate_path: Path, upda
         ws = _get_trade_log_sheet(workbook)
         headers = _trade_log_header_map(ws)
         required = {"Row ID", "Open Time", "Close Time"}
+        if quantities:
+            required.update({"Qty", "Account", "Symbol", "Side", "Trade Number", "Entry Price",
+                             "Exit Price", "Net P/L", "Row Type"})
         if not required.issubset(headers):
             raise ValueError("Timestamp repair requires native Trade Log headers")
         by_id = defaultdict(list)
@@ -21248,6 +21261,29 @@ def prepare_pepperstone_timestamp_package(path: Path, candidate_path: Path, upda
             if len(matches) != 1:
                 raise ValueError("Timestamp Row ID is missing or ambiguous")
             cells = matches[0]
+            if quantities:
+                before = update["before"]
+                if before["account"] not in {"PEPPERSTONE DEMO", "PEPPERSTONE LIVE"}:
+                    raise ValueError("Expected a Pepperstone account")
+                for field, label in (("account", "Account"), ("symbol", "Symbol"), ("side", "Side"),
+                                     ("trade_number", "Trade Number"), ("entry_price", "Entry Price"),
+                                     ("exit_price", "Exit Price"), ("net_profit", "Net P/L"),
+                                     ("open_time", "Open Time"), ("close_time", "Close Time")):
+                    value = cells[headers[label] - 1].value
+                    if isinstance(value, datetime):
+                        value = value.isoformat()
+                    if value != before[field]:
+                        raise ValueError("Quantity identity conflict: " + field)
+                cell = cells[headers["Qty"] - 1]
+                desired = Decimal(str(update["after"]["qty"]))
+                if (cells[headers["Row Type"] - 1].value != "trade" or cell.data_type != "n"
+                        or cell.coordinate != update["cell"] or cell.coordinate in edits
+                        or cell.value != before["qty"] or not desired.is_finite() or desired <= 0
+                        or desired == Decimal(str(cell.value))):
+                    raise ValueError("Quantity workbook cell does not match the reviewed change")
+                edits[cell.coordinate] = {"before": cell.value, "after": float(desired),
+                                          "value": format(desired, "f"), "kind": "number"}
+                continue
             for field, header in (("open_time", "Open Time"), ("close_time", "Close Time")):
                 cell = cells[headers[header] - 1]
                 current = cell.value
@@ -21315,7 +21351,11 @@ def prepare_pepperstone_timestamp_package(path: Path, candidate_path: Path, upda
         with zipfile.ZipFile(candidate_path, "x") as candidate:
             candidate.comment = package.comment
             for info in package.infolist():
-                candidate.writestr(info, payloads[info.filename] if info.filename in payloads else package.read(info.filename))
+                member = copy(info)
+                candidate.writestr(member, payloads[info.filename] if info.filename in payloads else package.read(info))
+                # zipfile supplies Unix permissions for a zero Excel attribute.
+                # Restore the source value before it writes the central directory.
+                member.external_attr = info.external_attr
     _validate_pepperstone_timestamp_package(original, candidate_path, part, payloads)
     return {"part": part, "changed_cells": edits, "initial_sha256": expected_sha256,
             "dependent_cells": dependent_edits, "final_sha256": hashlib.sha256(candidate_path.read_bytes()).hexdigest(), "noop": False}
