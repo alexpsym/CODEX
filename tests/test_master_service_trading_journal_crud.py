@@ -9611,6 +9611,10 @@ def test_saved_pepperstone_test_survives_duplicate_overlap_and_resync(temp_state
     legacy = dict(snap['items'][0], id='sig:legacy-lot', account='PEPPERSTONE DEMO',
                   symbol='GBPUSD', qty=0.08, exit_price=1.12, is_test_trade=True,
                   source='master_journal', notes='historical annotation')
+    included_loss = dict(open_time='2026-04-30T23:00:00Z', close_time='2026-04-30T23:00:08Z',
+                entry_price=1.11, exit_price=1.112, side='SELL', net_profit=-1)
+    legacy.update(side='SELL', open_time='2026-05-01T00:00:00+10:00', close_time='2026-05-01T01:00:00+10:00',
+                  raw_refs={'included_loss': included_loss})
     snap['items'].append(legacy)
     snap['items'].extend(trades)
     snap['balances'].append(balance)
@@ -9640,6 +9644,15 @@ def test_saved_pepperstone_test_survives_duplicate_overlap_and_resync(temp_state
             stored = json.loads(db.execute('SELECT payload_json FROM journal_trades WHERE id=?', (key,)).fetchone()[0])
             for record in (saved[key], runtime[key], stored):
                 assert record['qty'] == 0.08 and record['notes'] == 'historical annotation'
+                assert record['side'] == 'SELL' and record['net_profit'] == legacy['net_profit']
+            assert runtime[key]['raw_refs']['included_loss'] == included_loss
+            assert stored['raw_refs']['included_loss'] == included_loss
+            for changed in (dict(side='BUY'), dict(net_profit=legacy['net_profit'] + 1)):
+                with pytest.raises(ValueError, match='historical Pepperstone'):
+                    ms._preflight_journal_trade_matches([saved[key]], [dict(legacy, **changed)])
+            for incoming in (dict(legacy, id='sig:old', side='BUY'), dict(legacy, id='sig:loss', **included_loss)):
+                with pytest.raises(ValueError, match='Possible duplicate'):
+                    ms._preflight_journal_trade_matches([runtime[key]], [incoming])
             assert sum(r['symbol'] == 'GBPUSD' and r.get('qty') == 0.08
                        for r in journal.read_master_journal_source(path)['items']) == 1
             for r in trades:

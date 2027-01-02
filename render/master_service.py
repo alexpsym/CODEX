@@ -2422,6 +2422,7 @@ def _persist_trading_journal_sqlite(snapshot: Dict[str, object], import_meta: Op
         balances = safe_snapshot.get("balances") if isinstance(safe_snapshot.get("balances"), list) else []
         diagnostics = safe_snapshot.get("diagnostics") if isinstance(safe_snapshot.get("diagnostics"), dict) else {}
         stats = safe_snapshot.get("stats") if isinstance(safe_snapshot.get("stats"), dict) else {}
+        _carry_pepperstone_included_losses(items)
         conn.execute("DELETE FROM journal_trades")
         conn.execute("DELETE FROM journal_cashflows")
         conn.execute("DELETE FROM journal_balances")
@@ -2488,6 +2489,7 @@ def _persist_trading_journal_sqlite_incremental(
     )
     if not isinstance(safe_rows, list):
         safe_rows = []
+    _carry_pepperstone_included_losses(safe_rows)
     safe_balance = _json_safe(dict(account_balance))
     if not isinstance(safe_balance, dict):
         raise ValueError("Incremental journal persistence requires an account balance.")
@@ -6357,6 +6359,11 @@ def _validate_journal_trade_match(existing, incoming):
             # partial fill nor a stale spreadsheet may replace their full size.
             if existing.get("qty") is not None and not _mt5_values_close(existing["qty"], incoming.get("qty")):
                 reject("historical Pepperstone quantity")
+            if existing.get("side") and str(existing["side"]).upper() != str(incoming.get("side")).upper():
+                reject("historical Pepperstone direction")
+            if existing.get("net_profit") is not None and not _mt5_values_close(
+                    existing["net_profit"], incoming.get("net_profit")):
+                reject("historical Pepperstone net result")
         for field in ("broker", "instrument"):
             if not left[field] or not right[field]:
                 reject("missing " + field)
@@ -6373,7 +6380,9 @@ def _legacy_pepperstone_execution(row):
         return None
     # A corrected quantity changes a computed signature. Never use this
     # reduced key to merge trades. A collision requires explicit review.
-    return _trade_execution_fingerprint(dict(row, qty=1, stop_loss=None, take_profit=None))
+    # Side may also have been corrected in Excel. A changed ID with the
+    # same account, instrument, both times and prices needs review either way.
+    return _trade_execution_fingerprint(dict(row, qty=1, side="BUY", stop_loss=None, take_profit=None))
 
 
 def _preflight_journal_trade_matches(existing, incoming):
@@ -6385,6 +6394,15 @@ def _preflight_journal_trade_matches(existing, incoming):
             index.setdefault(rid, []).append(row)
             if rid.startswith(("sig:", "excel:")) and (execution := _legacy_pepperstone_execution(row)):
                 legacy.setdefault(execution, set()).add(rid)
+                # An explicitly included execution contributes only its P/L.
+                # Block a second import of that leg under a new broker ID.
+                refs = row.get("raw_refs") or {}
+                if isinstance(refs, dict) and isinstance(refs.get("included_loss"), dict):
+                    loss = refs["included_loss"]
+                    leg = dict(row, **{k: loss.get(k) for k in
+                               ("open_time", "close_time", "entry_price", "exit_price", "side")})
+                    if alias := _legacy_pepperstone_execution(leg):
+                        legacy.setdefault(alias, set()).add(rid)
     for row in incoming:
         if not isinstance(row, dict):
             continue
@@ -7669,6 +7687,25 @@ def _get_trading_journal_rows() -> List[Dict[str, object]]:
         return copy.deepcopy(rows)
 
 
+def _carry_pepperstone_included_losses(normalized_rows):
+    # The workbook has no column for an intentionally included loss.
+    # Carry its provenance through workbook hydration by stable identity.
+    legacy_rows = {r["id"]: r for r in normalized_rows
+                   if isinstance(r, dict) and str(r.get("id") or "").startswith(("sig:", "excel:"))
+                   and _legacy_pepperstone_execution(r)}
+    if legacy_rows and TRADING_JOURNAL_PATH.is_file():
+        for prior in _get_trading_journal_rows():
+            current = legacy_rows.get(prior.get("id"))
+            refs = prior.get("raw_refs")
+            if current is None or not isinstance(refs, dict) or not refs.get("included_loss"):
+                continue
+            _validate_journal_trade_match(prior, current)
+            if _legacy_pepperstone_execution(prior) != _legacy_pepperstone_execution(current):
+                raise ValueError("Historical combined result execution changed")
+            current["raw_refs"] = {**(current.get("raw_refs") or {}),
+                                   "included_loss": copy.deepcopy(refs["included_loss"])}
+
+
 def _set_trading_journal_rows(
     rows: List[Dict[str, object]],
     *,
@@ -7678,6 +7715,7 @@ def _set_trading_journal_rows(
     global _TRADING_JOURNAL_CACHE, _TRADING_JOURNAL_CACHE_KEY
     with _TRADING_JOURNAL_ROWS_LOCK:
         normalized_rows = [_normalize_journal_profit_fields(dict(item)) for item in rows if isinstance(item, dict)]
+        _carry_pepperstone_included_losses(normalized_rows)
         from tools.master_journal_workbook import apply_early_trade_folder_allocations
         apply_early_trade_folder_allocations(normalized_rows)
         _save_json_file(TRADING_JOURNAL_PATH, {"items": normalized_rows, "updated_at": _utc_now_iso()})
