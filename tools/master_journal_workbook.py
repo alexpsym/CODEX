@@ -5426,7 +5426,10 @@ def _apply_saved_pepperstone_test(row, flag):
 def _retire_saved_test_claims(state, saved_tests):
     changed = False
     for record in state.values():
-        if saved_tests.get(record.get("row_id")) is True and record.get("status") in {"reserved", "ready"}:
+        # A reviewed historical folder stays reserved until the transaction
+        # has verified the exact saved link and execution.
+        if (not record.get("history_legacy") and saved_tests.get(record.get("row_id")) is True
+                and record.get("status") in {"reserved", "ready"}):
             record["status"] = "retired_test"
             changed = True
     return changed
@@ -5581,6 +5584,7 @@ def _assign_trade_numbers_locked(
     for value in [*used_numbers, *(current_number(row) for row in rows),
                   *(record["trade_number"] for record in state.values()
                     if not (record["status"] == "retired_test" and record.get("forex_reconciled")
+                            and not record.get("history_legacy")
                             and _trade_number_ordinal(record["trade_number"], "F") is not None))]:
         for prefix in ("F", "C"):
             ordinal = _trade_number_ordinal(value, prefix)
@@ -23604,6 +23608,53 @@ def _forex_test_reconciliation_due(workbook):
         return any(flags.get(rid) is True for rid in pending)
 
 
+def _forex_claim_matches_execution(claim, rid, account, symbol, *, metadata=None):
+    """Compare the saved label and native export mode only within one OANDA execution."""
+    broker, bound, account_id, category, instrument = _trade_folder_scope(claim["scope"])
+    account = str(account or "").strip().lower()
+    if (not rid or rid != claim.get("row_id") or not instrument
+            or instrument != str(symbol or "").strip().upper()):
+        return False
+    if broker != "oanda_transaction_export" and not rid.startswith("oanda_export:"):
+        return bound == account
+
+    execution = re.fullmatch(r"oanda_export:(demo|live):([0-9]+):([0-9]+)", rid)
+    if not execution:
+        return False
+    mode, opening, closing = execution.groups()
+    label = "oanda " + mode
+    # Export allocations use the allocator's default category, while reviewed
+    # historical claims carry the workbook's explicit forex category.
+    if broker == "oanda_transaction_export":
+        if bound != mode or category not in {"linear", "forex"}:
+            return False
+    elif not (broker == "master_journal" and claim.get("history_legacy")
+              and category == "forex" and bound == label):
+        return False
+    if metadata is None:
+        return account == label
+
+    refs = metadata.get("raw_refs") or {}
+    ids = {str(value) for value in (account_id, metadata.get("account_id"), refs.get("account_id"))
+           if value not in (None, "")}
+    return (account in {mode, label}
+            and str(metadata.get("broker") or "oanda").strip().lower() in {"oanda", "oanda_transaction_export"}
+            and str(metadata.get("category") or "forex").strip().lower() in {"forex", "fx", "linear"}
+            and str(metadata.get("instrument") or instrument).strip().upper() == instrument
+            and str(metadata.get("account_mode") or mode).strip().lower() == mode
+            and metadata.get("source") in (None, "", "master_journal", "oanda_transaction_export")
+            and metadata.get("asset_class") in (None, "", "forex", "fx")
+            and metadata.get("row_type", "trade") == "trade"
+            and len(ids) <= 1
+            and str(metadata.get("account_label") or label).strip().lower() == label
+            and all(value in (None, "") or str(value) == expected for value, expected in (
+                (refs.get("open_ticket"), opening), (refs.get("close_ticket"), closing),
+                (refs.get("transactionId"), closing),
+                (refs.get("original_open_transaction_id"), opening),
+                ((metadata.get("metrics") or {}).get("original_open_transaction_id"), opening),
+                (metadata.get("original_open_transaction_id"), opening))))
+
+
 def _plan_forex_test_reconciliation(workbook):
     """Derive a repair only from explicit saved flags and exact active claims."""
     with _trade_allocation_lock(timeout_seconds=5):
@@ -23642,10 +23693,8 @@ def _plan_forex_test_reconciliation(workbook):
 
             def verify_claim(rid, claim):
                 row = saved[rid]
-                scope = _trade_folder_scope(claim["scope"])
                 if (str(row["Row Type"]).lower() != "trade"
-                        or scope[1] != str(row["Account"]).strip().lower()
-                        or scope[4] != str(row["Symbol"]).strip().upper()):
+                        or not _forex_claim_matches_execution(claim, rid, row["Account"], row["Symbol"])):
                     raise ValueError(f"FOREX claim does not match saved execution {claim['trade_number']}")
 
             retired = []
@@ -23666,10 +23715,17 @@ def _plan_forex_test_reconciliation(workbook):
             _forex_owned_path(selected)
             _TRADE_FOLDER_INDEX_CACHE.clear()
             index = _trade_folder_index(root, "F")
+            # A reviewed historical link has no generated owner marker. Keep
+            # its folder and reservation in place. Only generated retirements
+            # can free a slot or shift the following numbers.
             free = [_trade_number_ordinal(c["trade_number"], "F") for _, c in retired
-                    if _trade_number_ordinal(c["trade_number"], "F") not in genuine]
+                    if not c.get("history_legacy")
+                    and _trade_number_ordinal(c["trade_number"], "F") not in genuine]
             boundary = min(free) - 1 if free else 0
-            suffix = [(n, rid) for n, rid in genuine.items() if free and n > boundary]
+            historical = {_trade_number_ordinal(c["trade_number"], "F")
+                          for c in forex.values() if c.get("history_legacy")}
+            suffix = [(n, rid) for n, rid in genuine.items()
+                      if free and n > boundary and n not in historical]
             if any(_saved_test_flag(saved[rid]["Test"]) is not False
                    or _as_datetime(saved[rid]["Open Time"]) is None for n, rid in suffix):
                 raise ValueError("A numbered FOREX trade lacks an explicit Test flag or entry time")
@@ -23714,7 +23770,19 @@ def _plan_forex_test_reconciliation(workbook):
                 folder = source_folder(claim)
                 n = _trade_number_ordinal(claim["trade_number"], "F")
                 after = dict(claim, status="retired_test", forex_reconciled=True)
-                if folder.exists():
+                if claim.get("history_legacy"):
+                    link = ws.cell(rows[rid], h["Trade Number"]).hyperlink
+                    broker, _, _, market, _ = _trade_folder_scope(claim["scope"])
+                    if (key != "history:" + hashlib.sha256(rid.encode()).hexdigest()
+                            or claim.get("owner") is not None or claim["status"] != "ready"
+                            or n in genuine or len(active[n]) != 1
+                            or broker != "master_journal" or market != "forex"
+                            or not link or not link.target or link.target != claim.get("history_link")
+                            or not folder.is_dir() or index.get(f"F{n}") != [folder]
+                            or (folder / ".ltt-trade-owner.json").exists()):
+                        raise ValueError(f"Unverified historical FOREX reservation F{n}")
+                    after["forex_retired_folder"] = str(folder)
+                elif folder.exists():
                     if n in genuine and genuine[n] != rid:
                         # Historical Test claim may name the still-active
                         # boundary folder. Prove its actual owner; leave it.
@@ -23737,7 +23805,7 @@ def _plan_forex_test_reconciliation(workbook):
                 changes[key] = dict(before=claim, after=after)
 
             shifted = []
-            protected_numbers = genuine.keys() - {n for n, _ in suffix}
+            protected_numbers = historical | (genuine.keys() - {n for n, _ in suffix})
             new = boundary
             for old, rid in suffix:
                 new += 1
@@ -23998,7 +24066,7 @@ def _saved_journal_dependencies(wb, sheet, formula, active=None, cache=None):
         return dict(safe=False, coordinates=set(), reason=str(exc))
 
 
-def verify_saved_journal_workbook(path, *, expected_snapshot=None):
+def verify_saved_journal_workbook(path, *, expected_snapshot=None, stats2_warnings=None):
     """Validate the exact previously audited projection rather than imposing a
     template on authored layout. A changed saved cell requires normal Resync.
     """
@@ -24061,7 +24129,7 @@ def verify_saved_journal_workbook(path, *, expected_snapshot=None):
                         continue
                     return dict(ok=False, error='generated_projection_inputs_changed',
                                 diagnostics={'id': identity, 'field': header})
-            if not _stats2_observation_matches(wb, expected_snapshot.get('_stats2_observations')):
+            if not _stats2_observation_matches(wb, expected_snapshot.get('_stats2_observations'), stats2_warnings):
                 return dict(ok=False, error='stats2_balance_changed', diagnostics={})
         return dict(ok=True, diagnostics={'saved_package_projection_verified': True,
                     'protected_cell_count': len(record.get('protected', {})), 'mapping_issues': issues,
@@ -24489,14 +24557,36 @@ def _saved_bounce_bindings(incoming, previous, eligible_ids):
     return bindings
 
 
-def _stats2_observation_matches(wb, observations):
+def _match_stats2_accounts(observations, saved, warnings):
+    """Check against the same saved rows that supplied the journal snapshot."""
+    if saved is None:
+        return observations
+    accepted = {}
+    for label, item in observations.items():
+        aliases = {"BYBIT", "BYBIT LIVE"} if label == "BYBIT" else {label}
+        matches = [b for b in saved if str(b.get("account_label") or b.get("account") or
+                                            b.get("label") or "").strip().upper() in aliases]
+        if not matches:
+            continue
+        prior = matches[0]
+        if (len(matches) != 1 or prior.get("currency") != item["currency"]
+                or prior.get("account_identity") not in (None, "", item["account_identity"])):
+            warnings.append(f"{label} balance retained. Check account identity and currency.")
+            continue
+        accepted[label] = item
+    return accepted
+
+
+def _stats2_observation_matches(wb, observations, warnings=None):
     if not observations:
         return True
     saved = _read_stats2_account_balances(wb)
+    if warnings is not None:
+        # Only a Resync probe can retain an unmatched account with a warning.
+        # Candidate verification still requires every accepted observation.
+        observations = _match_stats2_accounts(observations, saved, warnings)
     for label, observed in observations.items():
         matches = [b for b in saved if _incremental_account_balance_label(b) == label]
-        if not matches:
-            continue
         if len(matches) != 1:
             return False
         row = matches[0]

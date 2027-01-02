@@ -121,6 +121,19 @@ def test_stale_legacy_balance_import_and_resync(temp_state_paths, monkeypatch):
     repeat = service._run_trading_journal_resync()
     assert repeat["ok"] and repeat["skipped_snapshot_build"], repeat
     assert path.read_bytes() == stable
+    with monkeypatch.context() as mismatch:
+        refresh = service._refresh_stats2_balances
+
+        def wrong_account(labels):
+            balances, warnings = refresh(labels)
+            balances["OANDA DEMO"].update(account_identity="different", balance=888)
+            return balances, warnings
+
+        mismatch.setattr(service, "_refresh_stats2_balances", wrong_account)
+        retained = service._run_trading_journal_resync()
+        assert retained["ok"] and retained["skipped_snapshot_build"], retained
+        assert "OANDA DEMO balance retained" in retained["message"]
+        assert path.read_bytes() == stable
     amounts["demo"] = None
     failed = service._run_trading_journal_resync()
     assert failed["ok"] and "BYBIT DEMO current balance unavailable" in failed["message"]
@@ -201,6 +214,12 @@ def test_mismatched_identity_currency_and_ambiguous_account(monkeypatch):
     assert service._match_stats2_accounts(observations, saved, warnings) == {
         "BYBIT DEMO": observations["BYBIT DEMO"]}
     assert len(warnings) == 3
+
+    # Strict publication verification must fail if an accepted row disappears.
+    from openpyxl import Workbook
+    empty = Workbook()
+    assert not writer._stats2_observation_matches(empty, observations)
+    empty.close()
 
     # A rotated key needs a new account binding even for an unchanged amount.
     assert not service._match_stats2_accounts(

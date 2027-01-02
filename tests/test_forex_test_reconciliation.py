@@ -1,7 +1,9 @@
 """Disposable coverage of FOREX renumbering publication and replay."""
 import ctypes
+import hashlib
 import json
 import os
+import sqlite3
 from contextlib import contextmanager
 from pathlib import Path
 from uuid import uuid4
@@ -48,10 +50,13 @@ def test_forex_test_reconciliation_preflight_restart_and_metadata_replay(tmp_pat
     monkeypatch.setattr(ms, "_fast_verify_trading_journal_workbook", lambda *a, **kw: {"ok": True})
     prototype = sample_snapshot()["items"][0]
     rows = []
+    # OANDA exports store a native mode and two ticket IDs. Excel and
+    # SQLite project the same execution with a broker-qualified label.
+    export_id = "oanda_export:demo:634:648"
     claims = {}
     for i, (rid, trade_number, status, test) in enumerate([
         ("anchor", "F20", "ready", False),
-        ("fresh-test", "F21", "ready", False),
+        (export_id, "F21", "ready", False),
         ("saved-test", "F22", "retired_test", True),
         ("genuine", "F23", "ready", False),
         ("next-genuine", "F24", "ready", False),
@@ -72,6 +77,10 @@ def test_forex_test_reconciliation_preflight_restart_and_metadata_replay(tmp_pat
         claims[rid] = dict(row_id=rid, trade_number=trade_number, status=status, owner=owner, root=str(root),
                            folder=str(folder), scope=["pepperstone_mt5_statement", "pepperstone demo", "fixture",
                                                       "linear", "AUDUSD"], identities=["trade:" + rid])
+    exported = next(row for row in rows if row["id"] == export_id)
+    exported.update(account="OANDA DEMO", symbol="EURUSD", source="master_journal")
+    claims[export_id].update(scope=["oanda_transaction_export", "demo", "", "linear", "EURUSD"],
+                             identities=[])
     (year / "F22" / "Alex note.txt").write_text("keep this authored text")
     (year / "F23" / "chart.png").write_bytes(b"test chart")
     claims["cancelled"] = dict(claims["anchor"], row_id="cancelled", trade_number="F19",
@@ -83,7 +92,7 @@ def test_forex_test_reconciliation_preflight_restart_and_metadata_replay(tmp_pat
     ws = book["Trade Log"]
     headers = journal._trade_log_header_map(ws)
     positions = journal._saved_journal_map(book)[1][ws.title]
-    for rid in ("anchor", "fresh-test", "genuine", "next-genuine", "chain-genuine", "historical-backfill"):
+    for rid in ("anchor", export_id, "genuine", "next-genuine", "chain-genuine", "historical-backfill"):
         ws.cell(positions[rid], headers["Trade Number"]).hyperlink = (year / claims[rid]["trade_number"]).as_uri()
     book.save(workbook)
     book.close()
@@ -91,11 +100,57 @@ def test_forex_test_reconciliation_preflight_restart_and_metadata_replay(tmp_pat
 
     # Simulate a real Excel cell edit after generated ownership was recorded.
     book = load_workbook(workbook)
-    book["Trade Log"].cell(positions["fresh-test"], headers["Test"]).value = "Yes"
+    book["Trade Log"].cell(positions[export_id], headers["Test"]).value = "Yes"
     book.save(workbook)
     book.close()
     original = workbook.read_bytes()
 
+    for index, wrong in ((0, "bybit"), (1, "live"), (3, "spot"), (4, "USDJPY")):
+        scope = claims[export_id]["scope"].copy()
+        scope[index] = wrong
+        allocations.write_text(json.dumps({**claims, export_id: dict(claims[export_id], scope=scope)}))
+        with pytest.raises(ValueError, match="claim does not match saved execution"):
+            journal._plan_forex_test_reconciliation(workbook)
+        assert workbook.read_bytes() == original
+    # A reviewed legacy folder has no generated marker. A saved Test edit
+    # must leave its contents in place and cannot release its number.
+    legacy_key = "history:" + hashlib.sha256(export_id.encode()).hexdigest()
+    legacy = dict(claims[export_id], history_legacy=True, history_link=(year / "F21").as_uri(),
+                  owner=None, scope=["master_journal", "oanda demo", "", "forex", "EURUSD"])
+    legacy_state = {k: v for k, v in claims.items() if k != export_id}
+    legacy_state[legacy_key] = legacy
+    allocations.write_text(json.dumps(legacy_state))
+    with pytest.raises(ValueError, match="historical FOREX reservation"):
+        journal._plan_forex_test_reconciliation(workbook)
+    marker = year / "F21" / ".ltt-trade-owner.json"
+    parked = tmp_path / "parked-marker.json"
+    marker.rename(parked)
+    try:
+        history = journal._plan_forex_test_reconciliation(workbook)
+        retired = history["changes"][legacy_key]["after"]
+        assert retired["forex_retired_folder"] == str(year / "F21")
+        assert retired["status"] == "retired_test" and retired["forex_reconciled"]
+        assert history["edits"][export_id]["new_number"] is None
+        assert history["edits"]["genuine"]["new_number"] == "F22"
+        assert not any(str(year / "F21") in (m["source"], m["target"]) for m in history["moves"])
+    finally:
+        parked.rename(marker)
+    assert not journal._retire_saved_test_claims(legacy_state, {export_id: True})
+    assert legacy_state[legacy_key]["status"] == "ready"
+    # A generated vacancy below an earlier historical retirement cannot
+    # consume the reserved number, even with no visible folder.
+    parked_folder = tmp_path / "parked-folder"
+    (year / "F22").rename(parked_folder)
+    try:
+        prior = dict(claims["saved-test"], history_legacy=True, forex_reconciled=True, owner=None,
+                     scope=["master_journal", "pepperstone demo", "", "forex", "AUDUSD"],
+                     history_link=(year / "F22").as_uri())
+        allocations.write_text(json.dumps({**claims, "saved-test": prior}))
+        mixed = journal._plan_forex_test_reconciliation(workbook)
+        assert mixed["edits"]["genuine"]["new_number"] == "F21"
+        assert mixed["edits"]["next-genuine"]["new_number"] == "F23"
+    finally:
+        parked_folder.rename(year / "F22")
     escaped = dict(claims["saved-test"], folder=str(root / ".." / "unowned" / "F22"))
     allocations.write_text(json.dumps({**claims, "saved-test": escaped}))
     with pytest.raises(ValueError, match="leaves the selected root"):
@@ -115,7 +170,7 @@ def test_forex_test_reconciliation_preflight_restart_and_metadata_replay(tmp_pat
     plan = journal._plan_forex_test_reconciliation(workbook)
     assert journal._forex_test_reconciliation_due(workbook)
     assert plan["edits"]["genuine"]["new_number"] == "F21"
-    assert plan["edits"]["fresh-test"]["new_number"] is None
+    assert plan["edits"][export_id]["new_number"] is None
     assert plan["edits"]["chain-genuine"]["new_number"] == "F23"
     assert len(plan["moves"]) == 5
     candidate = workbook.with_suffix(".update-candidate.tmp.xlsx")
@@ -147,7 +202,28 @@ def test_forex_test_reconciliation_preflight_restart_and_metadata_replay(tmp_pat
         publish()
     assert workbook.read_bytes() == original
     assert not journal._forex_reconciliation_fence().exists()
-    ms.TRADING_JOURNAL_PATH.write_text(json.dumps({"items": rows}))
+    db = ms.TRADING_JOURNAL_SQLITE_PATH
+    with sqlite3.connect(db) as conn:
+        conn.execute("CREATE TABLE journal_trades (id TEXT PRIMARY KEY, payload_json TEXT)")
+        conn.execute("INSERT INTO journal_trades VALUES (?, ?)", (export_id, json.dumps(exported)))
+    conn.close()
+    native = dict(exported, source="oanda_transaction_export", account="demo",
+                  raw_refs={"open_ticket": "634", "close_ticket": "648"})
+    for conflict in (dict(account="live"), dict(asset_class="crypto"), dict(broker="bybit"),
+                     dict(account_mode="live"), dict(category="spot"), dict(instrument="AUDJPY"),
+                     dict(account_id="one", raw_refs={"account_id": "two"}),
+                     dict(account_label="OANDA LIVE"), dict(raw_refs={"transactionId": "649"}),
+                     dict(raw_refs={"original_open_transaction_id": "633"}),
+                     dict(metrics={"original_open_transaction_id": "633"}),
+                     dict(raw_refs={"open_ticket": "634", "close_ticket": "649"})):
+        bad = [dict(native, **conflict) if row["id"] == export_id else row for row in rows]
+        ms.TRADING_JOURNAL_PATH.write_text(json.dumps({"items": bad}))
+        with pytest.raises(ValueError, match="metadata row conflicts"):
+            publish()
+        assert workbook.read_bytes() == original
+        assert not journal._forex_reconciliation_fence().exists()
+    ms.TRADING_JOURNAL_PATH.write_text(json.dumps({"items": [
+        native if row["id"] == export_id else row for row in rows]}))
 
     foreign.mkdir()
     with pytest.raises(ValueError, match="gained a conflicting alias"):
@@ -223,7 +299,14 @@ def test_forex_test_reconciliation_preflight_restart_and_metadata_replay(tmp_pat
     next_state = journal._load_trade_allocations()
     assert next_state["cancelled"] == claims["cancelled"]
     assert next_state["saved-test"]["forex_reconciled"]
-    assert next_state["fresh-test"]["status"] == "retired_test"
+    assert next_state[export_id]["status"] == "retired_test"
+    with sqlite3.connect(db) as conn:
+        saved = json.loads(conn.execute("SELECT payload_json FROM journal_trades WHERE id=?", (export_id,)).fetchone()[0])
+    conn.close()
+    raw = next(row for row in json.loads(ms.TRADING_JOURNAL_PATH.read_bytes())["items"] if row["id"] == export_id)
+    assert saved["account"] == "OANDA DEMO" and raw["account"] == "demo"
+    for row in (raw, saved):
+        assert row["is_test_trade"] and not row["trade_number"] and not row["trade_folder"]
     assert next_state["genuine"]["trade_number"] == "F21"
     assert next_state["anchor"] == claims["anchor"]
     assert next_state["historical-backfill"] == claims["historical-backfill"]

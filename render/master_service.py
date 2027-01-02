@@ -162,6 +162,7 @@ from shared.oanda_api import (
 from render.dropbox_sync import download_bytes, list_excel_files, upload_bytes
 from render import dropbox_state_store
 from tools.master_journal_workbook import _apply_saved_pepperstone_test, _retire_saved_test_claims
+from tools.master_journal_workbook import _match_stats2_accounts
 from tools.master_journal_workbook import normalize_counter_trend, counter_trend_count, project_commission_cashflow, build_master_journal_workbook, read_master_journal_manual_overrides, read_master_journal_source as _read_master_journal_source, update_master_journal_workbook_data_only, update_master_journal_workbook_incremental, assign_trade_numbers_and_create_folders, IncrementalWorkbookUpdateNotEligible, refresh_master_journal_derived_sheets, stable_row_id, SHEET_ORDER, REPORT_YEARLY_SHEET, expected_report_sheet_names, _get_all_trades_sheet, _get_trade_log_sheet, _trade_log_header_map, _trade_log_data_start_row, _trade_log_last_populated_row, _find_instrument_leaders_table, LEADER_LABEL_TO_KEY, _repair_or_flag_zero_trade_qty, _canonicalize_and_dedupe_balances, _trade_execution_fingerprint, _trade_row_source_rank, _dedupe_trade_rows_by_execution, _normalize_master_journal_rows, _instrument_averages_header_map, INSTRUMENT_AVERAGES_FILTER_HEADER_ROW, INSTRUMENT_AVERAGES_DATA_START_ROW, _result_percentage_totals_by_market, _risk_of_ruin_by_account, _stats1_sheet, _stats2_sheet, _symbols_sheet, STATS1_SHEET, STATS2_SHEET, SYMBOLS_SHEET, _parse_duration_text, _duration_ddhhmmss_cell_to_seconds, _is_ddhhmmss_number_format, STOP_RECOMMENDATION_HEADER, TARGET_RECOMMENDATION_HEADER, _distance_recommendation_summary, _stop_recommendation_payload, _apply_recommendation_cell_style, _ensure_dashboard_requested_metric_rows, _stats1_market_columns, _stats1_section_bounds, balance_drawdown_metrics
 from bybit_monitor import bybit_altcoin_monitor as bybit_monitor
 from oanda_monitor import oanda_forex_monitor as oanda_monitor
@@ -49354,26 +49355,6 @@ def _refresh_stats2_balances(labels):
     return balances, warnings
 
 
-def _match_stats2_accounts(observations, saved, warnings):
-    """Check against the same saved rows that supplied the journal snapshot."""
-    if saved is None:
-        return observations
-    accepted = {}
-    for label, item in observations.items():
-        aliases = {"BYBIT", "BYBIT LIVE"} if label == "BYBIT" else {label}
-        matches = [b for b in saved if str(b.get("account_label") or b.get("account") or
-                                            b.get("label") or "").strip().upper() in aliases]
-        if not matches:
-            continue
-        prior = matches[0]
-        if (len(matches) != 1 or prior.get("currency") != item["currency"]
-                or prior.get("account_identity") not in (None, "", item["account_identity"])):
-            warnings.append(f"{label} balance retained. Check account identity and currency.")
-            continue
-        accepted[label] = item
-    return accepted
-
-
 def _stats2_resync_result(result, warnings):
     if warnings:
         result["warnings"] = [*(result.get("warnings") or []), *warnings]
@@ -49541,7 +49522,7 @@ def _save_resync_success_metadata(path: Path, fingerprint: Dict[str, object], sn
     return True
 
 
-def _fast_verify_trading_journal_workbook(path: Path, *, expected_snapshot: Optional[Dict[str, object]] = None, recommendation_bundle: Optional[Dict[str, object]] = None, preservation_source: Optional[Path] = None) -> Dict[str, object]:
+def _fast_verify_trading_journal_workbook(path: Path, *, expected_snapshot: Optional[Dict[str, object]] = None, recommendation_bundle: Optional[Dict[str, object]] = None, preservation_source: Optional[Path] = None, stats2_warnings=None) -> Dict[str, object]:
     diagnostics: Dict[str, object] = {
         "checked_accounts": [],
         "formula_error_cells": [],
@@ -49553,7 +49534,8 @@ def _fast_verify_trading_journal_workbook(path: Path, *, expected_snapshot: Opti
     if not path.exists():
         return {"ok": False, "error": "Trading Journal.xlsx is missing.", "diagnostics": diagnostics}
     from tools.master_journal_workbook import verify_saved_journal_workbook
-    preserved = verify_saved_journal_workbook(path, expected_snapshot=expected_snapshot)
+    preserved = verify_saved_journal_workbook(
+        path, expected_snapshot=expected_snapshot, stats2_warnings=stats2_warnings)
     if preserved is not None:
         return preserved
     wb = load_workbook(path, data_only=False)
@@ -50080,7 +50062,9 @@ def _run_trading_journal_resync(*, force_full: bool = False, max_seconds: float 
             t0 = time.perf_counter()
             # The workbook fingerprint cannot detect a deposit or funding payment.
             fast_snapshot = dict(fast_snapshot, _stats2_observations=observations)
-            verification = _fast_verify_trading_journal_workbook(path, expected_snapshot=fast_snapshot, preservation_source=path)
+            fast_warnings = []
+            verification = _fast_verify_trading_journal_workbook(
+                path, expected_snapshot=fast_snapshot, preservation_source=path, stats2_warnings=fast_warnings)
             timings["fast_verification"] = round(time.perf_counter() - t0, 6)
             timings["total"] = round(time.perf_counter() - started, 6)
             if verification.get("ok"):
@@ -50102,7 +50086,7 @@ def _run_trading_journal_resync(*, force_full: bool = False, max_seconds: float 
                     "fast_verification": verification,
                     "status_code": 200,
                 }
-                return _stats2_resync_result(payload, balance_warnings)
+                return _stats2_resync_result(payload, balance_warnings + fast_warnings)
             APP_LOGGER.warning("trading_journal_resync_fast_verify_failed request_id=%s reason=%s error=%s", request_id, fast_path_reason, verification.get("error"))
             if verification.get("error") == "stats2_balance_changed" and _resync_source_fingerprint(path) == fingerprint:
                 balance_only_hash = hashlib.sha256(path.read_bytes()).hexdigest()
@@ -51342,7 +51326,7 @@ def _finish_forex_reconciliation(plan, *, prepare_only=False):
     """Idempotent metadata commit after exact workbook/folder publication."""
     from tools.master_journal_workbook import (
         _forex_owned_path, _load_trade_allocations, _save_trade_allocations, _trade_allocation_state_path,
-        _trade_folder_identity, _trade_folder_scope,
+        _forex_claim_matches_execution, _trade_folder_identity, _trade_folder_scope,
     )
     for path in (_trade_allocation_state_path(), TRADING_JOURNAL_PATH, TRADE_CONTEXTS_PATH, TRADING_JOURNAL_SQLITE_PATH):
         _forex_owned_path(path)
@@ -51351,17 +51335,9 @@ def _finish_forex_reconciliation(plan, *, prepare_only=False):
 
     def apply(row, item, *, context=False):
         old, new = item["before"], item["after"]
-        if not context:
-            scope = _trade_folder_scope(old["scope"])
-            account = str(row.get("account") or "").strip().lower()
-            if (old.get("history_legacy") and account in ("demo", "live")
-                    and scope[1] == "oanda " + account
-                    and row.get("id") == old["row_id"]
-                    and row["id"].startswith(f"oanda_export:{account}:")):
-                account = scope[1]
-            if (account != scope[1]
-                    or str(row.get("symbol") or "").strip().upper() != scope[4]):
-                raise ValueError("FOREX metadata row conflicts with its saved execution")
+        if not context and not _forex_claim_matches_execution(
+                old, row.get("id"), row.get("account"), row.get("symbol"), metadata=row):
+            raise ValueError("FOREX metadata row conflicts with its saved execution")
         out = dict(row)
         test = new["status"] == "retired_test"
         new_number = "" if test else new["trade_number"]
